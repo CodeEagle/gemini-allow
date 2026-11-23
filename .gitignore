@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editor & IDE
+.vscode/
+.idea/
+*.swp
+*~
+
+# Build artifacts
+build/
+bin/
+*.o
+*.dSYM/
+
+# Local sensitive certificates & keys (DO NOT COMMIT)
+*.p12
+*.pem
+*.key
+*.crt
+gemini-allow-sign/
