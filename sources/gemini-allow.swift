@@ -4,7 +4,7 @@ import Darwin
 
 // gemini-allow:
 //   1. 当前会话有「允许」确认按钮 → 直接点掉
-//   2. 当前没有，但会话列表里有带红旗（"需要注意"）的会话 → 自动跳进去找允许按钮点掉
+//   2. 当前没有，但会话列表里有带红旗（"需要注意"）的会话 → 自动跳进去轮询等待渲染并点掉
 // 全程只做 AXPress：不移动鼠标、不改系统焦点、不发键盘事件。
 // 停止：touch ~/.gemini-allow.STOP   日志：~/Library/Logs/gemini-allow.log
 
@@ -28,7 +28,7 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
     exit(0)
 }
 
-let bundleId = "com.google.GeminiMacOS"
+let targetBundleIds = ["com.google.GeminiMacOS", "com.google.GeminiMacOS.launcher"]
 let home = NSHomeDirectory()
 let stopPath = home + "/.gemini-allow.STOP"
 let logPath = home + "/Library/Logs/gemini-allow.log"
@@ -38,7 +38,7 @@ let isLaunchd = (ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] != nil)
 let probe = CommandLine.arguments.contains("--probe")
 
 // 默认值，实际从 ~/.gemini-allow.conf 读取；改配置不必重编译。支持用 `|` 分隔多个匹配特征。
-var allowNeedleRaw = "允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return"
+var allowNeedleRaw = "允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return"
 var flagNeedleRaw = "需要注意|Needs attention"
 var sessionRetrySec = 60
 var switchWaitMs = 800
@@ -142,15 +142,43 @@ struct WindowScan {
     var flaggedSessions: [(AXUIElement, String, CGPoint)] = []
 }
 
-// 单次遍历同时收集「允许」按钮与「带旗」会话，并仅对 AXButton 读取文本属性，大幅减少 AX IPC 次数。
+// 单次遍历收集「允许」按钮与「带旗」会话：
+// 1. 仅对 AXButton 读取文本属性，大幅减少 AX IPC 次数。
+// 2. 遇到侧栏 AXOutline 时：若不采集红旗则直接跳过；采集红旗时跳过视口外的离屏 AXRow，避免每轮遍历数百个历史行拖慢响应。
 func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
     var result = WindowScan()
     var visited = 0
 
-    func visit(_ el: AXUIElement, _ depth: Int) {
+    func visit(_ el: AXUIElement, _ depth: Int, _ outlineBounds: CGRect?) {
         if depth > 50 || visited >= 8000 { return }
         visited += 1
         let role = str(el, "AXRole")
+
+        if role == "AXOutline" {
+            if !collectFlags { return }
+            let bounds: CGRect?
+            if let op = point(el), let os = size(el), os.width > 0, os.height > 0 {
+                bounds = CGRect(origin: op, size: os)
+            } else {
+                bounds = nil
+            }
+            if let kids = attr(el, "AXChildren") as? [AXUIElement] {
+                for k in kids.prefix(2500) {
+                    if visited >= 8000 { break }
+                    visit(k, depth + 1, bounds)
+                }
+            }
+            return
+        }
+
+        if role == "AXRow", let bounds = outlineBounds {
+            if let rp = point(el), let rs = size(el) {
+                if rs.height <= 0 || (rp.y + rs.height) < (bounds.minY - 4) || rp.y > (bounds.maxY + 4) {
+                    return
+                }
+            }
+        }
+
         if role == "AXButton" {
             let title = str(el, "AXTitle")
             let name = title.isEmpty ? str(el, "AXDescription") : title
@@ -160,29 +188,40 @@ func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
                    !denyWords.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
                     result.allowButtons.append((el, trimmed))
                 } else if collectFlags, flagNeedles.contains(where: { name.contains($0) }) {
-                    // AXSize > 0 过滤虚拟化离屏节点，兼容窗口靠左或多屏负坐标。
                     if let p = point(el), let s = size(el), s.width > 0, s.height > 0 {
                         result.flaggedSessions.append((el, name, p))
                     }
                 }
             }
         }
+
         if let kids = attr(el, "AXChildren") as? [AXUIElement] {
             for k in kids.prefix(2500) {
                 if visited >= 8000 { break }
-                visit(k, depth + 1)
+                visit(k, depth + 1, outlineBounds)
             }
         }
     }
 
-    visit(root, 0)
+    visit(root, 0, nil)
     return result
 }
 
 // 防重复点击：同一按钮 1 秒内只点一次。
 var lastPress: [String: Date] = [:]
-// 带旗会话上次尝试时间，避免用量限额等状态反复跳转。
-var sessionTried: [String: Date] = [:]
+// 带旗会话上次尝试状态（时间和连续未命中次数，避免用量限额等无按钮会话频繁空跳）。
+struct SessionAttempt {
+    var lastTime: Date
+    var missCount: Int
+}
+var sessionAttempts: [String: SessionAttempt] = [:]
+
+func retryInterval(for missCount: Int) -> TimeInterval {
+    let base = TimeInterval(sessionRetrySec)
+    if missCount <= 1 { return base }
+    if missCount == 2 { return base * 2 }
+    return min(base * 5, 300)
+}
 
 @discardableResult
 func pressButtons(_ buttons: [(AXUIElement, String)], pid: Int32, tag: String) -> Bool {
@@ -227,10 +266,20 @@ if !AXIsProcessTrusted() {
     try? FileManager.default.removeItem(atPath: promptMarkerPath)
 }
 
+func targetApps() -> [NSRunningApplication] {
+    var apps: [NSRunningApplication] = []
+    for bid in targetBundleIds {
+        apps.append(contentsOf: NSRunningApplication.runningApplications(withBundleIdentifier: bid))
+    }
+    return apps
+}
+
 if probe {
     log("PROBE：会话项状态 + 允许按钮")
-    for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
+    let t0 = Date()
+    for app in targetApps() {
         let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 2.0)
         guard let wins = attr(ax, "AXWindows") as? [AXUIElement] else { continue }
         for w in wins {
             let scan = scanWindow(w, collectFlags: true)
@@ -242,11 +291,11 @@ if probe {
             }
         }
     }
-    log("PROBE 结束")
+    log(String(format: "PROBE 结束 (%.2fs)", Date().timeIntervalSince(t0)))
     exit(0)
 }
 
-log("START target=\(bundleId) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms")
+log("START targets=\(targetBundleIds.joined(separator: ",")) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms")
 var ticks = 0
 var paused = false
 
@@ -258,9 +307,10 @@ while true {
     }
     if paused { log("RESUME：STOP 文件已删除"); paused = false }
     autoreleasepool {
-        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
+        for app in targetApps() {
             let pid = app.processIdentifier
             let ax = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(ax, 2.0)
             let (winsVal, winErr) = attrWithError(ax, "AXWindows")
             if winErr == .apiDisabled {
                 log("WAIT 运行期间辅助功能权限失效（kAXErrorAPIDisabled），将于 15s 后重启进程重检")
@@ -279,28 +329,43 @@ while true {
                 var chosen: (AXUIElement, String)?
                 var oldest = now
                 for (el, name, _) in scan.flaggedSessions {
-                    let t = sessionTried[name] ?? Date.distantPast
-                    if t < oldest { oldest = t; chosen = (el, name) }
+                    if let att = sessionAttempts[name] {
+                        let cooldown = retryInterval(for: att.missCount)
+                        if now.timeIntervalSince(att.lastTime) < cooldown { continue }
+                        if att.lastTime < oldest { oldest = att.lastTime; chosen = (el, name) }
+                    } else {
+                        oldest = Date.distantPast
+                        chosen = (el, name)
+                        break
+                    }
                 }
                 guard let (sessionEl, sessionName) = chosen else { continue }
-                if now.timeIntervalSince(oldest) < TimeInterval(sessionRetrySec) { continue }
 
-                sessionTried[sessionName] = now
                 log("FLAG 跳转 [\(sessionName.prefix(50))]")
                 let jr = AXUIElementPerformAction(sessionEl, "AXPress" as CFString)
-                if jr == .success {
-                    log("  跳转 AXPress -> ok")
-                } else {
-                    log("  跳转 AXPress -> err(\(jr.rawValue))")
+                log("  跳转 AXPress -> \(jr == .success ? "ok" : "err(\(jr.rawValue))")")
+
+                // 3) 渐进等待并多次快速扫描正文区（跳过侧栏），应对长会话 ListConversationTurns 渲染延迟（1-3s）。
+                let waitDelaysMs: [Int] = [max(switchWaitMs, 400), 700, 900, 1100]
+                var hitAfterJump = false
+                for delayMs in waitDelaysMs {
+                    Thread.sleep(forTimeInterval: TimeInterval(delayMs) / 1000.0)
+                    if let newWins = attr(ax, "AXWindows") as? [AXUIElement] {
+                        for nw in newWins {
+                            let rescan = scanWindow(nw, collectFlags: false)
+                            if pressButtons(rescan.allowButtons, pid: pid, tag: "跳转后") {
+                                hitAfterJump = true
+                            }
+                        }
+                    }
+                    if hitAfterJump { break }
                 }
 
-                // 3) 等渲染后再找允许按钮（窗口引用可能重建，重新取）。
-                Thread.sleep(forTimeInterval: TimeInterval(switchWaitMs) / 1000.0)
-                if let newWins = attr(ax, "AXWindows") as? [AXUIElement] {
-                    for nw in newWins {
-                        let rescan = scanWindow(nw, collectFlags: false)
-                        pressButtons(rescan.allowButtons, pid: pid, tag: "跳转后")
-                    }
+                if hitAfterJump {
+                    sessionAttempts.removeValue(forKey: sessionName)
+                } else {
+                    let prevMiss = sessionAttempts[sessionName]?.missCount ?? 0
+                    sessionAttempts[sessionName] = SessionAttempt(lastTime: Date(), missCount: prevMiss + 1)
                 }
             }
         }

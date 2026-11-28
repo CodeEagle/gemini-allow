@@ -106,15 +106,15 @@ cd gemini-allow
 
 ```ini
 # 目标按钮匹配特征（支持 | 分隔多条，保留快捷键后缀避免误点正文）
-ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return
+ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
 
 # 待办/异常会话标记
 FLAG_NEEDLE=需要注意|Needs attention
 
-# 带旗会话跳转冷却时间（秒）
+# 带旗会话起始冷却时间（秒，连续未命中会指数退避至上限 300s）
 SESSION_RETRY_SEC=60
 
-# 切换会话后等待界面渲染耗时（毫秒）
+# 切换会话后首次等待界面渲染耗时（毫秒，随后渐进重扫最多 ~3.5s）
 SWITCH_WAIT_MS=800
 
 # 日志心跳频率
