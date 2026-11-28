@@ -2,21 +2,20 @@
 # Default path: ~/.gemini-allow.conf
 # Reload configuration: launchctl kickstart -k gui/$(id -u)/local.gemini-allow
 
-# 只匹配并点击包含此 title 的按钮（权限确认卡片的「允许」按钮）。
-# 重要：请保留「键盘快捷键为 Command Return」后缀。
-# 若仅写「允许」，Gemini 回复正文中若出现「允许」两字，该段落渲染出的 AXButton 也可能被触发，
-# 导致误把"允许"文本发送进对话框，而非批准执行。
-ALLOW_NEEDLE=允许，键盘快捷键为 Command Return
+# 只匹配并点击包含此 title 的按钮（权限确认卡片的「允许」按钮），支持用 `|` 分隔多个特征。
+# 重要：必须保留快捷键后缀。若只写「允许」，Gemini 回复正文出现「允许」时可能会被误判为按钮，
+# 导致把"允许"文本发送进对话框，而非批准执行。
+ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return
 
 # 任务/会话列表项中表示"需要注意 / 待批准"的红色旗帜标记文本（AX 描述包含此词即视为带旗）。
-FLAG_NEEDLE=需要注意
+FLAG_NEEDLE=需要注意|Needs attention
 
 # 自动跳转至带旗会话后若未发现允许按钮，针对该会话的冷却时间（秒）。
 # 防止在用量限额、网络异常或等待用户输入的非批准状态下频繁来回切换会话。
 SESSION_RETRY_SEC=60
 
-# 切换会话后等待 UI 渲染完成的耗时（毫秒）。
+# 跳转会话后等待界面渲染完成的耗时（毫秒）。
 SWITCH_WAIT_MS=800
 
-# 日志心跳频率（tick 计数 × 0.4s）。25 约为 10 秒（实际因 AX 树遍历耗时可能略长）。
+# 日志心跳频率（tick 计数 × 0.4s）。25 约为 10 秒（实际因 AX 遍历耗时可能略长）。
 HEARTBEAT_TICKS=25

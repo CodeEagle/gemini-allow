@@ -105,11 +105,11 @@ cd gemini-allow
 ### 自定义配置 (`~/.gemini-allow.conf`)
 
 ```ini
-# 目标按钮匹配特征
-ALLOW_NEEDLE=允许，键盘快捷键为 Command Return
+# 目标按钮匹配特征（支持 | 分隔多条，保留快捷键后缀避免误点正文）
+ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return
 
 # 待办/异常会话标记
-FLAG_NEEDLE=需要注意
+FLAG_NEEDLE=需要注意|Needs attention
 
 # 带旗会话跳转冷却时间（秒）
 SESSION_RETRY_SEC=60

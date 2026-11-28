@@ -1,5 +1,6 @@
 import Cocoa
 import ApplicationServices
+import Darwin
 
 // gemini-allow:
 //   1. 当前会话有「允许」确认按钮 → 直接点掉
@@ -31,10 +32,14 @@ let bundleId = "com.google.GeminiMacOS"
 let home = NSHomeDirectory()
 let stopPath = home + "/.gemini-allow.STOP"
 let logPath = home + "/Library/Logs/gemini-allow.log"
+let waitMarkerPath = "/tmp/gemini-allow.wait"
+let promptMarkerPath = "/tmp/gemini-allow.prompted"
+let isLaunchd = (ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] != nil) || (getppid() == 1)
+let probe = CommandLine.arguments.contains("--probe")
 
-// 默认值，实际从 ~/.gemini-allow.conf 读取；改配置不必重编译。
-var allowNeedle = "允许，键盘快捷键为 Command Return"
-var flagNeedle = "需要注意"
+// 默认值，实际从 ~/.gemini-allow.conf 读取；改配置不必重编译。支持用 `|` 分隔多个匹配特征。
+var allowNeedleRaw = "允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return"
+var flagNeedleRaw = "需要注意|Needs attention"
 var sessionRetrySec = 60
 var switchWaitMs = 800
 var heartbeatTicks = 25
@@ -48,8 +53,8 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
         let key = parts[0].trimmingCharacters(in: .whitespaces)
         let val = String(parts[1]).trimmingCharacters(in: .whitespaces)
         switch key {
-            case "ALLOW_NEEDLE" where !val.isEmpty: allowNeedle = val
-            case "FLAG_NEEDLE" where !val.isEmpty: flagNeedle = val
+            case "ALLOW_NEEDLE" where !val.isEmpty: allowNeedleRaw = val
+            case "FLAG_NEEDLE" where !val.isEmpty: flagNeedleRaw = val
             case "SESSION_RETRY_SEC": if let n = Int(val), n > 0 { sessionRetrySec = n }
             case "SWITCH_WAIT_MS": if let n = Int(val), n >= 0 { switchWaitMs = n }
             case "HEARTBEAT_TICKS": if let n = Int(val), n > 0 { heartbeatTicks = n }
@@ -57,11 +62,27 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
         }
     }
 }
-// 这些词一律不点，优先级高于 allowNeedle。
-let denyWords = ["拒绝", "不允许", "取消", "删除", "安装", "Don't Allow", "Deny", "Cancel", "Delete",
-                 "Install", "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"]
+
+let allowNeedles = allowNeedleRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+let flagNeedles = flagNeedleRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+
+// 这些词一律不点，优先级高于 allowNeedles。
+let denyWords = [
+    "拒绝", "不允许", "取消", "删除", "安装", "以后再说",
+    "Don't Allow", "Don’t Allow", "Deny", "Cancel", "Delete", "Install", "Not now",
+    "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"
+]
 
 let fmt = ISO8601DateFormatter()
+func rotateLogIfNeeded() {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: logPath),
+          let size = attrs[.size] as? NSNumber,
+          size.int64Value > 5_000_000 else { return }
+    let backupPath = logPath + ".1"
+    try? FileManager.default.removeItem(atPath: backupPath)
+    try? FileManager.default.moveItem(atPath: logPath, toPath: backupPath)
+}
+
 func log(_ msg: String) {
     let line = "\(fmt.string(from: Date())) \(msg)\n"
     print(line, terminator: "")
@@ -76,12 +97,32 @@ func log(_ msg: String) {
     }
 }
 
-func attr(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
-    var v: CFTypeRef?
-    guard AXUIElementCopyAttributeValue(el, key as CFString, &v) == .success else { return nil }
-    return v
+func restartSelf(after seconds: TimeInterval) -> Never {
+    Thread.sleep(forTimeInterval: seconds)
+    if isLaunchd {
+        // 交由 launchd KeepAlive 拉起全新 PID，避免同进程内 AXIsProcessTrusted() 缓存死锁
+        exit(1)
+    } else {
+        let exe = CommandLine.arguments[0]
+        var cArgs = CommandLine.arguments.map { strdup($0) }
+        cArgs.append(nil)
+        execv(exe, &cArgs)
+        exit(1)
+    }
 }
+
+func attrWithError(_ el: AXUIElement, _ key: String) -> (CFTypeRef?, AXError) {
+    var v: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(el, key as CFString, &v)
+    return (err == .success ? v : nil, err)
+}
+
+func attr(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
+    return attrWithError(el, key).0
+}
+
 func str(_ el: AXUIElement, _ key: String) -> String { (attr(el, key) as? String) ?? "" }
+
 func point(_ el: AXUIElement) -> CGPoint? {
     guard let v = attr(el, "AXPosition"), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
     var p = CGPoint.zero
@@ -89,16 +130,53 @@ func point(_ el: AXUIElement) -> CGPoint? {
     return p
 }
 
-func walk(_ el: AXUIElement, _ depth: Int, _ visit: (AXUIElement, String, String) -> Void) {
-    if depth > 40 { return }
-    let role = str(el, "AXRole")
-    let title = str(el, "AXTitle")
-    let desc = str(el, "AXDescription")
-    let name = title.isEmpty ? desc : title
-    visit(el, role, name)
-    if let kids = attr(el, "AXChildren") as? [AXUIElement] {
-        for k in kids.prefix(400) { walk(k, depth + 1, visit) }
+func size(_ el: AXUIElement) -> CGSize? {
+    guard let v = attr(el, "AXSize"), CFGetTypeID(v) == AXValueGetTypeID() else { return nil }
+    var s = CGSize.zero
+    AXValueGetValue(v as! AXValue, .cgSize, &s)
+    return s
+}
+
+struct WindowScan {
+    var allowButtons: [(AXUIElement, String)] = []
+    var flaggedSessions: [(AXUIElement, String, CGPoint)] = []
+}
+
+// 单次遍历同时收集「允许」按钮与「带旗」会话，并仅对 AXButton 读取文本属性，大幅减少 AX IPC 次数。
+func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
+    var result = WindowScan()
+    var visited = 0
+
+    func visit(_ el: AXUIElement, _ depth: Int) {
+        if depth > 50 || visited >= 8000 { return }
+        visited += 1
+        let role = str(el, "AXRole")
+        if role == "AXButton" {
+            let title = str(el, "AXTitle")
+            let name = title.isEmpty ? str(el, "AXDescription") : title
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if allowNeedles.contains(where: { trimmed.contains($0) }),
+                   !denyWords.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
+                    result.allowButtons.append((el, trimmed))
+                } else if collectFlags, flagNeedles.contains(where: { name.contains($0) }) {
+                    // AXSize > 0 过滤虚拟化离屏节点，兼容窗口靠左或多屏负坐标。
+                    if let p = point(el), let s = size(el), s.width > 0, s.height > 0 {
+                        result.flaggedSessions.append((el, name, p))
+                    }
+                }
+            }
+        }
+        if let kids = attr(el, "AXChildren") as? [AXUIElement] {
+            for k in kids.prefix(2500) {
+                if visited >= 8000 { break }
+                visit(k, depth + 1)
+            }
+        }
     }
+
+    visit(root, 0)
+    return result
 }
 
 // 防重复点击：同一按钮 1 秒内只点一次。
@@ -106,16 +184,12 @@ var lastPress: [String: Date] = [:]
 // 带旗会话上次尝试时间，避免用量限额等状态反复跳转。
 var sessionTried: [String: Date] = [:]
 
-// 在给定根元素里找并点掉「允许」按钮，返回是否点到。
-func pressAllow(in root: AXUIElement, pid: Int32, tag: String) -> Bool {
+@discardableResult
+func pressButtons(_ buttons: [(AXUIElement, String)], pid: Int32, tag: String) -> Bool {
     var did = false
-    walk(root, 0) { el, role, name in
-        guard role == "AXButton" else { return }
-        let t = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard t.contains(allowNeedle) else { return }
-        guard !denyWords.contains(where: { t.localizedCaseInsensitiveContains($0) }) else { return }
+    for (el, t) in buttons {
         let key = "\(pid)|\(t)"
-        if let last = lastPress[key], Date().timeIntervalSince(last) < 1.0 { return }
+        if let last = lastPress[key], Date().timeIntervalSince(last) < 1.0 { continue }
         lastPress[key] = Date()
         let err = AXUIElementPerformAction(el, "AXPress" as CFString)
         log("PRESS[\(tag)] [\(t)] -> \(err == .success ? "ok" : "err(\(err.rawValue))")")
@@ -124,39 +198,47 @@ func pressAllow(in root: AXUIElement, pid: Int32, tag: String) -> Bool {
     return did
 }
 
-// 找会话列表里所有带旗（"需要注意"）且可见的会话项。
-func flaggedSessions(in root: AXUIElement) -> [(AXUIElement, String)] {
-    var out: [(AXUIElement, String)] = []
-    walk(root, 0) { el, role, name in
-        guard role == "AXButton", name.contains(flagNeedle) else { return }
-        // 只处理真正在屏幕上的项（有些历史项 pos=(0,900) size=0，是虚拟节点）。
-        if let p = point(el), p.x > 100, p.y >= 0 { out.append((el, name)) }
-    }
-    return out
-}
+rotateLogIfNeeded()
 
+// macOS 启动/登录瞬间 TCC 可能尚未就绪，AXIsProcessTrusted() 一旦在同进程返回 false 会被缓存。
+// 因此首次遇到 false 时不弹窗、等待 15s 后重启进程重检；二次仍 false 才弹一次系统授权提示。
 if !AXIsProcessTrusted() {
-    _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-}
-while !AXIsProcessTrusted() {
-    log("WAIT 辅助功能授权：系统设置 > 隐私与安全性 > 辅助功能，勾选 gemini-allow")
-    Thread.sleep(forTimeInterval: 30)
+    if probe {
+        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        log("WAIT 辅助功能未授权，无法执行 --probe；请在系统设置 > 隐私与安全性 > 辅助功能中勾选")
+        exit(1)
+    }
+
+    let fm = FileManager.default
+    if fm.fileExists(atPath: waitMarkerPath) {
+        if !fm.fileExists(atPath: promptMarkerPath) {
+            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+            fm.createFile(atPath: promptMarkerPath, contents: nil)
+        }
+        log("WAIT 辅助功能授权：系统设置 > 隐私与安全性 > 辅助功能，勾选 gemini-allow（将于 30s 后重启重检）")
+        restartSelf(after: 30)
+    } else {
+        fm.createFile(atPath: waitMarkerPath, contents: nil)
+        log("WAIT 辅助功能授权尚未就绪（可能是开机 TCC 初始化竞态，将于 15s 后重启进程重检）")
+        restartSelf(after: 15)
+    }
+} else {
+    try? FileManager.default.removeItem(atPath: waitMarkerPath)
+    try? FileManager.default.removeItem(atPath: promptMarkerPath)
 }
 
-let probe = CommandLine.arguments.contains("--probe")
 if probe {
     log("PROBE：会话项状态 + 允许按钮")
     for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
         let ax = AXUIElementCreateApplication(app.processIdentifier)
         guard let wins = attr(ax, "AXWindows") as? [AXUIElement] else { continue }
         for w in wins {
-            for (el, name) in flaggedSessions(in: w) {
-                let p = point(el) ?? .zero
+            let scan = scanWindow(w, collectFlags: true)
+            for (_, name, p) in scan.flaggedSessions {
                 log("  🚩 \(name.prefix(50)) @(\(Int(p.x)),\(Int(p.y)))")
             }
-            walk(w, 0) { el, role, name in
-                guard role == "AXButton", name.contains(allowNeedle) else { return }
-                log("  ✅ 允许按钮: \(name.prefix(50))")
+            for (_, t) in scan.allowButtons {
+                log("  ✅ 允许按钮: \(t.prefix(50))")
             }
         }
     }
@@ -164,7 +246,7 @@ if probe {
     exit(0)
 }
 
-log("START target=\(bundleId) allow=\(allowNeedle) flag=\(flagNeedle) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms")
+log("START target=\(bundleId) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms")
 var ticks = 0
 var paused = false
 
@@ -179,18 +261,24 @@ while true {
         for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleId) {
             let pid = app.processIdentifier
             let ax = AXUIElementCreateApplication(pid)
-            guard let wins = attr(ax, "AXWindows") as? [AXUIElement] else { continue }
+            let (winsVal, winErr) = attrWithError(ax, "AXWindows")
+            if winErr == .apiDisabled {
+                log("WAIT 运行期间辅助功能权限失效（kAXErrorAPIDisabled），将于 15s 后重启进程重检")
+                restartSelf(after: 15)
+            }
+            guard let wins = winsVal as? [AXUIElement] else { continue }
             for w in wins {
+                let scan = scanWindow(w, collectFlags: true)
+
                 // 1) 当前会话先找允许按钮。
-                if pressAllow(in: w, pid: pid, tag: "当前") { continue }
+                if pressButtons(scan.allowButtons, pid: pid, tag: "当前") { continue }
 
                 // 2) 当前没有 → 找带旗会话，挑最久未尝试的一个跳进去。
-                let flagged = flaggedSessions(in: w)
-                guard !flagged.isEmpty else { continue }
+                guard !scan.flaggedSessions.isEmpty else { continue }
                 let now = Date()
                 var chosen: (AXUIElement, String)?
                 var oldest = now
-                for (el, name) in flagged {
+                for (el, name, _) in scan.flaggedSessions {
                     let t = sessionTried[name] ?? Date.distantPast
                     if t < oldest { oldest = t; chosen = (el, name) }
                 }
@@ -200,12 +288,19 @@ while true {
                 sessionTried[sessionName] = now
                 log("FLAG 跳转 [\(sessionName.prefix(50))]")
                 let jr = AXUIElementPerformAction(sessionEl, "AXPress" as CFString)
-                log("  跳转 AXPress -> \(jr == .success ? "ok" : "err(\(jr.rawValue))")")
+                if jr == .success {
+                    log("  跳转 AXPress -> ok")
+                } else {
+                    log("  跳转 AXPress -> err(\(jr.rawValue))")
+                }
 
                 // 3) 等渲染后再找允许按钮（窗口引用可能重建，重新取）。
                 Thread.sleep(forTimeInterval: TimeInterval(switchWaitMs) / 1000.0)
                 if let newWins = attr(ax, "AXWindows") as? [AXUIElement] {
-                    for nw in newWins { _ = pressAllow(in: nw, pid: pid, tag: "跳转后") }
+                    for nw in newWins {
+                        let rescan = scanWindow(nw, collectFlags: false)
+                        pressButtons(rescan.allowButtons, pid: pid, tag: "跳转后")
+                    }
                 }
             }
         }
