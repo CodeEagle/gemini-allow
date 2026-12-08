@@ -5,7 +5,7 @@
 # 只匹配并点击包含此 title 的按钮（权限确认卡片的「允许」按钮），支持用 `|` 分隔多个特征。
 # 重要：必须保留快捷键后缀。若只写「允许」，Gemini 回复正文出现「允许」时可能会被误判为按钮，
 # 导致把"允许"文本发送进对话框，而非批准执行。
-ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
+ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许, keyboard shortcut Command Return|允许，keyboard shortcut Command Return|允许一次，键盘快捷键为 Command Return|允许一次, keyboard shortcut Command Return|允许一次，keyboard shortcut Command Return|继续，键盘快捷键为 Command Return|继续, keyboard shortcut Command Return|继续，keyboard shortcut Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Allow once，键盘快捷键为 Command Return|Continue, keyboard shortcut Command Return|Continue，键盘快捷键为 Command Return
 
 # 任务/会话列表项中表示"需要注意 / 待批准"的红色旗帜标记文本（AX 描述包含此词即视为带旗）。
 FLAG_NEEDLE=需要注意|Needs attention
