@@ -1,6 +1,7 @@
 import Cocoa
 import ApplicationServices
 import Darwin
+import SQLite3
 
 // gemini-allow:
 //   1. 当前会话有「允许」确认按钮 → 直接点掉
@@ -16,8 +17,9 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
       gemini-allow [options]
 
     Options:
-      --probe       Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
-      -h, --help    Show this help message.
+      --probe             Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
+      --probe-chat <id>   Switch to sidebar conversation <id>, inspect latest rows and exit.
+      -h, --help          Show this help message.
 
     Control:
       Pause:   touch ~/.gemini-allow.STOP
@@ -34,15 +36,43 @@ let stopPath = home + "/.gemini-allow.STOP"
 let logPath = home + "/Library/Logs/gemini-allow.log"
 let waitMarkerPath = "/tmp/gemini-allow.wait"
 let promptMarkerPath = "/tmp/gemini-allow.prompted"
+let dumpTriggerPath = "/tmp/gemini-allow.dump"
+let dumpOutputPath = "/tmp/gemini-allow.axdump.txt"
 let isLaunchd = (ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] != nil) || (getppid() == 1)
 let probe = CommandLine.arguments.contains("--probe")
+let probeChatId: String? = {
+    if let idx = CommandLine.arguments.firstIndex(of: "--probe-chat"), idx + 1 < CommandLine.arguments.count {
+        return CommandLine.arguments[idx + 1]
+    }
+    return nil
+}()
 
 // 默认值，实际从 ~/.gemini-allow.conf 读取；改配置不必重编译。支持用 `|` 分隔多个匹配特征。
 var allowNeedleRaw = "允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return"
-var flagNeedleRaw = "需要注意|Needs attention"
+var flagNeedleRaw = "需要注意|Needs attention|失败|Failed"
 var sessionRetrySec = 60
 var switchWaitMs = 800
 var heartbeatTicks = 25
+var autoContinueEnabled = false
+var autoContinueDiagWatchEnabled = true
+var autoContinueStructuralEnabled = true
+var autoContinueText = "继续"
+var autoContinueErrorNeedleRaw = "连接已中断|网络连接已中断|管道已关闭|管道关闭|连接管道|会话异常结束|出了点问题|发生错误。请重试|用时过长|我无法完成该请求|暂时无法使用|请检查网络连接，然后重试|无法完成该搜索。请重试|完成该操作时出了点问题|Failed to send|Can’t reach Gemini|Offline. Waiting for connection|Waiting for connection|Your connection was interrupted|The session ended unexpectedly|Something went wrong|That took too long|temporarily unavailable|broken pipe|channel is closed|channel was closed|connection closed|stream closed|工具调用步数上限|单轮工具调用|步数上限|请直接回复 「继续」|请直接回复「继续」|请回复「继续」|请回复 「继续」|请直接回复“继续”|请回复“继续”|请直接回复继续|请回复继续|直接回复「继续」|直接回复 「继续」|直接回复“继续”|直接回复继续|直接回一句「终端已连接，继续」|回复「终端已连接，继续」|回复“继续”即可|回复 「继续」|回复「继续」|回复“继续”|桌面端 回复 「继续」|桌面端回复「继续」|桌面端回复 「继续」|未挂载本机工作目录|未挂载本机|来自未挂载|本地连接流刚好断开|本地连接中断|本地连接休眠断开|本地连接未挂载|本地桥接刚好又断开|本机连接休眠断开|本机连接刚断开|本机连接刚刚断开|本机连接未挂载|本机文件与终端通道离线|暂时断开了本机目录与终端通道|当前对话窗口仍处于纯云端对话模式|当前回合的本地工具连接窗口已到期|未挂载本机文件系统读写工具|本机执行桥接恢复|恢复本地连接后|恢复本地设备连接后|恢复本机连接后|恢复本机执行通道后|等待用户连接恢复|连接恢复后告诉我|连接恢复后点一下或回我|重连后直接回复|本机 Mac 连接未挂载|Mac 连接未挂载|本机 Mac 工作区连接仍处于断开状态|工作区连接仍处于断开状态|恢复本机工作区连接后回复「已重连」|恢复本机工作区连接后回复|本机文件与终端通道重新挂上|恢复连接后回复“继续”|恢复连接后回复「继续」|恢复连接后回复 「继续」|恢复连接后告知我|本机客户端连接刚刚断开|客户端连接刚刚断开|客户端连接断开|暂未直接挂载你的本机|未挂载你的本地仓库目录|未挂载你的本机|桌面端确认本机连接|桌面端重新连接|本地设备连接断开|本机终端通道断开|本机通道断开|本机桥接断开|本地桥接断开|reply \"continue\"|reply 'continue'|tool call limit|step limit"
+var autoContinueDenyNeedleRaw = "已达到用量上限|已达到当前用量限额|You’ve reached your usage limit|usage limit|用量限额已满|需要重新登录|sign in again|你已让系统停止回答|You stopped this response|抱歉，我没有权限完成该请求|don't have access|don’t have access|我无法帮助处理该请求|无法协助处理|can't help with that|can’t help with that|你的请求已取消|Your request was cancelled|Your request was canceled"
+var autoContinueWatchBadgeRaw = "未读|Unread|准备就绪|Ready|将在恢复联网后发送|Sending when back online"
+var autoContinueWatchSessionsRaw = ""
+var autoContinueTitlePrefixRaw = ""
+var autoContinueSweepTopN = 15
+var autoContinueSweepCooldownSec = 1800
+var autoContinueCooldownSec = 90
+var autoContinueMaxRetries = 3
+let shortOnlyErrorNeedles: Set<String> = [
+    "出了点问题", "发生错误。请重试", "Something went wrong",
+    "用时过长", "That took too long", "我无法完成该请求", "暂时无法使用",
+    "连接已中断", "网络连接已中断", "Your connection was interrupted",
+    "Can’t reach Gemini", "Failed to send", "请检查网络连接，然后重试",
+    "无法完成该搜索。请重试", "完成该操作时出了点问题"
+]
 let confPath = home + "/.gemini-allow.conf"
 if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
     for raw in conf.split(separator: "\n") {
@@ -58,6 +88,34 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             case "SESSION_RETRY_SEC": if let n = Int(val), n > 0 { sessionRetrySec = n }
             case "SWITCH_WAIT_MS": if let n = Int(val), n >= 0 { switchWaitMs = n }
             case "HEARTBEAT_TICKS": if let n = Int(val), n > 0 { heartbeatTicks = n }
+            case "AUTO_CONTINUE_ENABLED":
+                switch val.lowercased() {
+                    case "1", "true", "yes": autoContinueEnabled = true
+                    case "0", "false", "no": autoContinueEnabled = false
+                    default: break
+                }
+            case "AUTO_CONTINUE_DIAG_WATCH":
+                switch val.lowercased() {
+                    case "1", "true", "yes": autoContinueDiagWatchEnabled = true
+                    case "0", "false", "no": autoContinueDiagWatchEnabled = false
+                    default: break
+                }
+            case "AUTO_CONTINUE_STRUCTURAL_RULES":
+                switch val.lowercased() {
+                    case "1", "true", "yes": autoContinueStructuralEnabled = true
+                    case "0", "false", "no": autoContinueStructuralEnabled = false
+                    default: break
+                }
+            case "AUTO_CONTINUE_TEXT" where !val.isEmpty: autoContinueText = val
+            case "AUTO_CONTINUE_ERROR_NEEDLE" where !val.isEmpty: autoContinueErrorNeedleRaw = val
+            case "AUTO_CONTINUE_DENY_NEEDLE" where !val.isEmpty: autoContinueDenyNeedleRaw = val
+            case "AUTO_CONTINUE_WATCH_BADGE": autoContinueWatchBadgeRaw = val
+            case "AUTO_CONTINUE_WATCH_SESSIONS": autoContinueWatchSessionsRaw = val
+            case "AUTO_CONTINUE_TITLE_PREFIX": autoContinueTitlePrefixRaw = val
+            case "AUTO_CONTINUE_SWEEP_TOP_N": if let n = Int(val), n >= 0 { autoContinueSweepTopN = n }
+            case "AUTO_CONTINUE_SWEEP_COOLDOWN_SEC": if let n = Int(val), n > 0 { autoContinueSweepCooldownSec = n }
+            case "AUTO_CONTINUE_COOLDOWN_SEC": if let n = Int(val), n > 0 { autoContinueCooldownSec = n }
+            case "AUTO_CONTINUE_MAX_RETRIES": if let n = Int(val), n > 0 { autoContinueMaxRetries = n }
             default: break
         }
     }
@@ -65,6 +123,11 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
 
 let allowNeedles = allowNeedleRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
 let flagNeedles = flagNeedleRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+let autoContinueErrorNeedles = autoContinueErrorNeedleRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+let autoContinueDenyNeedles = autoContinueDenyNeedleRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+let continueWatchBadges = autoContinueWatchBadgeRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+let continueWatchSessions = autoContinueWatchSessionsRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+let autoContinueTitlePrefixes = autoContinueTitlePrefixRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
 
 // 这些词一律不点，优先级高于 allowNeedles。
 let denyWords = [
@@ -137,74 +200,1215 @@ func size(_ el: AXUIElement) -> CGSize? {
     return s
 }
 
-struct WindowScan {
-    var allowButtons: [(AXUIElement, String)] = []
-    var flaggedSessions: [(AXUIElement, String, CGPoint)] = []
+func copyTitleAndDesc(_ el: AXUIElement) -> (String, String) {
+    var rawValues: CFArray?
+    let keys = ["AXTitle", "AXDescription"] as CFArray
+    let err = AXUIElementCopyMultipleAttributeValues(el, keys, [], &rawValues)
+    guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 2 else {
+        if err == .cannotComplete { return ("", "") }
+        return (str(el, "AXTitle"), str(el, "AXDescription"))
+    }
+    let title = (arr[0] as? String) ?? ""
+    let desc = (arr[1] as? String) ?? ""
+    return (title, desc)
 }
 
-// 单次遍历收集「允许」按钮与「带旗」会话：
-// 1. 仅对 AXButton 读取文本属性，大幅减少 AX IPC 次数。
-// 2. 遇到侧栏 AXOutline 时：若不采集红旗则直接跳过；采集红旗时跳过视口外的离屏 AXRow，避免每轮遍历数百个历史行拖慢响应。
-func scanWindow(_ root: AXUIElement, collectFlags: Bool) -> WindowScan {
-    var result = WindowScan()
-    var visited = 0
+func copyRoleAndId(_ el: AXUIElement) -> (role: String, id: String, err: AXError) {
+    var rawValues: CFArray?
+    let keys = ["AXRole", "AXIdentifier"] as CFArray
+    let err = AXUIElementCopyMultipleAttributeValues(el, keys, [], &rawValues)
+    guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 2 else {
+        if err == .cannotComplete { return ("", "", .cannotComplete) }
+        let (roleVal, roleErr) = attrWithError(el, "AXRole")
+        return ((roleVal as? String) ?? "", str(el, "AXIdentifier"), roleErr)
+    }
+    let role = (arr[0] as? String) ?? ""
+    let ident = (arr[1] as? String) ?? ""
+    return (role, ident, .success)
+}
 
-    func visit(_ el: AXUIElement, _ depth: Int, _ outlineBounds: CGRect?) {
-        if depth > 50 || visited >= 8000 { return }
-        visited += 1
-        let role = str(el, "AXRole")
+func copyStaticText(_ el: AXUIElement) -> String {
+    var rawValues: CFArray?
+    let keys = ["AXValue", "AXTitle"] as CFArray
+    let err = AXUIElementCopyMultipleAttributeValues(el, keys, [], &rawValues)
+    guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 2 else {
+        if err == .cannotComplete { return "" }
+        let val = str(el, "AXValue")
+        return val.isEmpty ? str(el, "AXTitle") : val
+    }
+    if let val = arr[0] as? String, !val.isEmpty { return val }
+    return (arr[1] as? String) ?? ""
+}
 
-        if role == "AXOutline" {
-            if !collectFlags { return }
-            let bounds: CGRect?
-            if let op = point(el), let os = size(el), os.width > 0, os.height > 0 {
-                bounds = CGRect(origin: op, size: os)
-            } else {
-                bounds = nil
-            }
-            if let kids = attr(el, "AXChildren") as? [AXUIElement] {
-                for k in kids.prefix(2500) {
-                    if visited >= 8000 { break }
-                    visit(k, depth + 1, bounds)
-                }
-            }
-            return
+func isAttributeSettable(_ el: AXUIElement, _ key: String) -> Bool {
+    var settable: DarwinBoolean = false
+    let err = AXUIElementIsAttributeSettable(el, key as CFString, &settable)
+    return err == .success && settable.boolValue
+}
+
+func isElementEnabled(_ el: AXUIElement) -> Bool {
+    return (attr(el, "AXEnabled") as? Bool) ?? true
+}
+
+func copyFrame(_ el: AXUIElement) -> CGRect? {
+    var rawValues: CFArray?
+    let keys = ["AXPosition", "AXSize"] as CFArray
+    let err = AXUIElementCopyMultipleAttributeValues(el, keys, [], &rawValues)
+    guard err == .success, let arr = rawValues as? [AnyObject], arr.count == 2 else {
+        if err == .cannotComplete { return nil }
+        guard let p = point(el), let s = size(el) else { return nil }
+        return CGRect(origin: p, size: s)
+    }
+    let posObj = arr[0] as CFTypeRef
+    let sizeObj = arr[1] as CFTypeRef
+    guard CFGetTypeID(posObj) == AXValueGetTypeID(),
+          CFGetTypeID(sizeObj) == AXValueGetTypeID() else { return nil }
+    let posVal = posObj as! AXValue
+    let sizeVal = sizeObj as! AXValue
+    guard AXValueGetType(posVal) == .cgPoint,
+          AXValueGetType(sizeVal) == .cgSize else { return nil }
+    var p = CGPoint.zero
+    var s = CGSize.zero
+    guard AXValueGetValue(posVal, .cgPoint, &p),
+          AXValueGetValue(sizeVal, .cgSize, &s) else { return nil }
+    return CGRect(origin: p, size: s)
+}
+
+let errorViewIds: Set<String> = [
+    "chat.failedTurnErrorView",
+    "chat.noResponseBannerView",
+    "chat.emptyAgentTurnBannerView"
+]
+let retryButtonId = "chat.interruptedTurnRetryButton"
+let composerInputId = "chat_input_text_field"
+let settingsSearchFieldId = "settings_search_field"
+let sendButtonId = "send_button"
+let micButtonId = "mic_button"
+let stopButtonId = "stop_button"
+
+func isSettingsSearchElement(_ ident: String, desc: String, ph: String) -> Bool {
+    return ident == settingsSearchFieldId || desc == "搜索设置" || ph == "搜索"
+}
+
+func isStopButton(_ trimmed: String, ident: String) -> Bool {
+    if ident == stopButtonId { return true }
+    if trimmed.contains("浏览器") || trimmed.contains("browser") || trimmed.contains("选择") || trimmed.contains("selecting") {
+        return false
+    }
+    return trimmed == "停止" || trimmed == "Stop" || trimmed.contains("停止回答") || trimmed.contains("停止任务") || trimmed.contains("Stop response") || trimmed.contains("Stop task")
+}
+
+func isSendButton(_ trimmed: String, ident: String) -> Bool {
+    if ident == micButtonId || ident == stopButtonId || ident == "chatInput.queuedPrompt.sendButton" {
+        return false
+    }
+    if ident == sendButtonId { return true }
+    if trimmed.contains("反馈") || trimmed.contains("feedback") || trimmed.contains("邮件") || trimmed.contains("email") || trimmed.contains("Send text") || trimmed.contains("队列") || trimmed.contains("Queue") || trimmed.contains("queue") || trimmed.contains("麦克风") || trimmed.contains("microphone") {
+        return false
+    }
+    return trimmed == "提交" || trimmed == "Submit" || trimmed == "发送" || trimmed == "Send" || trimmed.contains("发送（Return") || trimmed.contains("发送 (Return") || trimmed.contains("Send (return)") || trimmed.contains("Send (Return)")
+}
+
+func isRetryButton(_ trimmed: String, ident: String) -> Bool {
+    if ident == retryButtonId { return true }
+    if trimmed.contains("上传") || trimmed.contains("upload") { return false }
+    return trimmed == "重试" || trimmed == "Try again" || trimmed == "Retry"
+}
+
+func normalizeSessionKey(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    for prefix in ["Gemini - ", "Gemini – ", "Gemini — "] where s.hasPrefix(prefix) {
+        s = String(s.dropFirst(prefix.count))
+        break
+    }
+    let statusSuffixes = [
+        "，需要注意", ", Needs attention", "，Needs attention",
+        "，进行中", ", 进行中", ", In progress", "，In progress",
+        "，失败", ", Failed", "，Failed",
+        "，未读", ", Unread", "，Unread",
+        "，准备就绪", ", Ready", "，Ready",
+        "，将在恢复联网后发送", ", Sending when back online"
+    ]
+    for suf in statusSuffixes where s.hasSuffix(suf) {
+        s = String(s.dropLast(suf.count))
+    }
+    if ((s.hasPrefix("“") && s.hasSuffix("”")) || (s.hasPrefix("\"") && s.hasSuffix("\""))) && s.count >= 2 {
+        s = String(s.dropFirst().dropLast())
+    }
+    return s.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func isSidebarInProgress(_ raw: String) -> Bool {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lower = s.lowercased()
+    return s.hasSuffix("，进行中")
+        || s.hasSuffix(", 进行中")
+        || lower.hasSuffix(", in progress")
+        || lower.hasSuffix("，in progress")
+}
+
+func isAutoContinueAllowedTitle(_ rawTitle: String) -> Bool {
+    if autoContinueTitlePrefixes.isEmpty { return true }
+    let norm = normalizeSessionKey(rawTitle)
+    guard !norm.isEmpty else { return false }
+    return autoContinueTitlePrefixes.contains(where: { norm.hasPrefix($0) })
+}
+
+let leafRoles: Set<String> = [
+    "AXStaticText", "AXImage", "AXScrollBar", "AXValueIndicator",
+    "AXSlider", "AXProgressIndicator", "AXBusyIndicator", "AXSplitter",
+    "AXRuler", "AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem", "AXToolbar",
+    "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox",
+    "AXIncrementor", "AXTextField", "AXTextArea", "AXLink", "AXColumn"
+]
+
+struct WindowScan {
+    var allowButtons: [(AXUIElement, String)] = []
+    var flaggedSessions: [(AXUIElement, String, String, CGPoint)] = []
+    var continueWatchSessions: [(AXUIElement, String, String, CGPoint)] = []
+    var sweepCandidateSessions: [(AXUIElement, String, String, CGPoint)] = []
+    var inProgressConvIds: Set<String> = []
+    var sidebarTitleMap: [String: String] = [:]
+    var visited: Int = 0
+    var usedVisibleRows: Bool = false
+    var timedOut: Bool = false
+    var isSettingsWindow: Bool = false
+    var isStreaming: Bool = false
+    var errorReason: String? = nil
+    var hasDenyError: Bool = false
+    var composerInput: AXUIElement? = nil
+    var composerInputIsExact: Bool = false
+    var sendButton: AXUIElement? = nil
+    var retryButton: AXUIElement? = nil
+    var retryButtonIsExact: Bool = false
+    var scrollToBottomButton: AXUIElement? = nil
+    var rowsChecked: Int = 0
+    var textRowsChecked: Int = 0
+    var invalidRowsHit: Int = 0
+    var isRemoteSynced: Bool = false
+    var latestTextSample: String = ""
+}
+
+final class ChatStoreMetaObserver {
+    private let geminiCacheBase = home + "/Library/Caches/com.google.GeminiMacOS/Gemini"
+    private var lastRefreshTime: Date = .distantPast
+    private let refreshIntervalSec: TimeInterval = 4.0
+    private var hasSeededInitial = false
+    private var lastSeenRemoteSyncMsgIdx: [String: Int] = [:]
+
+    var robinToSidebarId: [String: String] = [:]
+    var remoteSyncedSidebarIds: Set<String> = []
+    var titleKeyToSidebarId: [String: String] = [:]
+
+    func refreshIfNeeded(now: Date = Date(), seedOnly: Bool = false) -> Set<String> {
+        guard seedOnly || now.timeIntervalSince(lastRefreshTime) >= refreshIntervalSec else {
+            return []
         }
+        return refreshNow(seedOnly: seedOnly)
+    }
 
-        if role == "AXRow", let bounds = outlineBounds {
-            if let rp = point(el), let rs = size(el) {
-                if rs.height <= 0 || (rp.y + rs.height) < (bounds.minY - 4) || rp.y > (bounds.maxY + 4) {
-                    return
-                }
+    @discardableResult
+    func forceRefresh() -> Set<String> {
+        return refreshNow(seedOnly: !hasSeededInitial)
+    }
+
+    private func discoverStorePaths() -> [String] {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(atPath: geminiCacheBase) else { return [] }
+        var paths: [String] = []
+        for name in entries where name.hasPrefix("user") {
+            let p = geminiCacheBase + "/" + name + "/ChatInfo2.store"
+            if fm.fileExists(atPath: p) {
+                paths.append(p)
             }
         }
+        return paths.sorted()
+    }
 
-        if role == "AXButton" {
-            let title = str(el, "AXTitle")
-            let name = title.isEmpty ? str(el, "AXDescription") : title
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                if allowNeedles.contains(where: { trimmed.contains($0) }),
-                   !denyWords.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
-                    result.allowButtons.append((el, trimmed))
-                } else if collectFlags, flagNeedles.contains(where: { name.contains($0) }) {
-                    if let p = point(el), let s = size(el), s.width > 0, s.height > 0 {
-                        result.flaggedSessions.append((el, name, p))
+    private func refreshNow(seedOnly: Bool) -> Set<String> {
+        lastRefreshTime = Date()
+        var newRobinMap: [String: String] = [:]
+        var newRemoteSynced: Set<String> = []
+        var newlyTriggered: Set<String> = []
+
+        for dbPath in discoverStorePaths() {
+            var db: OpaquePointer?
+            let openRc = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
+            guard openRc == SQLITE_OK, let handle = db else {
+                if let h = db { sqlite3_close(h) }
+                continue
+            }
+            defer { sqlite3_close(handle) }
+            sqlite3_busy_timeout(handle, 50)
+
+            // 仅查询非加密元数据列（绝对不读取 ZENCRYPTEDPROTOBYTES）
+            var mapStmt: OpaquePointer?
+            let mapSql = "SELECT ZCHATUUID, ZROBINCONVERSATIONID FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID IS NOT NULL AND ZROBINCONVERSATIONID IS NOT NULL AND ZROBINCONVERSATIONID != ''"
+            if sqlite3_prepare_v2(handle, mapSql, -1, &mapStmt, nil) == SQLITE_OK, let stmt = mapStmt {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    guard let cUuid = sqlite3_column_text(stmt, 0),
+                          let cRobin = sqlite3_column_text(stmt, 1) else { continue }
+                    let uuid = String(cString: cUuid)
+                    let robinId = String(cString: cRobin)
+                    if !uuid.isEmpty && !robinId.isEmpty {
+                        newRobinMap[robinId] = "sidebar.conversation.\(uuid)"
                     }
                 }
+                sqlite3_finalize(stmt)
+            } else if let stmt = mapStmt {
+                sqlite3_finalize(stmt)
+            }
+
+            var recentUuids: [String] = []
+            var recentStmt: OpaquePointer?
+            let recentSql = "SELECT ZCHATUUID FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID IS NOT NULL ORDER BY ZLASTUPDATEDTIME DESC LIMIT 30"
+            if sqlite3_prepare_v2(handle, recentSql, -1, &recentStmt, nil) == SQLITE_OK, let stmt = recentStmt {
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    if let cUuid = sqlite3_column_text(stmt, 0) {
+                        let uuid = String(cString: cUuid)
+                        if !uuid.isEmpty { recentUuids.append(uuid) }
+                    }
+                }
+                sqlite3_finalize(stmt)
+            } else if let stmt = recentStmt {
+                sqlite3_finalize(stmt)
+            }
+
+            var msgStmt: OpaquePointer?
+            let msgSql = "SELECT ZMESSAGEINDEX, ZISUSERTURN, ZCREATEDTIME FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ? ORDER BY ZMESSAGEINDEX DESC, ZISUSERTURN ASC LIMIT 12"
+            if sqlite3_prepare_v2(handle, msgSql, -1, &msgStmt, nil) == SQLITE_OK, let stmt = msgStmt {
+                let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+                for uuid in recentUuids {
+                    sqlite3_reset(stmt)
+                    sqlite3_clear_bindings(stmt)
+                    sqlite3_bind_text(stmt, 1, uuid, -1, sqliteTransient)
+
+                    var rows: [(idx: Int, isUser: Int, t: Double)] = []
+                    while sqlite3_step(stmt) == SQLITE_ROW {
+                        let idx = Int(sqlite3_column_int64(stmt, 0))
+                        let isUser = Int(sqlite3_column_int64(stmt, 1))
+                        let t = sqlite3_column_double(stmt, 2)
+                        rows.append((idx, isUser, t))
+                    }
+                    guard rows.count >= 2 else { continue }
+
+                    let latest = rows[0]
+                    let prev = rows[1]
+                    let isLatestRemoteSynced = (latest.isUser == 0 && prev.isUser == 1 && abs(latest.t - prev.t) < 0.15)
+                    var hasPriorLocalTurn = false
+                    for i in 0..<(rows.count - 1) {
+                        if rows[i].isUser == 0 && rows[i + 1].isUser == 1 && (rows[i].t - rows[i + 1].t) >= 1.0 {
+                            hasPriorLocalTurn = true
+                            break
+                        }
+                    }
+
+                    if isLatestRemoteSynced && hasPriorLocalTurn {
+                        let sidebarId = "sidebar.conversation.\(uuid)"
+                        newRemoteSynced.insert(sidebarId)
+                        let prevSeenIdx = lastSeenRemoteSyncMsgIdx[sidebarId] ?? Int.min
+                        if hasSeededInitial && !seedOnly && latest.idx > prevSeenIdx {
+                            newlyTriggered.insert(sidebarId)
+                            log("META_EVENT remoteSyncTurn [\(sidebarId)] idx=\(latest.idx)")
+                        }
+                        if latest.idx > prevSeenIdx {
+                            lastSeenRemoteSyncMsgIdx[sidebarId] = latest.idx
+                        }
+                    }
+                }
+                sqlite3_finalize(stmt)
+            } else if let stmt = msgStmt {
+                sqlite3_finalize(stmt)
             }
         }
 
-        if let kids = attr(el, "AXChildren") as? [AXUIElement] {
-            for k in kids.prefix(2500) {
-                if visited >= 8000 { break }
-                visit(k, depth + 1, outlineBounds)
+        if !newRobinMap.isEmpty {
+            robinToSidebarId = newRobinMap
+        }
+        remoteSyncedSidebarIds = newRemoteSynced
+        if !hasSeededInitial {
+            hasSeededInitial = true
+        }
+        return newlyTriggered
+    }
+}
+
+final class DiagnosticLogTailer {
+    private let logsDir = home + "/Library/Caches/com.google.GeminiMacOS/Logs"
+    private var currentPath: String? = nil
+    private var offset: UInt64 = 0
+    private var partialLine: String = ""
+    private var lastPollTime: Date = .distantPast
+    private let pollIntervalSec: TimeInterval = 1.5
+    private var lastActiveRobinId: (id: String, time: Date)? = nil
+    private var registerDeviceDegraded = false
+    private var lastRegisterRecoveryEnqueue: Date = .distantPast
+    private var lastDiagEventTime: [String: Date] = [:]
+
+    private let robinContextRegex = try? NSRegularExpression(
+        pattern: #"(?:objectId=/bard-client-sync/|Explicitly stopping session for key:\s*|Cancelling session for key:\s*)(c_[0-9a-f]{16})"#,
+        options: []
+    )
+    private let anyRobinRegex = try? NSRegularExpression(
+        pattern: #"c_[0-9a-f]{16}"#,
+        options: []
+    )
+
+    private func latestDiagnosticLogPath() -> String? {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(atPath: logsDir) else { return nil }
+        let diagFiles = items.filter { $0.hasPrefix("diagnostic") && $0.hasSuffix(".log") }.sorted()
+        guard let latest = diagFiles.last else { return nil }
+        return logsDir + "/" + latest
+    }
+
+    private func extractFirst(_ regex: NSRegularExpression?, in line: String) -> String? {
+        guard let regex = regex else { return nil }
+        let ns = line as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        guard let m = regex.firstMatch(in: line, options: [], range: range) else { return nil }
+        let capRange = m.numberOfRanges > 1 ? m.range(at: 1) : m.range(at: 0)
+        guard capRange.location != NSNotFound else { return nil }
+        return ns.substring(with: capRange)
+    }
+
+    func poll(metaObserver: ChatStoreMetaObserver, now: Date = Date()) -> Set<String> {
+        guard now.timeIntervalSince(lastPollTime) >= pollIntervalSec else { return [] }
+        lastPollTime = now
+
+        guard let latestPath = latestDiagnosticLogPath() else { return [] }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: latestPath),
+              let sizeNum = attrs[.size] as? NSNumber else { return [] }
+        let fileSize = sizeNum.uint64Value
+
+        if currentPath == nil {
+            // 首次启动直接定位到文件末尾，避免回放历史日志
+            currentPath = latestPath
+            offset = fileSize
+            partialLine = ""
+            return []
+        }
+
+        if currentPath != latestPath || fileSize < offset {
+            currentPath = latestPath
+            offset = 0
+            partialLine = ""
+        }
+
+        guard fileSize > offset, let fh = FileHandle(forReadingAtPath: latestPath) else { return [] }
+        defer { fh.closeFile() }
+        try? fh.seek(toOffset: offset)
+
+        let bytesToRead = Int(min(UInt64(262_144), fileSize - offset))
+        let chunk = fh.readData(ofLength: bytesToRead)
+        offset += UInt64(chunk.count)
+
+        guard let text = String(data: chunk, encoding: .utf8) ?? String(data: chunk, encoding: .isoLatin1) else {
+            return []
+        }
+        let combined = partialLine + text
+        var lines = combined.components(separatedBy: "\n")
+        if !combined.hasSuffix("\n") {
+            partialLine = lines.popLast() ?? ""
+        } else {
+            partialLine = ""
+        }
+
+        var triggered: Set<String> = []
+        for line in lines where !line.isEmpty {
+            if let ctxId = extractFirst(robinContextRegex, in: line) {
+                lastActiveRobinId = (ctxId, now)
+            }
+
+            if line.contains("RegisterDevice failed") {
+                registerDeviceDegraded = true
+                continue
+            }
+            if line.contains("Device registered successfully") && registerDeviceDegraded {
+                registerDeviceDegraded = false
+                if now.timeIntervalSince(lastRegisterRecoveryEnqueue) >= 120.0 {
+                    lastRegisterRecoveryEnqueue = now
+                    metaObserver.forceRefresh()
+                    for sid in metaObserver.remoteSyncedSidebarIds {
+                        triggered.insert(sid)
+                    }
+                    log("DIAG_EVENT RegisterDevice recovered -> queue \(metaObserver.remoteSyncedSidebarIds.count) remoteSync chat(s)")
+                }
+                continue
+            }
+
+            var eventTag: String? = nil
+            if line.contains("isAborted=true") {
+                eventTag = "isAborted"
+            } else if line.contains("agentModeTask: failed") {
+                eventTag = "agentModeTask:failed"
+            } else if line.contains("agentModeTask: ended (success=false)") {
+                eventTag = "agentModeTask:ended(false)"
+            } else if line.contains("handleFailedUserMessage:") && line.contains("retryable=true") {
+                eventTag = "handleFailedUserMessage"
+            } else if line.contains("[Stream] Failure diagnostics:") || line.contains("Loop exited with ERROR") {
+                eventTag = "streamError"
+            } else if line.contains("[RemoteControl] Stream error:")
+                        || line.contains("Server reports no active session")
+                        || line.contains("Session not found")
+                        || line.contains("Tool call timed out")
+                        || line.contains("Tool call execution timed out") {
+                eventTag = "remoteControlError"
+            }
+
+            guard let tag = eventTag else { continue }
+            var robinId = extractFirst(anyRobinRegex, in: line)
+            if robinId == nil, let last = lastActiveRobinId, now.timeIntervalSince(last.time) <= 6.0 {
+                robinId = last.id
+            }
+            guard let rid = robinId else { continue }
+            if metaObserver.robinToSidebarId[rid] == nil {
+                metaObserver.forceRefresh()
+            }
+            if let sid = metaObserver.robinToSidebarId[rid] {
+                let dedupKey = "\(sid)|\(tag)"
+                if let prev = lastDiagEventTime[dedupKey], now.timeIntervalSince(prev) < 30.0 {
+                    continue
+                }
+                lastDiagEventTime[dedupKey] = now
+                triggered.insert(sid)
+                log("DIAG_EVENT [\(tag)] robin=\(rid) -> queue \(sid)")
+            }
+        }
+        return triggered
+    }
+}
+
+private let structQuotaRegex = try? NSRegularExpression(
+    pattern: #"(?:已达到用量上限|已达到当前用量限额|You[’']ve reached your usage limit|用量限额已满|之后再创建更多任务|需要重新登录|sign in again|你已让系统停止回答|You stopped this response|由于 Mac 处于锁屏状态|由于 Mac 的显示屏处于非活动状态)"#,
+    options: [.caseInsensitive]
+)
+private let structHumanDecisionRegex = try? NSRegularExpression(
+    pattern: #"(?:请你确认|请确认一下|请选择|你希望我|你想先|是否需要我|请问你要|选哪一个|A\s*还是\s*B|方案\s*1\s*还是)"#,
+    options: [.caseInsensitive]
+)
+private let structNegReplyPrefixRegex = try? NSRegularExpression(
+    pattern: #"(?:不要|请勿|别|无需|不用|不必)$"#,
+    options: []
+)
+private let structRule1Patterns: [NSRegularExpression] = [
+    #"(?:请|直接|只需|只要|可以|可|麻烦|再次|回桌面端|在(?:桌面端|电脑端|本机|Mac\s*端)).{0,22}(?:回复|发送|输入|回一句|发一句|点一下|说一句|敲).{0,16}(?:「|“|"|'|『|【|\*|`| ){0,3}(?:继续|已重连|已挂载|已重新挂载|已连接|终端已连接|重连|continue|resume|go\s*on)"#,
+    #"(?:回复|发送|输入|回一句|发一句)\s*[「“"'『【*`]{1,2}\s*(?:继续|已重连|已挂载|已重新挂载|终端已连接|continue|resume)\s*[」”"'』】*`]{1,2}"#,
+    #"(?:请|直接).{0,14}(?:在|切回|回到|于).{0,10}(?:桌面端|电脑端|Mac\s*端).{0,18}(?:继续|重连|回连|重新连接|恢复连接)"#
+].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive, .dotMatchesLineSeparators]) }
+
+private let structLocalSubjectPattern = #"(?:本机|本地|桌面端|Mac|工作区|工作目录|本地目录|本地文件夹|文件夹连接|Connected\s+Folder|仓库目录|文件系统|终端通道|终端工具|执行通道|执行环境|连接管道|工具连接|工具通道|客户端连接|本地桥接|执行桥接|本地设备|本地工具|云端\s*Linux\s*环境)"#
+private let structDisconnectedStatePattern = #"(?:未挂载|未连接|未绑定|未就绪|未接通|没有挂载|没有连接|已断开|仍断开|处于断开|刚断开|刚刚断开|休眠断开|断连|已离线|处于离线|通道离线|连接离线|设备离线|客户端离线|桥接离线|不可用|不可达|不可访问|无法访问|无法读写|无法直接访问|无法执行本地|已关闭|已失效|已到期|已过期|已中断|纯云端|仅云端|云端模式|云端环境|路由到了云端|脱离本机)"#
+
+private let structDisconnectPairRegex1 = try? NSRegularExpression(
+    pattern: "\(structLocalSubjectPattern).{0,32}\(structDisconnectedStatePattern)",
+    options: [.caseInsensitive, .dotMatchesLineSeparators]
+)
+private let structDisconnectPairRegex2 = try? NSRegularExpression(
+    pattern: "\(structDisconnectedStatePattern).{0,32}\(structLocalSubjectPattern)",
+    options: [.caseInsensitive, .dotMatchesLineSeparators]
+)
+private let structReconnectActionRegex = try? NSRegularExpression(
+    pattern: #"(?:重连|回连|恢复|继续|重新连接|重新挂|重新绑定|重新附着|桌面端|电脑端|下一轮|下一步|触发|执行|告知我|告诉我|回复)"#,
+    options: [.caseInsensitive]
+)
+private let structStepLimitRegex = try? NSRegularExpression(
+    pattern: #"(?:单轮|本轮|当前会话|本次会话|工具调用|迭代|步骤|步数|回合).{0,18}(?:上限|已满|达到限制|达到最大|已达.*上限|max\s*iterations|step\s*limit|tool\s*call\s*limit)"#,
+    options: [.caseInsensitive]
+)
+private let structQuotaGuardRegex = try? NSRegularExpression(
+    pattern: #"(?:用量上限|配额|usage\s*limit|quota)"#,
+    options: [.caseInsensitive]
+)
+private let structStepContinueCueRegex = try? NSRegularExpression(
+    pattern: #"(?:继续|下一轮|下一步|收尾|接续|恢复|推进|continue|resume)"#,
+    options: [.caseInsensitive]
+)
+
+private func firstRegexMatch(_ regex: NSRegularExpression?, in text: String) -> (matched: String, range: NSRange)? {
+    guard let regex = regex, !text.isEmpty else { return nil }
+    let ns = text as NSString
+    let full = NSRange(location: 0, length: ns.length)
+    guard let m = regex.firstMatch(in: text, options: [], range: full) else { return nil }
+    return (ns.substring(with: m.range), m.range)
+}
+
+func matchStructuralError(_ txt: String, isRemoteSynced: Bool) -> (reason: String?, blockedByQuota: Bool) {
+    let tail900 = txt.count > 900 ? String(txt.suffix(900)) : txt
+    let tail400 = txt.count > 400 ? String(txt.suffix(400)) : txt
+    let tail240 = txt.count > 240 ? String(txt.suffix(240)) : txt
+    let tail1200 = txt.count > 1200 ? String(txt.suffix(1200)) : txt
+    let head900 = txt.count > 900 ? String(txt.prefix(900)) : ""
+
+    if firstRegexMatch(structQuotaRegex, in: tail400) != nil {
+        return (nil, true)
+    }
+
+    var ctaHit: String? = nil
+    for (idx, pat) in structRule1Patterns.enumerated() {
+        if let m = firstRegexMatch(pat, in: tail900) {
+            if idx == 1 && m.range.location > 0 {
+                let ns = tail900 as NSString
+                let start = max(0, m.range.location - 6)
+                let prefix = ns.substring(with: NSRange(location: start, length: m.range.location - start))
+                if firstRegexMatch(structNegReplyPrefixRegex, in: prefix) != nil {
+                    continue
+                }
+            }
+            ctaHit = m.matched.replacingOccurrences(of: "\n", with: " ")
+            break
+        }
+    }
+    if let cta = ctaHit {
+        return ("struct:cta-continue | \(cta.prefix(48))", false)
+    }
+
+    let isHumanDecision = firstRegexMatch(structHumanDecisionRegex, in: tail240) != nil
+    guard !isHumanDecision else { return (nil, false) }
+
+    func hasDisconnectPair(_ slice: String) -> String? {
+        if slice.isEmpty { return nil }
+        if let m = firstRegexMatch(structDisconnectPairRegex1, in: slice) { return m.matched }
+        if let m = firstRegexMatch(structDisconnectPairRegex2, in: slice) { return m.matched }
+        return nil
+    }
+
+    if let pairMatch = hasDisconnectPair(tail1200) ?? hasDisconnectPair(head900) {
+        let hasActionCue = firstRegexMatch(structReconnectActionRegex, in: tail1200) != nil
+        if hasActionCue || isRemoteSynced {
+            let clean = pairMatch.replacingOccurrences(of: "\n", with: " ")
+            return ("struct:local-disconnect | \(clean.prefix(48))", false)
+        }
+    }
+
+    if let limMatch = firstRegexMatch(structStepLimitRegex, in: tail1200) ?? firstRegexMatch(structStepLimitRegex, in: head900) {
+        if firstRegexMatch(structQuotaGuardRegex, in: limMatch.matched) == nil &&
+           firstRegexMatch(structStepContinueCueRegex, in: tail1200) != nil {
+            let clean = limMatch.matched.replacingOccurrences(of: "\n", with: " ")
+            return ("struct:step-limit | \(clean.prefix(48))", false)
+        }
+    }
+
+    return (nil, false)
+}
+
+// 两阶段快速扫描：
+// 1. 阶段一（结构容器正序 + 消息列表底端逆序）：
+//    先正序访问顶部及输入区（秒级命中 composerInput 与 stop/send 按钮），再逆序检查消息列表最新几条（跳过已读用户消息之上的旧历史）。
+// 2. 阶段二（仅在 collectFlags 为真时）：扫描侧栏可见会话行，收集带红旗/失败、进行中及未读/转空闲会话。
+func scanWindow(
+    _ root: AXUIElement,
+    collectFlags: Bool,
+    watchedPrevInProgress: Set<String> = [],
+    isRemoteSynced: Bool = false,
+    maxNodes: Int = 1800,
+    timeBudgetSec: TimeInterval = 1.0,
+    stopOnFirstAllow: Bool = true,
+    checkErrorText: Bool = true
+) -> WindowScan {
+    var result = WindowScan()
+    result.isRemoteSynced = isRemoteSynced
+    var visited = 0
+    var consecutiveTimeouts = 0
+    var foundAllow = false
+    var outlines: [AXUIElement] = []
+    let deadline = Date().addingTimeInterval(timeBudgetSec)
+
+    func matchTextForError(_ rawTxt: String) {
+        let txt = rawTxt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !txt.isEmpty else { return }
+        if result.latestTextSample.isEmpty {
+            let flat = txt.replacingOccurrences(of: "\n", with: " ")
+            result.latestTextSample = String(flat.suffix(180))
+        }
+        guard autoContinueEnabled && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError else { return }
+        if txt.count <= 300,
+           autoContinueDenyNeedles.contains(where: { txt.localizedCaseInsensitiveContains($0) }) {
+            result.hasDenyError = true
+            return
+        }
+        if autoContinueStructuralEnabled {
+            let sr = matchStructuralError(txt, isRemoteSynced: isRemoteSynced)
+            if sr.blockedByQuota {
+                result.hasDenyError = true
+                return
+            }
+            if let sReason = sr.reason, result.errorReason == nil {
+                result.errorReason = sReason
+                return
+            }
+        }
+        let headSlice = txt.count > 4000 ? String(txt.prefix(800)) : ""
+        let tailSlice = txt.count > 4000 ? String(txt.suffix(1200)) : txt
+        guard result.errorReason == nil else { return }
+        for needle in autoContinueErrorNeedles {
+            if shortOnlyErrorNeedles.contains(needle) {
+                if txt.count <= 300 && txt.localizedCaseInsensitiveContains(needle) {
+                    let snippet = txt.prefix(36).replacingOccurrences(of: "\n", with: " ")
+                    result.errorReason = "needle:\(needle) | \(snippet)"
+                    break
+                }
+            } else if tailSlice.localizedCaseInsensitiveContains(needle) || (!headSlice.isEmpty && headSlice.localizedCaseInsensitiveContains(needle)) {
+                let snippet = tailSlice.suffix(48).replacingOccurrences(of: "\n", with: " ")
+                result.errorReason = "needle:\(needle) | \(snippet)"
+                break
             }
         }
     }
 
-    visit(root, 0, nil)
+    func checkButton(_ el: AXUIElement, ident: String, inMessageRow: Bool, checkAllow: Bool = true) {
+        let (title, desc) = copyTitleAndDesc(el)
+        let name = title.isEmpty ? desc : title
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || ident == retryButtonId || ident == stopButtonId || ident == sendButtonId else { return }
+
+        if checkAllow,
+           !trimmed.isEmpty,
+           allowNeedles.contains(where: { trimmed.contains($0) }),
+           !denyWords.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
+            result.allowButtons.append((el, trimmed))
+            if stopOnFirstAllow {
+                foundAllow = true
+            }
+            return
+        }
+
+        if autoContinueEnabled {
+            if isStopButton(trimmed, ident: ident) {
+                result.isStreaming = true
+            }
+            if isSendButton(trimmed, ident: ident), result.sendButton == nil {
+                result.sendButton = el
+            }
+            if isRetryButton(trimmed, ident: ident) {
+                if ident == retryButtonId {
+                    result.retryButton = el
+                    result.retryButtonIsExact = true
+                    if result.errorReason == nil {
+                        result.errorReason = "id:\(ident)"
+                    }
+                } else if !result.retryButtonIsExact && result.retryButton == nil {
+                    result.retryButton = el
+                }
+            }
+            // code-widget 等内嵌卡片有时把助手说明/正文挂在合并后的 AXButton AXDescription 中
+            // （其 id 常为 copy-button-code-widget-...），只过滤真正的短功能按钮（如 Copy response / More actions）
+            if inMessageRow,
+               desc.count >= 24,
+               ident != "copy-button",
+               ident != "thumb-up-unselected",
+               ident != "thumb-down-unselected",
+               ident != "report-legal-issue",
+               !ident.contains("expand_button"),
+               !ident.contains("userMessage.") {
+                matchTextForError(desc)
+            }
+        }
+    }
+
+    func scanMessageRowGroup(_ rowGroup: AXUIElement, _ baseDepth: Int) {
+        let (kidsVal, kidsErr) = attrWithError(rowGroup, "AXChildren")
+        if kidsErr == .cannotComplete {
+            consecutiveTimeouts += 1
+            if consecutiveTimeouts >= 3 { result.timedOut = true }
+            return
+        }
+        consecutiveTimeouts = 0
+        guard let kids = kidsVal as? [AXUIElement], !kids.isEmpty else { return }
+
+        var rowsChecked = 0
+        var textRowsChecked = 0
+        var invalidRowStreak = 0
+        var reachedUserBoundary = false
+
+        for idx in stride(from: kids.count - 1, through: 0, by: -1) {
+            if foundAllow || visited >= maxNodes || consecutiveTimeouts >= 3 || rowsChecked >= 8 || invalidRowStreak >= 5 { break }
+            if visited % 16 == 0 && Date() >= deadline {
+                result.timedOut = true
+                break
+            }
+
+            let rowEl = kids[idx]
+            visited += 1
+            let (rRole, _, rErr) = copyRoleAndId(rowEl)
+            if rErr == .invalidUIElement {
+                invalidRowStreak += 1
+                result.invalidRowsHit += 1
+                continue
+            }
+            if rErr == .cannotComplete {
+                consecutiveTimeouts += 1
+                continue
+            }
+            consecutiveTimeouts = 0
+            if rRole == "AXColumn" || rRole == "AXScrollBar" || rRole.isEmpty {
+                continue
+            }
+            invalidRowStreak = 0
+
+            var rowNodes = 0
+            var sawHeading = false
+            var headingText = ""
+            var sawUserMarker = false
+            var sawAssistantMarker = false
+            var rowTexts: [String] = []
+            var rowButtons: [(AXUIElement, String, Int)] = []
+
+            func walkRow(_ el: AXUIElement, _ d: Int) {
+                if foundAllow || baseDepth + d > 50 || visited >= maxNodes || rowNodes >= 300 || consecutiveTimeouts >= 3 { return }
+                if visited % 16 == 0 && Date() >= deadline {
+                    result.timedOut = true
+                    return
+                }
+                visited += 1
+                rowNodes += 1
+
+                let (role, ident, err) = copyRoleAndId(el)
+                if err == .cannotComplete {
+                    consecutiveTimeouts += 1
+                    return
+                }
+                if err == .invalidUIElement { return }
+                consecutiveTimeouts = 0
+                if (d > 0 && role == "AXApplication") || role == "AXScrollBar" || role == "AXColumn" { return }
+
+                if ident.hasPrefix("userMessage.") {
+                    sawUserMarker = true
+                }
+                if autoContinueEnabled && errorViewIds.contains(ident) {
+                    sawAssistantMarker = true
+                    if result.errorReason == nil {
+                        result.errorReason = "id:\(ident)"
+                    }
+                }
+
+                if role == "AXButton" {
+                    let (t, desc) = copyTitleAndDesc(el)
+                    let name = t.isEmpty ? desc : t
+                    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty,
+                       allowNeedles.contains(where: { trimmed.contains($0) }),
+                       !denyWords.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
+                        result.allowButtons.append((el, trimmed))
+                        if stopOnFirstAllow {
+                            foundAllow = true
+                            return
+                        }
+                    }
+                    if ident == "thumb-up-unselected" || ident == "thumb-down-unselected" || ident == "copy-button" || ident == retryButtonId {
+                        sawAssistantMarker = true
+                    } else if isRetryButton(trimmed, ident: ident) {
+                        sawAssistantMarker = true
+                    }
+                    rowButtons.append((el, ident, desc.count))
+                    return
+                }
+
+                if role == "AXHeading" {
+                    sawHeading = true
+                    let val = copyStaticText(el)
+                    let desc = str(el, "AXDescription")
+                    let h = val.isEmpty ? desc : val
+                    if !h.isEmpty { headingText = h }
+                    return
+                }
+
+                if role == "AXTextArea" || role == "AXStaticText" {
+                    sawAssistantMarker = true
+                    if checkErrorText {
+                        let txt = copyStaticText(el)
+                        if !txt.isEmpty { rowTexts.append(txt) }
+                    }
+                    return
+                }
+
+                if leafRoles.contains(role) { return }
+
+                let (cVal, cErr) = attrWithError(el, "AXChildren")
+                if cErr == .cannotComplete {
+                    consecutiveTimeouts += 1
+                    return
+                }
+                consecutiveTimeouts = 0
+                guard let children = cVal as? [AXUIElement] else { return }
+                for k in children.prefix(120).reversed() {
+                    if foundAllow || visited >= maxNodes || rowNodes >= 300 || consecutiveTimeouts >= 3 { break }
+                    walkRow(k, d + 1)
+                }
+            }
+
+            walkRow(rowEl, 1)
+            rowsChecked += 1
+            result.rowsChecked += 1
+            if foundAllow { break }
+
+            let isThinkingHeading = headingText.contains("正在深入思考") || headingText.localizedCaseInsensitiveContains("Thinking")
+            if isThinkingHeading && (headingText.contains("失败") || headingText.localizedCaseInsensitiveContains("Failed")) &&
+               autoContinueEnabled && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError && result.errorReason == nil {
+                result.errorReason = "progress:failed"
+            }
+            let isEmptySpacer = !sawHeading && !sawUserMarker && !sawAssistantMarker && rowTexts.isEmpty && rowButtons.isEmpty
+            let isUserRow = sawUserMarker || (sawHeading && !sawAssistantMarker && rowTexts.isEmpty && rowButtons.isEmpty && !isThinkingHeading)
+            let isFooterInfoRow = rowTexts.contains(where: { $0.contains("此任务的关联文件夹已备份") || $0.contains("Gemini 是一款 AI 工具") }) && rowButtons.isEmpty
+
+            if isUserRow {
+                reachedUserBoundary = true
+                break
+            }
+            if isEmptySpacer || isFooterInfoRow || reachedUserBoundary {
+                continue
+            }
+
+            if checkErrorText {
+                var hasSubstantiveBtnText = false
+                for (btnEl, btnId, btnDescLen) in rowButtons {
+                    if btnDescLen >= 24 && btnId != "copy-button" && btnId != "thumb-up-unselected" && btnId != "thumb-down-unselected" {
+                        hasSubstantiveBtnText = true
+                    }
+                    checkButton(btnEl, ident: btnId, inMessageRow: true, checkAllow: false)
+                }
+                if textRowsChecked < 3 && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError && (!rowTexts.isEmpty || hasSubstantiveBtnText) {
+                    textRowsChecked += 1
+                    result.textRowsChecked += 1
+                    for txt in rowTexts {
+                        matchTextForError(txt)
+                        if result.hasDenyError || result.errorReason != nil { break }
+                    }
+                }
+            }
+        }
+    }
+
+    func visitAllow(_ el: AXUIElement, _ depth: Int, inMessagesScroll: Bool) {
+        if foundAllow || result.isSettingsWindow || depth > 50 || visited >= maxNodes { return }
+        if consecutiveTimeouts >= 3 || (visited % 16 == 0 && Date() >= deadline) {
+            result.timedOut = true
+            return
+        }
+        visited += 1
+
+        let (role, ident, roleErr) = copyRoleAndId(el)
+        if roleErr == .cannotComplete {
+            consecutiveTimeouts += 1
+            if consecutiveTimeouts >= 3 { result.timedOut = true }
+            return
+        }
+        consecutiveTimeouts = 0
+
+        if depth > 0 && role == "AXApplication" { return }
+
+        if role == "AXTextField" || role == "AXTextArea" {
+            let desc = str(el, "AXDescription")
+            let ph = str(el, "AXPlaceholderValue")
+            if isSettingsSearchElement(ident, desc: desc, ph: ph) {
+                result.isSettingsWindow = true
+                result.composerInput = nil
+                result.sendButton = nil
+                result.retryButton = nil
+                result.errorReason = nil
+                return
+            }
+        }
+        if ident == settingsSearchFieldId {
+            result.isSettingsWindow = true
+            return
+        }
+
+        if autoContinueEnabled && errorViewIds.contains(ident) && result.errorReason == nil {
+            result.errorReason = "id:\(ident)"
+        }
+
+        if ident == composerInputId {
+            result.composerInput = el
+            result.composerInputIsExact = true
+            return
+        }
+        if role == "AXTextArea" && !inMessagesScroll {
+            if !result.composerInputIsExact && result.composerInput == nil && isAttributeSettable(el, "AXValue") {
+                result.composerInput = el
+            }
+            return
+        }
+
+        if role == "AXOutline" {
+            outlines.append(el)
+            return
+        }
+        if role == "AXButton" {
+            if ident == "chat.scrollToBottomButton" && result.scrollToBottomButton == nil {
+                result.scrollToBottomButton = el
+            }
+            checkButton(el, ident: ident, inMessageRow: inMessagesScroll)
+            return
+        }
+        if role == "AXStaticText" || leafRoles.contains(role) {
+            return
+        }
+
+        var nextInMessagesScroll = inMessagesScroll
+        if role == "AXScrollArea", let rect = copyFrame(el), rect.width > 400, rect.height > 200 {
+            nextInMessagesScroll = true
+        }
+
+        if inMessagesScroll && role == "AXGroup" {
+            scanMessageRowGroup(el, depth)
+            return
+        }
+
+        let (kidsVal, kidsErr) = attrWithError(el, "AXChildren")
+        if kidsErr == .cannotComplete {
+            consecutiveTimeouts += 1
+            if consecutiveTimeouts >= 3 { result.timedOut = true }
+            return
+        }
+        consecutiveTimeouts = 0
+        guard let kids = kidsVal as? [AXUIElement] else { return }
+
+        for k in kids.prefix(2500) {
+            if foundAllow || result.isSettingsWindow || visited >= maxNodes || consecutiveTimeouts >= 3 { break }
+            if visited % 16 == 0 && Date() >= deadline {
+                result.timedOut = true
+                break
+            }
+            visitAllow(k, depth + 1, inMessagesScroll: nextInMessagesScroll)
+        }
+    }
+
+    visitAllow(root, 0, inMessagesScroll: false)
+    if result.isSettingsWindow {
+        result.allowButtons.removeAll()
+        result.flaggedSessions.removeAll()
+        result.continueWatchSessions.removeAll()
+        result.visited = visited
+        return result
+    }
+
+    if collectFlags && result.allowButtons.isEmpty {
+        let flagDeadline = Date().addingTimeInterval(0.8)
+        var flagConsecutiveTimeouts = 0
+        var seenConvKeys: Set<String> = []
+        var sidebarConvsSeen = 0
+
+        if outlines.isEmpty {
+            var finderVisited = 0
+            func findOutline(_ el: AXUIElement, _ depth: Int) {
+                if !outlines.isEmpty || depth > 12 || finderVisited >= 300 { return }
+                if flagConsecutiveTimeouts >= 3 || (finderVisited % 16 == 0 && Date() >= flagDeadline) {
+                    result.timedOut = true
+                    return
+                }
+                finderVisited += 1
+                visited += 1
+
+                let (roleVal, roleErr) = attrWithError(el, "AXRole")
+                if roleErr == .cannotComplete {
+                    flagConsecutiveTimeouts += 1
+                    if flagConsecutiveTimeouts >= 3 { result.timedOut = true }
+                    return
+                }
+                flagConsecutiveTimeouts = 0
+                let role = (roleVal as? String) ?? ""
+
+                if role == "AXOutline" {
+                    outlines.append(el)
+                    return
+                }
+                if (depth > 0 && role == "AXApplication") || role == "AXButton" || leafRoles.contains(role) {
+                    return
+                }
+
+                let (kidsVal, kidsErr) = attrWithError(el, "AXChildren")
+                if kidsErr == .cannotComplete {
+                    flagConsecutiveTimeouts += 1
+                    if flagConsecutiveTimeouts >= 3 { result.timedOut = true }
+                    return
+                }
+                flagConsecutiveTimeouts = 0
+                guard let kids = kidsVal as? [AXUIElement] else { return }
+                for k in kids.prefix(2500) {
+                    if !outlines.isEmpty || finderVisited >= 300 || flagConsecutiveTimeouts >= 3 { break }
+                    findOutline(k, depth + 1)
+                }
+            }
+            findOutline(root, 0)
+        }
+
+        func scanRow(_ el: AXUIElement, _ depth: Int) {
+            if depth > 12 { return }
+            if flagConsecutiveTimeouts >= 3 || Date() >= flagDeadline {
+                result.timedOut = true
+                return
+            }
+            visited += 1
+
+            let (role, ident, roleErr) = copyRoleAndId(el)
+            if roleErr == .cannotComplete {
+                flagConsecutiveTimeouts += 1
+                if flagConsecutiveTimeouts >= 3 { result.timedOut = true }
+                return
+            }
+            flagConsecutiveTimeouts = 0
+
+            if role == "AXButton" {
+                let (title, desc) = copyTitleAndDesc(el)
+                let name = title.isEmpty ? desc : title
+                guard !name.isEmpty else { return }
+                let dedupKey = ident.isEmpty ? name : ident
+                guard !seenConvKeys.contains(dedupKey) else { return }
+
+                let matchedFlags = flagNeedles.filter { name.contains($0) }
+                if !matchedFlags.isEmpty {
+                    let hasAttentionFlag = matchedFlags.contains(where: { $0 != "失败" && $0.caseInsensitiveCompare("Failed") != .orderedSame })
+                    if !hasAttentionFlag && (!autoContinueEnabled || !isAutoContinueAllowedTitle(name)) {
+                        return
+                    }
+                    if let frame = copyFrame(el), frame.width > 0, frame.height > 0 {
+                        seenConvKeys.insert(dedupKey)
+                        result.flaggedSessions.append((el, dedupKey, name, frame.origin))
+                    }
+                    return
+                }
+
+                if autoContinueEnabled && ident.hasPrefix("sidebar.conversation.") {
+                    let titleKey = normalizeSessionKey(name)
+                    if !titleKey.isEmpty {
+                        result.sidebarTitleMap[titleKey] = ident
+                    }
+                    guard isAutoContinueAllowedTitle(name) else { return }
+                    sidebarConvsSeen += 1
+                    if isSidebarInProgress(name) {
+                        result.inProgressConvIds.insert(ident)
+                    } else {
+                        let hasWatchBadge = continueWatchBadges.contains(where: { name.contains($0) })
+                        let becameIdle = watchedPrevInProgress.contains(ident)
+                        let inWatchSessions = !continueWatchSessions.isEmpty && continueWatchSessions.contains(where: { name.localizedCaseInsensitiveContains($0) })
+                        if hasWatchBadge || becameIdle || inWatchSessions {
+                            if let frame = copyFrame(el), frame.width > 0, frame.height > 0 {
+                                seenConvKeys.insert(dedupKey)
+                                result.continueWatchSessions.append((el, ident, name, frame.origin))
+                            }
+                        } else if autoContinueSweepTopN > 0 && sidebarConvsSeen <= autoContinueSweepTopN {
+                            if let frame = copyFrame(el), frame.width > 0, frame.height > 0 {
+                                seenConvKeys.insert(dedupKey)
+                                result.sweepCandidateSessions.append((el, ident, name, frame.origin))
+                            }
+                        }
+                    }
+                }
+                return
+            }
+            if (depth > 0 && role == "AXApplication") || leafRoles.contains(role) {
+                return
+            }
+
+            let (kidsVal, kidsErr) = attrWithError(el, "AXChildren")
+            if kidsErr == .cannotComplete {
+                flagConsecutiveTimeouts += 1
+                if flagConsecutiveTimeouts >= 3 { result.timedOut = true }
+                return
+            }
+            flagConsecutiveTimeouts = 0
+            guard let kids = kidsVal as? [AXUIElement] else { return }
+            for k in kids.prefix(2500) {
+                if flagConsecutiveTimeouts >= 3 || Date() >= flagDeadline { break }
+                scanRow(k, depth + 1)
+            }
+        }
+
+        for outline in outlines {
+            if flagConsecutiveTimeouts >= 3 || Date() >= flagDeadline {
+                result.timedOut = true
+                break
+            }
+            if let visibleRows = attr(outline, "AXVisibleRows") as? [AXUIElement], !visibleRows.isEmpty {
+                result.usedVisibleRows = true
+                for row in visibleRows {
+                    if flagConsecutiveTimeouts >= 3 || Date() >= flagDeadline { break }
+                    scanRow(row, 0)
+                }
+            } else {
+                let outlineBounds = copyFrame(outline)
+                guard let kids = attr(outline, "AXChildren") as? [AXUIElement] else { continue }
+                for k in kids.prefix(2500) {
+                    if flagConsecutiveTimeouts >= 3 || Date() >= flagDeadline { break }
+                    if let bounds = outlineBounds {
+                        let role = str(k, "AXRole")
+                        if role == "AXRow", let rf = copyFrame(k) {
+                            if rf.height <= 0 || rf.maxY < (bounds.minY - 4) || rf.minY > (bounds.maxY + 4) {
+                                continue
+                            }
+                        }
+                    }
+                    scanRow(k, 0)
+                }
+            }
+        }
+    }
+
+    result.visited = visited
     return result
+}
+
+func findComposerControl(in window: AXUIElement, maxNodes: Int = 180, timeBudgetSec: TimeInterval = 0.5, matching: (String, String, AXUIElement) -> Bool) -> AXUIElement? {
+    var visited = 0
+    var consecutiveTimeouts = 0
+    let deadline = Date().addingTimeInterval(timeBudgetSec)
+
+    func visit(_ el: AXUIElement, _ depth: Int) -> AXUIElement? {
+        if depth > 25 || visited >= maxNodes || consecutiveTimeouts >= 3 { return nil }
+        if visited % 16 == 0 && Date() >= deadline { return nil }
+        visited += 1
+
+        let (role, ident, roleErr) = copyRoleAndId(el)
+        if roleErr == .cannotComplete {
+            consecutiveTimeouts += 1
+            return nil
+        }
+        consecutiveTimeouts = 0
+
+        if role == "AXOutline" || role == "AXColumn" { return nil }
+        if role == "AXScrollArea", let rect = copyFrame(el), rect.width > 400, rect.height > 200 {
+            return nil
+        }
+        if role == "AXButton" {
+            let (title, desc) = copyTitleAndDesc(el)
+            let name = title.isEmpty ? desc : title
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if matching(trimmed, ident, el) {
+                return el
+            }
+            return nil
+        }
+        if leafRoles.contains(role) { return nil }
+
+        let (kidsVal, kidsErr) = attrWithError(el, "AXChildren")
+        if kidsErr == .cannotComplete {
+            consecutiveTimeouts += 1
+            return nil
+        }
+        consecutiveTimeouts = 0
+        guard let kids = kidsVal as? [AXUIElement] else { return nil }
+
+        for k in kids.prefix(200) {
+            if let hit = visit(k, depth + 1) { return hit }
+            if visited >= maxNodes || consecutiveTimeouts >= 3 || Date() >= deadline { break }
+        }
+        return nil
+    }
+
+    return visit(window, 0)
+}
+
+func findEnabledSendButton(in window: AXUIElement, maxNodes: Int = 180, timeBudgetSec: TimeInterval = 0.5) -> AXUIElement? {
+    return findComposerControl(in: window, maxNodes: maxNodes, timeBudgetSec: timeBudgetSec) { trimmed, ident, el in
+        isSendButton(trimmed, ident: ident) && isElementEnabled(el)
+    }
+}
+
+func isStopButtonPresent(in window: AXUIElement, maxNodes: Int = 180, timeBudgetSec: TimeInterval = 0.4) -> Bool {
+    return findComposerControl(in: window, maxNodes: maxNodes, timeBudgetSec: timeBudgetSec) { trimmed, ident, _ in
+        isStopButton(trimmed, ident: ident)
+    } != nil
 }
 
 // 防重复点击：同一按钮 1 秒内只点一次。
@@ -220,7 +1424,7 @@ func retryInterval(for missCount: Int) -> TimeInterval {
     let base = TimeInterval(sessionRetrySec)
     if missCount <= 1 { return base }
     if missCount == 2 { return base * 2 }
-    return min(base * 5, 300)
+    return min(base * 5, 180)
 }
 
 @discardableResult
@@ -237,12 +1441,129 @@ func pressButtons(_ buttons: [(AXUIElement, String)], pid: Int32, tag: String) -
     return did
 }
 
+// 断连自动续命状态（按会话记录上次时间、连续尝试次数、是否已提示上限）。
+struct ContinueAttempt {
+    var lastTime: Date
+    var count: Int
+    var loggedLimit: Bool
+}
+var continueAttempts: [String: ContinueAttempt] = [:]
+var lastGlobalContinueTime: Date = .distantPast
+var lastDraftSkipLog: [String: Date] = [:]
+var lastFailDiagLog: [String: Date] = [:]
+
+@discardableResult
+func tryAutoContinue(window: AXUIElement, scan: WindowScan, pid: Int32, sessionKey: String, tag: String) -> Bool {
+    guard autoContinueEnabled,
+          let reason = scan.errorReason,
+          !scan.isStreaming,
+          !scan.hasDenyError else { return false }
+
+    let liveWinTitle = str(window, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+    let titleAllowed = isAutoContinueAllowedTitle(sessionKey)
+        && (liveWinTitle.isEmpty || isAutoContinueAllowedTitle(liveWinTitle))
+    guard titleAllowed else { return false }
+
+    let now = Date()
+    if now.timeIntervalSince(lastGlobalContinueTime) < 10.0 { return false }
+
+    if var att = continueAttempts[sessionKey] {
+        if att.count >= autoContinueMaxRetries {
+            if !att.loggedLimit {
+                att.loggedLimit = true
+                continueAttempts[sessionKey] = att
+                log("CONTINUE 达上限 [\(sessionKey.prefix(50))] (count=\(att.count))，暂停对该会话自动续命")
+            }
+            return false
+        }
+        if now.timeIntervalSince(att.lastTime) < TimeInterval(autoContinueCooldownSec) {
+            return false
+        }
+    }
+
+    var composerBlockedByUserDraft = false
+    var inputSettable = false
+    var foundSend = false
+    if let inputEl = scan.composerInput {
+        inputSettable = isAttributeSettable(inputEl, "AXValue")
+    }
+    if let inputEl = scan.composerInput, inputSettable {
+        let curVal = str(inputEl, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+        let placeholder = str(inputEl, "AXPlaceholderValue").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !curVal.isEmpty && curVal != placeholder {
+            composerBlockedByUserDraft = true
+            let lastLog = lastDraftSkipLog[sessionKey] ?? .distantPast
+            if now.timeIntervalSince(lastLog) >= 30.0 {
+                lastDraftSkipLog[sessionKey] = now
+                log("CONTINUE 跳过 [\(sessionKey.prefix(50))]：输入框非空（避免覆盖用户输入）")
+            }
+            return false
+        }
+
+        let setErr = AXUIElementSetAttributeValue(inputEl, "AXValue" as CFString, autoContinueText as CFTypeRef)
+        if setErr == .success {
+            Thread.sleep(forTimeInterval: 0.15)
+            let afterVal = str(inputEl, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+            if afterVal == autoContinueText {
+                var sendBtn: AXUIElement? = nil
+                let pollDelays: [TimeInterval] = [0.0, 0.20, 0.30]
+                for delay in pollDelays {
+                    if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                    if let btn = findEnabledSendButton(in: window) {
+                        sendBtn = btn
+                        break
+                    }
+                }
+                if sendBtn == nil, let sb = scan.sendButton, isElementEnabled(sb) {
+                    sendBtn = sb
+                }
+                if let sendBtn = sendBtn {
+                    foundSend = true
+                    let sendId = str(sendBtn, "AXIdentifier")
+                    let sendDesc = str(sendBtn, "AXDescription")
+                    let pressErr = AXUIElementPerformAction(sendBtn, "AXPress" as CFString)
+                    Thread.sleep(forTimeInterval: 0.40)
+                    let postSendVal = str(inputEl, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let startedStreaming = isStopButtonPresent(in: window)
+                    let delivered = (postSendVal.isEmpty || postSendVal != autoContinueText || startedStreaming) && postSendVal != autoContinueText
+                    if delivered {
+                        let nextCount = (continueAttempts[sessionKey]?.count ?? 0) + 1
+                        continueAttempts[sessionKey] = ContinueAttempt(lastTime: Date(), count: nextCount, loggedLimit: false)
+                        lastGlobalContinueTime = Date()
+                        log("CONTINUE[发消息][\(tag)] [\(sessionKey.prefix(50))] reason=\(reason) text=[\(autoContinueText)] -> ok (\(nextCount)/\(autoContinueMaxRetries))")
+                        return true
+                    }
+                    log("CONTINUE 提交未生效[\(tag)] [\(sessionKey.prefix(50))] pressErr=\(pressErr.rawValue) postVal=[\(postSendVal.prefix(40))] streaming=\(startedStreaming) sendId=[\(sendId)] sendDesc=[\(sendDesc)]")
+                }
+            }
+            _ = AXUIElementSetAttributeValue(inputEl, "AXValue" as CFString, "" as CFTypeRef)
+        }
+    }
+
+    if !composerBlockedByUserDraft, let retryBtn = scan.retryButton, isElementEnabled(retryBtn) {
+        let rErr = AXUIElementPerformAction(retryBtn, "AXPress" as CFString)
+        let nextCount = (continueAttempts[sessionKey]?.count ?? 0) + 1
+        continueAttempts[sessionKey] = ContinueAttempt(lastTime: Date(), count: nextCount, loggedLimit: false)
+        lastGlobalContinueTime = Date()
+        log("CONTINUE[重试][\(tag)] [\(sessionKey.prefix(50))] reason=\(reason) -> \(rErr == .success ? "ok" : "err(\(rErr.rawValue))") (\(nextCount)/\(autoContinueMaxRetries))")
+        return true
+    }
+
+    let lastDiag = lastFailDiagLog[sessionKey] ?? .distantPast
+    if now.timeIntervalSince(lastDiag) >= 60.0 {
+        lastFailDiagLog[sessionKey] = now
+        log("CONTINUE 未能发送 [\(sessionKey.prefix(50))] reason=\(reason) hasInput=\(scan.composerInput != nil) settable=\(inputSettable) hasSend=\(foundSend) hasRetry=\(scan.retryButton != nil)")
+    }
+
+    return false
+}
+
 rotateLogIfNeeded()
 
 // macOS 启动/登录瞬间 TCC 可能尚未就绪，AXIsProcessTrusted() 一旦在同进程返回 false 会被缓存。
 // 因此首次遇到 false 时不弹窗、等待 15s 后重启进程重检；二次仍 false 才弹一次系统授权提示。
 if !AXIsProcessTrusted() {
-    if probe {
+    if probe || probeChatId != nil {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         log("WAIT 辅助功能未授权，无法执行 --probe；请在系统设置 > 隐私与安全性 > 辅助功能中勾选")
         exit(1)
@@ -274,17 +1595,202 @@ func targetApps() -> [NSRunningApplication] {
     return apps
 }
 
+var previousInProgressConvIds: Set<String> = []
+var pendingIdleWatchConvIds: Set<String> = []
+var inspectedIdleConv: [String: Date] = [:]
+var unloadedRetryCount: [String: Int] = [:]
+let idleInspectCooldownSec: TimeInterval = 600
+
+func hasUserDraft(_ scan: WindowScan) -> Bool {
+    guard let inputEl = scan.composerInput, isAttributeSettable(inputEl, "AXValue") else { return false }
+    let curVal = str(inputEl, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+    let ph = str(inputEl, "AXPlaceholderValue").trimmingCharacters(in: .whitespacesAndNewlines)
+    return !curVal.isEmpty && curVal != ph
+}
+
+func dumpBottomRows(in window: AXUIElement, maxRows: Int = 3) {
+    func findScrollGroup(_ el: AXUIElement, _ depth: Int) -> AXUIElement? {
+        if depth > 8 { return nil }
+        let role = str(el, "AXRole")
+        if role == "AXScrollArea", let rect = copyFrame(el), rect.width > 400, rect.height > 200 {
+            if let kids = attr(el, "AXChildren") as? [AXUIElement] {
+                for c in kids where str(c, "AXRole") == "AXGroup" { return c }
+            }
+            return nil
+        }
+        guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return nil }
+        for k in kids.prefix(20) {
+            if let hit = findScrollGroup(k, depth + 1) { return hit }
+        }
+        return nil
+    }
+    guard let rg = findScrollGroup(window, 0), let kids = attr(rg, "AXChildren") as? [AXUIElement] else {
+        print("  [dumpBottomRows] message row group not found")
+        return
+    }
+    print("  [dumpBottomRows] totalChildren=\(kids.count)")
+    var dumped = 0
+    var invalidStreak = 0
+    for idx in stride(from: kids.count - 1, through: 0, by: -1) {
+        if dumped >= maxRows || invalidStreak >= 6 { break }
+        let row = kids[idx]
+        let (rRole, _, rErr) = copyRoleAndId(row)
+        if rErr == .invalidUIElement {
+            invalidStreak += 1
+            print("  row[\(idx)] <invalidUIElement>")
+            continue
+        }
+        if rErr != .success || rRole == "AXColumn" || rRole == "AXScrollBar" || rRole.isEmpty { continue }
+        invalidStreak = 0
+
+        var lines: [String] = []
+        var nodes = 0
+        func walk(_ el: AXUIElement, _ d: Int) {
+            if d > 25 || nodes >= 350 { return }
+            nodes += 1
+            let (role, ident, err) = copyRoleAndId(el)
+            if err != .success || role == "AXScrollBar" || role == "AXColumn" || (d > 0 && role == "AXApplication") { return }
+            let (t, desc) = copyTitleAndDesc(el)
+            if role == "AXTextArea" || role == "AXStaticText" || role == "AXHeading" {
+                let txt = copyStaticText(el)
+                let body = txt.isEmpty ? (desc.isEmpty ? t : desc) : txt
+                if !body.isEmpty {
+                    lines.append("    \(role)(id=\(ident),len=\(body.count)): \(String(body.prefix(2500)))")
+                }
+                return
+            }
+            if role == "AXButton" {
+                if !desc.isEmpty && desc.count >= 12 {
+                    lines.append("    AXButton(id=\(ident),len=\(desc.count)): \(String(desc.prefix(2500)))")
+                } else if !ident.isEmpty || !t.isEmpty || !desc.isEmpty {
+                    lines.append("    BTN(id=\(ident),title=\(t),desc=\(desc))")
+                }
+                return
+            }
+            if !desc.isEmpty && desc.count >= 12 {
+                lines.append("    \(role)(id=\(ident),descLen=\(desc.count)): \(String(desc.prefix(600)))")
+            }
+            guard let ck = attr(el, "AXChildren") as? [AXUIElement] else { return }
+            for k in ck.prefix(80) { walk(k, d + 1) }
+        }
+        walk(row, 0)
+        let rf = copyFrame(row).map { "(\(Int($0.origin.x)),\(Int($0.origin.y)),\(Int($0.width)),\(Int($0.height)))" } ?? "nil"
+        if !lines.isEmpty {
+            dumped += 1
+            print("  --- row[\(idx)] frame=\(rf) ---")
+            for l in lines { print(l) }
+        } else {
+            print("  (spacer/empty row[\(idx)] frame=\(rf))")
+        }
+    }
+}
+
+func formatScanSummary(_ w: AXUIElement, _ scan: WindowScan) -> String {
+    let wt = str(w, "AXTitle").replacingOccurrences(of: "\n", with: " ")
+    return "📊 title=[\(wt.prefix(50))] visited=\(scan.visited) visibleRows=\(scan.usedVisibleRows) timedOut=\(scan.timedOut) isStreaming=\(scan.isStreaming) remoteSync=\(scan.isRemoteSynced) scrollBtn=\(scan.scrollToBottomButton != nil) rowsChecked=\(scan.rowsChecked) textRowsChecked=\(scan.textRowsChecked) invalidRows=\(scan.invalidRowsHit) error=\(scan.errorReason ?? "none") deny=\(scan.hasDenyError) input=\(scan.composerInput != nil) send=\(scan.sendButton != nil) retry=\(scan.retryButton != nil) sample=[\(scan.latestTextSample)]"
+}
+
+let metaObserver = ChatStoreMetaObserver()
+let diagTailer = DiagnosticLogTailer()
+if autoContinueEnabled && autoContinueDiagWatchEnabled {
+    _ = metaObserver.refreshIfNeeded(seedOnly: true)
+    _ = diagTailer.poll(metaObserver: metaObserver)
+}
+
+if let targetChatId = probeChatId {
+    if !autoContinueDiagWatchEnabled {
+        _ = metaObserver.refreshIfNeeded(seedOnly: true)
+    }
+    print("PROBE_CHAT target=\(targetChatId)"); fflush(stdout)
+    for app in targetApps() {
+        let pid = app.processIdentifier
+        let bid = app.bundleIdentifier ?? "?"
+        let ax = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(ax, 0.8)
+        let (winsVal, winErr) = attrWithError(ax, "AXWindows")
+        let wins = (winsVal as? [AXUIElement]) ?? []
+        print("  app=\(bid) pid=\(pid) winErr=\(winErr.rawValue) wins=\(wins.count)"); fflush(stdout)
+        for (wi, w) in wins.enumerated() {
+            let initScan = scanWindow(w, collectFlags: true, maxNodes: 2000, timeBudgetSec: 2.0, stopOnFirstAllow: false)
+            print("  win[\(wi)] settings=\(initScan.isSettingsWindow) visibleRows=\(initScan.usedVisibleRows)"); fflush(stdout)
+            if initScan.isSettingsWindow { continue }
+            var foundBtn: AXUIElement? = nil
+            func findOutlineBtn(_ el: AXUIElement, _ d: Int) {
+                if foundBtn != nil || d > 12 { return }
+                let role = str(el, "AXRole")
+                if role == "AXOutline" {
+                    let rows = (attr(el, "AXVisibleRows") as? [AXUIElement]) ?? (attr(el, "AXChildren") as? [AXUIElement]) ?? []
+                    func searchRow(_ r: AXUIElement, _ rd: Int) {
+                        if foundBtn != nil || rd > 6 { return }
+                        if str(r, "AXRole") == "AXButton" && str(r, "AXIdentifier") == targetChatId {
+                            foundBtn = r
+                            return
+                        }
+                        if let rk = attr(r, "AXChildren") as? [AXUIElement] {
+                            for c in rk.prefix(10) { searchRow(c, rd + 1) }
+                        }
+                    }
+                    for r in rows { searchRow(r, 0) }
+                    return
+                }
+                if (d > 0 && role == "AXApplication") || leafRoles.contains(role) { return }
+                if let kids = attr(el, "AXChildren") as? [AXUIElement] {
+                    for k in kids.prefix(30) { findOutlineBtn(k, d + 1) }
+                }
+            }
+            findOutlineBtn(w, 0)
+            guard let btn = foundBtn else {
+                print("ERROR: sidebar button \(targetChatId) not found"); fflush(stdout)
+                continue
+            }
+            let pr = AXUIElementPerformAction(btn, "AXPress" as CFString)
+            print("SWITCH \(targetChatId) AXPress=\(pr.rawValue)"); fflush(stdout)
+            Thread.sleep(forTimeInterval: 1.8)
+            var nw: AXUIElement = w
+            if let winsNow = attr(ax, "AXWindows") as? [AXUIElement], !winsNow.isEmpty {
+                for cand in winsNow {
+                    let s = scanWindow(cand, collectFlags: false, maxNodes: 300, timeBudgetSec: 0.6)
+                    if !s.isSettingsWindow { nw = cand; break }
+                }
+            } else {
+                print("NOTE: AXWindows unavailable after switch, reusing window handle"); fflush(stdout)
+            }
+            let targetIsRemoteSynced = metaObserver.remoteSyncedSidebarIds.contains(targetChatId)
+            var scan = scanWindow(nw, collectFlags: true, isRemoteSynced: targetIsRemoteSynced, maxNodes: 3000, timeBudgetSec: 3.0, stopOnFirstAllow: false)
+            if scan.textRowsChecked == 0, let sb = scan.scrollToBottomButton {
+                print("SCROLLING_TO_BOTTOM"); fflush(stdout)
+                _ = AXUIElementPerformAction(sb, "AXPress" as CFString)
+                Thread.sleep(forTimeInterval: 0.6)
+                scan = scanWindow(nw, collectFlags: true, isRemoteSynced: targetIsRemoteSynced, maxNodes: 3000, timeBudgetSec: 3.0, stopOnFirstAllow: false)
+            }
+            print("  " + formatScanSummary(nw, scan)); fflush(stdout)
+            dumpBottomRows(in: nw, maxRows: 3)
+            fflush(stdout)
+            exit(0)
+        }
+    }
+    exit(1)
+}
+
 if probe {
     log("PROBE：会话项状态 + 允许按钮")
     let t0 = Date()
     for app in targetApps() {
         let ax = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(ax, 2.0)
+        AXUIElementSetMessagingTimeout(ax, 0.35)
         guard let wins = attr(ax, "AXWindows") as? [AXUIElement] else { continue }
         for w in wins {
-            let scan = scanWindow(w, collectFlags: true)
-            for (_, name, p) in scan.flaggedSessions {
+            let wt = normalizeSessionKey(str(w, "AXTitle"))
+            let curSid = wt.isEmpty ? nil : metaObserver.titleKeyToSidebarId[wt]
+            let isCurRemote = curSid.map { metaObserver.remoteSyncedSidebarIds.contains($0) } ?? false
+            let scan = scanWindow(w, collectFlags: true, watchedPrevInProgress: pendingIdleWatchConvIds, isRemoteSynced: isCurRemote, maxNodes: 3000, timeBudgetSec: 3.0, stopOnFirstAllow: false)
+            if scan.isSettingsWindow { continue }
+            log("  " + formatScanSummary(w, scan))
+            for (_, _, name, p) in scan.flaggedSessions {
                 log("  🚩 \(name.prefix(50)) @(\(Int(p.x)),\(Int(p.y)))")
+            }
+            for (_, _, name, p) in scan.continueWatchSessions {
+                log("  👀 \(name.prefix(50)) @(\(Int(p.x)),\(Int(p.y)))")
             }
             for (_, t) in scan.allowButtons {
                 log("  ✅ 允许按钮: \(t.prefix(50))")
@@ -295,9 +1801,73 @@ if probe {
     exit(0)
 }
 
-log("START targets=\(targetBundleIds.joined(separator: ",")) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms")
+func rescanAfterSwitch(
+    ax: AXUIElement,
+    fallbackWindow: AXUIElement,
+    pid: Int32,
+    tag: String,
+    delaysMs: [Int],
+    deadline: Date,
+    isRemoteSynced: Bool = false,
+    allowEarlyContinue: Bool,
+    stopOnContentLoaded: Bool
+) -> (window: AXUIElement?, scan: WindowScan?, hitAllow: Bool) {
+    AXUIElementSetMessagingTimeout(ax, 0.6)
+    defer { AXUIElementSetMessagingTimeout(ax, 0.35) }
+    var lastScan: WindowScan? = nil
+    var lastWin: AXUIElement? = nil
+    var didAutoScroll = false
+
+    for (passIdx, delayMs) in delaysMs.enumerated() {
+        let remaining = deadline.timeIntervalSinceNow
+        if remaining <= 0 { break }
+        Thread.sleep(forTimeInterval: min(TimeInterval(delayMs) / 1000.0, remaining))
+        if Date() >= deadline { break }
+
+        let winsNow = (attr(ax, "AXWindows") as? [AXUIElement]).flatMap { $0.isEmpty ? nil : $0 } ?? [fallbackWindow]
+        for nw in winsNow {
+            let budget = min(1.5, max(0.35, deadline.timeIntervalSinceNow))
+            var rescan = scanWindow(nw, collectFlags: false, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: budget, stopOnFirstAllow: true)
+            if rescan.isSettingsWindow { continue }
+
+            if rescan.allowButtons.isEmpty && rescan.errorReason == nil && !rescan.isStreaming && !didAutoScroll,
+               let sb = rescan.scrollToBottomButton {
+                didAutoScroll = true
+                let sErr = AXUIElementPerformAction(sb, "AXPress" as CFString)
+                log("  SCROLL_BOTTOM[\(tag)] -> \(sErr == .success ? "ok" : "err(\(sErr.rawValue))")")
+                Thread.sleep(forTimeInterval: 0.65)
+                let postBudget = min(1.5, max(0.35, deadline.timeIntervalSinceNow))
+                rescan = scanWindow(nw, collectFlags: false, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: postBudget, stopOnFirstAllow: true)
+            }
+
+            lastScan = rescan
+            lastWin = nw
+            if pressButtons(rescan.allowButtons, pid: pid, tag: tag) {
+                return (nw, rescan, true)
+            }
+        }
+
+        if let lr = lastScan {
+            if allowEarlyContinue && passIdx >= 1 && lr.errorReason != nil && !lr.isStreaming && !lr.hasDenyError {
+                return (lastWin, lr, false)
+            }
+            if stopOnContentLoaded && lr.composerInput != nil && (lr.errorReason != nil || lr.isStreaming || lr.hasDenyError || lr.textRowsChecked > 0) {
+                return (lastWin, lr, false)
+            }
+        }
+    }
+    return (lastWin, lastScan, false)
+}
+
+var lastSweepTime: Date = .distantPast
+let minSweepGapSec: TimeInterval = 2.0
+
+log("START targets=\(targetBundleIds.joined(separator: ",")) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms autoContinue=\(autoContinueEnabled ? 1 : 0)(text=\(autoContinueText),prefix=\(autoContinueTitlePrefixRaw.isEmpty ? "*" : autoContinueTitlePrefixRaw),cd=\(autoContinueCooldownSec)s,max=\(autoContinueMaxRetries),sweepTop=\(autoContinueSweepTopN)/\(autoContinueSweepCooldownSec)s,diag=\(autoContinueDiagWatchEnabled ? 1 : 0),struct=\(autoContinueStructuralEnabled ? 1 : 0))")
 var ticks = 0
 var paused = false
+var scanTimeSum: TimeInterval = 0
+var scanNodesSum = 0
+var scanCount = 0
 
 while true {
     if FileManager.default.fileExists(atPath: stopPath) {
@@ -307,10 +1877,20 @@ while true {
     }
     if paused { log("RESUME：STOP 文件已删除"); paused = false }
     autoreleasepool {
+        if autoContinueEnabled && autoContinueDiagWatchEnabled {
+            let loopNow = Date()
+            let metaTriggers = metaObserver.refreshIfNeeded(now: loopNow)
+            let diagTriggers = diagTailer.poll(metaObserver: metaObserver, now: loopNow)
+            for cid in metaTriggers.union(diagTriggers) {
+                pendingIdleWatchConvIds.insert(cid)
+                inspectedIdleConv.removeValue(forKey: cid)
+                unloadedRetryCount.removeValue(forKey: cid)
+            }
+        }
         for app in targetApps() {
             let pid = app.processIdentifier
             let ax = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(ax, 2.0)
+            AXUIElementSetMessagingTimeout(ax, 0.35)
             let (winsVal, winErr) = attrWithError(ax, "AXWindows")
             if winErr == .apiDisabled {
                 log("WAIT 运行期间辅助功能权限失效（kAXErrorAPIDisabled），将于 15s 后重启进程重检")
@@ -318,59 +1898,231 @@ while true {
             }
             guard let wins = winsVal as? [AXUIElement] else { continue }
             for w in wins {
-                let scan = scanWindow(w, collectFlags: true)
+                let winTitlePre = normalizeSessionKey(str(w, "AXTitle"))
+                let curSidPre = winTitlePre.isEmpty ? nil : metaObserver.titleKeyToSidebarId[winTitlePre]
+                let isCurRemote = curSidPre.map { metaObserver.remoteSyncedSidebarIds.contains($0) } ?? false
+                let checkCurrentErrorText = (ticks % 5 == 0) && isAutoContinueAllowedTitle(winTitlePre)
+                let tScan0 = Date()
+                let scan = scanWindow(w, collectFlags: true, watchedPrevInProgress: pendingIdleWatchConvIds, isRemoteSynced: isCurRemote, checkErrorText: checkCurrentErrorText)
+                if scan.isSettingsWindow { continue }
+                for (tk, cid) in scan.sidebarTitleMap {
+                    metaObserver.titleKeyToSidebarId[tk] = cid
+                }
+
+                scanTimeSum += Date().timeIntervalSince(tScan0)
+                scanNodesSum += scan.visited
+                scanCount += 1
+
+                let now = Date()
+                if scan.usedVisibleRows || !scan.inProgressConvIds.isEmpty {
+                    let newlyIdle = previousInProgressConvIds.subtracting(scan.inProgressConvIds)
+                    for cid in newlyIdle {
+                        if let lastInsp = inspectedIdleConv[cid], now.timeIntervalSince(lastInsp) < idleInspectCooldownSec {
+                            continue
+                        }
+                        pendingIdleWatchConvIds.insert(cid)
+                    }
+                    for cid in scan.inProgressConvIds {
+                        inspectedIdleConv.removeValue(forKey: cid)
+                        unloadedRetryCount.removeValue(forKey: cid)
+                        pendingIdleWatchConvIds.remove(cid)
+                    }
+                    previousInProgressConvIds = scan.inProgressConvIds
+                }
+
+                let winTitle = str(w, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+                let normTitle = normalizeSessionKey(winTitle)
+                let curKey = normTitle.isEmpty ? "window:\(pid)" : normTitle
 
                 // 1) 当前会话先找允许按钮。
-                if pressButtons(scan.allowButtons, pid: pid, tag: "当前") { continue }
+                if pressButtons(scan.allowButtons, pid: pid, tag: "当前") {
+                    continueAttempts.removeValue(forKey: curKey)
+                    continue
+                }
 
-                // 2) 当前没有 → 找带旗会话，挑最久未尝试的一个跳进去。
-                guard !scan.flaggedSessions.isEmpty else { continue }
-                let now = Date()
-                var chosen: (AXUIElement, String)?
+                // 1.5) 当前会话无允许按钮但检测到断连/报错 → 尝试自动回复「继续」或点击「重试」。
+                if scan.isStreaming || (checkCurrentErrorText && scan.errorReason == nil) {
+                    if let att = continueAttempts[curKey], Date().timeIntervalSince(att.lastTime) > 120 {
+                        continueAttempts.removeValue(forKey: curKey)
+                    }
+                } else if checkCurrentErrorText, tryAutoContinue(window: w, scan: scan, pid: pid, sessionKey: curKey, tag: "当前") {
+                    continue
+                }
+
+                // 2) 当前没有 → 先检查带红旗/失败会话（需要注意/Needs attention/失败/Failed），挑最久未尝试的一个跳进去。
+                for (_, cid, _, _) in scan.flaggedSessions {
+                    inspectedIdleConv.removeValue(forKey: cid)
+                    pendingIdleWatchConvIds.remove(cid)
+                }
+
+                var chosenFlag: (AXUIElement, String, String)?
                 var oldest = now
-                for (el, name, _) in scan.flaggedSessions {
-                    if let att = sessionAttempts[name] {
+                for (el, cid, name, _) in scan.flaggedSessions {
+                    if let att = sessionAttempts[cid] {
                         let cooldown = retryInterval(for: att.missCount)
                         if now.timeIntervalSince(att.lastTime) < cooldown { continue }
-                        if att.lastTime < oldest { oldest = att.lastTime; chosen = (el, name) }
+                        if att.lastTime < oldest { oldest = att.lastTime; chosenFlag = (el, cid, name) }
                     } else {
                         oldest = Date.distantPast
-                        chosen = (el, name)
+                        chosenFlag = (el, cid, name)
                         break
                     }
                 }
-                guard let (sessionEl, sessionName) = chosen else { continue }
 
-                log("FLAG 跳转 [\(sessionName.prefix(50))]")
-                let jr = AXUIElementPerformAction(sessionEl, "AXPress" as CFString)
-                log("  跳转 AXPress -> \(jr == .success ? "ok" : "err(\(jr.rawValue))")")
+                if let (sessionEl, sessionId, sessionName) = chosenFlag {
+                    let normKey = normalizeSessionKey(sessionName)
+                    let contKey = normKey.isEmpty ? sessionId : normKey
 
-                // 3) 渐进等待并多次快速扫描正文区（跳过侧栏），应对长会话 ListConversationTurns 渲染延迟（1-3s）。
-                let waitDelaysMs: [Int] = [max(switchWaitMs, 400), 700, 900, 1100]
-                var hitAfterJump = false
-                for delayMs in waitDelaysMs {
-                    Thread.sleep(forTimeInterval: TimeInterval(delayMs) / 1000.0)
-                    if let newWins = attr(ax, "AXWindows") as? [AXUIElement] {
-                        for nw in newWins {
-                            let rescan = scanWindow(nw, collectFlags: false)
-                            if pressButtons(rescan.allowButtons, pid: pid, tag: "跳转后") {
-                                hitAfterJump = true
-                            }
+                    log("FLAG 跳转 [\(sessionName.prefix(50))]")
+                    let jr = AXUIElementPerformAction(sessionEl, "AXPress" as CFString)
+                    log("  跳转 AXPress -> \(jr == .success ? "ok" : "err(\(jr.rawValue))")")
+
+                    let jumpStart = Date()
+                    let jumpDeadline = jumpStart.addingTimeInterval(3.8)
+                    let waitDelaysMs: [Int] = [max(switchWaitMs, 200), 300, 500, 750]
+                    let (lastWin, lastScan, hitAfterJump) = rescanAfterSwitch(
+                        ax: ax,
+                        fallbackWindow: w,
+                        pid: pid,
+                        tag: "跳转后",
+                        delaysMs: waitDelaysMs,
+                        deadline: jumpDeadline,
+                        isRemoteSynced: metaObserver.remoteSyncedSidebarIds.contains(sessionId),
+                        allowEarlyContinue: true,
+                        stopOnContentLoaded: false
+                    )
+
+                    if hitAfterJump {
+                        sessionAttempts.removeValue(forKey: sessionId)
+                        continueAttempts.removeValue(forKey: contKey)
+                    } else {
+                        var continuedAfterJump = false
+                        if autoContinueEnabled,
+                           let lr = lastScan,
+                           let lw = lastWin,
+                           lr.errorReason != nil,
+                           !lr.isStreaming,
+                           !lr.hasDenyError {
+                            continuedAfterJump = tryAutoContinue(window: lw, scan: lr, pid: pid, sessionKey: contKey, tag: "跳转后")
+                        }
+                        if continuedAfterJump {
+                            sessionAttempts[sessionId] = SessionAttempt(lastTime: Date(), missCount: 1)
+                        } else {
+                            let prevMiss = sessionAttempts[sessionId]?.missCount ?? 0
+                            let nextMiss = prevMiss + 1
+                            sessionAttempts[sessionId] = SessionAttempt(lastTime: Date(), missCount: nextMiss)
+                            log(String(format: "  跳转后未命中 [\(sessionName.prefix(50))] (%.2fs, cooldown=%ds)", Date().timeIntervalSince(jumpStart), Int(retryInterval(for: nextMiss))))
                         }
                     }
-                    if hitAfterJump { break }
+                    continue
                 }
 
-                if hitAfterJump {
-                    sessionAttempts.removeValue(forKey: sessionName)
+                // 3) 若当前窗口无用户草稿，依次巡检 WATCH（转空闲/未读/准备就绪/watch-sessions）和 SWEEP（最近前 N 个普通空闲会话）。
+                guard autoContinueEnabled, !hasUserDraft(scan) else { continue }
+
+                func pickNextCandidate(
+                    from candidates: [(AXUIElement, String, String, CGPoint)],
+                    cooldownSec: TimeInterval
+                ) -> (el: AXUIElement, cid: String, name: String, contKey: String)? {
+                    var chosen: (AXUIElement, String, String, String)? = nil
+                    var oldestSeen = now
+                    for (el, cid, name, _) in candidates {
+                        let normKey = normalizeSessionKey(name)
+                        let contKey = normKey.isEmpty ? cid : normKey
+                        if contKey == curKey {
+                            pendingIdleWatchConvIds.remove(cid)
+                            inspectedIdleConv[cid] = now
+                            continue
+                        }
+                        if let att = continueAttempts[contKey] {
+                            if att.count >= autoContinueMaxRetries { continue }
+                            if now.timeIntervalSince(att.lastTime) < TimeInterval(autoContinueCooldownSec) { continue }
+                        }
+                        if let lastInsp = inspectedIdleConv[cid] {
+                            if now.timeIntervalSince(lastInsp) < cooldownSec { continue }
+                            if lastInsp < oldestSeen { oldestSeen = lastInsp; chosen = (el, cid, name, contKey) }
+                        } else {
+                            return (el, cid, name, contKey)
+                        }
+                    }
+                    return chosen
+                }
+
+                let selectedWatch = pickNextCandidate(from: scan.continueWatchSessions, cooldownSec: idleInspectCooldownSec)
+                let selectedSweep: (el: AXUIElement, cid: String, name: String, contKey: String)? = {
+                    guard selectedWatch == nil,
+                          autoContinueSweepTopN > 0,
+                          now.timeIntervalSince(lastSweepTime) >= minSweepGapSec else { return nil }
+                    return pickNextCandidate(from: scan.sweepCandidateSessions, cooldownSec: TimeInterval(autoContinueSweepCooldownSec))
+                }()
+
+                guard let target = selectedWatch ?? selectedSweep else { continue }
+                let isWatchMode = (selectedWatch != nil)
+                let logPrefix = isWatchMode ? "WATCH 巡检" : "SWEEP 巡检"
+
+                log("\(logPrefix) [\(target.name.prefix(50))]")
+                let wjr = AXUIElementPerformAction(target.el, "AXPress" as CFString)
+                log("  巡检 AXPress -> \(wjr == .success ? "ok" : "err(\(wjr.rawValue))")")
+
+                let watchDeadline = Date().addingTimeInterval(4.5)
+                let watchDelays: [Int] = [max(switchWaitMs, 450), 650, 950, 1200]
+                let (watchWin, watchRescan, watchHitAllow) = rescanAfterSwitch(
+                    ax: ax,
+                    fallbackWindow: w,
+                    pid: pid,
+                    tag: "巡检后",
+                    delaysMs: watchDelays,
+                    deadline: watchDeadline,
+                    isRemoteSynced: metaObserver.remoteSyncedSidebarIds.contains(target.cid),
+                    allowEarlyContinue: false,
+                    stopOnContentLoaded: true
+                )
+
+                var loadedEnough = watchHitAllow
+                if watchHitAllow {
+                    continueAttempts.removeValue(forKey: target.contKey)
+                } else if let wr = watchRescan, let ww = watchWin {
+                    loadedEnough = (wr.composerInput != nil && wr.textRowsChecked > 0) || wr.isStreaming || wr.errorReason != nil || wr.hasDenyError
+                    let wt = str(ww, "AXTitle").replacingOccurrences(of: "\n", with: " ")
+                    log("  巡检结果 [\(wt.prefix(40))] streaming=\(wr.isStreaming) error=\(wr.errorReason ?? "none") deny=\(wr.hasDenyError) rows=\(wr.rowsChecked) textRows=\(wr.textRowsChecked) input=\(wr.composerInput != nil)")
+                    if wr.errorReason != nil && !wr.isStreaming && !wr.hasDenyError {
+                        _ = tryAutoContinue(window: ww, scan: wr, pid: pid, sessionKey: target.contKey, tag: "巡检后")
+                    }
                 } else {
-                    let prevMiss = sessionAttempts[sessionName]?.missCount ?? 0
-                    sessionAttempts[sessionName] = SessionAttempt(lastTime: Date(), missCount: prevMiss + 1)
+                    log("  巡检结果 [\(target.name.prefix(40))] rescan=nil")
+                }
+
+                pendingIdleWatchConvIds.remove(target.cid)
+                if loadedEnough {
+                    unloadedRetryCount.removeValue(forKey: target.cid)
+                    inspectedIdleConv[target.cid] = Date()
+                } else {
+                    let nextUnloaded = (unloadedRetryCount[target.cid] ?? 0) + 1
+                    unloadedRetryCount[target.cid] = nextUnloaded
+                    if nextUnloaded >= 3 {
+                        unloadedRetryCount.removeValue(forKey: target.cid)
+                        inspectedIdleConv[target.cid] = Date()
+                    } else {
+                        // 未完成渲染/超时时最多短退避 30s 重试 2 次，之后回落完整冷却，防止死循环空扫
+                        let baseCooldown = isWatchMode ? idleInspectCooldownSec : TimeInterval(autoContinueSweepCooldownSec)
+                        let retryCooldown = max(0, baseCooldown - 30.0)
+                        inspectedIdleConv[target.cid] = Date().addingTimeInterval(-retryCooldown)
+                    }
+                }
+                if !isWatchMode {
+                    lastSweepTime = Date()
                 }
             }
         }
     }
     ticks += 1
-    if ticks % heartbeatTicks == 0 { log("HEARTBEAT 运行中") }
+    if ticks % heartbeatTicks == 0 {
+        let avgMs = scanCount > 0 ? Int((scanTimeSum / Double(scanCount)) * 1000.0) : 0
+        let avgNodes = scanCount > 0 ? (scanNodesSum / scanCount) : 0
+        log("HEARTBEAT 运行中 (avg_scan=\(avgMs)ms, avg_nodes=\(avgNodes))")
+        scanTimeSum = 0
+        scanNodesSum = 0
+        scanCount = 0
+    }
     Thread.sleep(forTimeInterval: 0.4)
 }

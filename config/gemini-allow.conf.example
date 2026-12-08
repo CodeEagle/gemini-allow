@@ -7,8 +7,8 @@
 # 导致把"允许"文本发送进对话框，而非批准执行。
 ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
 
-# 任务/会话列表项中表示"需要注意 / 待批准"的红色旗帜标记文本（AX 描述包含此词即视为带旗）。
-FLAG_NEEDLE=需要注意|Needs attention
+# 任务/会话列表项中表示"需要注意 / 待批准 / 失败"的标记文本（AX 描述包含此词即视为带旗）。
+FLAG_NEEDLE=需要注意|Needs attention|失败|Failed
 
 # 自动跳转至带旗会话后若未发现允许按钮，针对该会话的起始冷却时间（秒，连续未命中会指数退避至上限 300s）。
 # 防止在用量限额、网络异常或等待用户输入的非批准状态下频繁来回切换会话。
@@ -19,3 +19,43 @@ SWITCH_WAIT_MS=800
 
 # 日志心跳频率（tick 数 × 0.4s）。25 约为 10 秒（实际因 AX 遍历耗时可能略长）。
 HEARTBEAT_TICKS=25
+
+# === 断连 / 管道关闭自动回复继续 ===
+# 开关：1/true/yes 开启，0/false/no 关闭。默认关闭以保持原版只点允许的行为；开启后仅在检测到断连或异常报错提示时触发。
+AUTO_CONTINUE_ENABLED=0
+
+# 自动填入输入框并发送的文本（默认「继续」）。
+AUTO_CONTINUE_TEXT=继续
+
+# 触发自动回复的界面报错/断连文本特征（支持 | 分隔，不区分大小写）。
+AUTO_CONTINUE_ERROR_NEEDLE=连接已中断|网络连接已中断|管道已关闭|管道关闭|连接管道|会话异常结束|出了点问题|发生错误。请重试|用时过长|我无法完成该请求|暂时无法使用|请检查网络连接，然后重试|无法完成该搜索。请重试|完成该操作时出了点问题|Failed to send|Can’t reach Gemini|Offline. Waiting for connection|Waiting for connection|Your connection was interrupted|The session ended unexpectedly|Something went wrong|That took too long|temporarily unavailable|broken pipe|channel is closed|channel was closed|connection closed|stream closed|工具调用步数上限|单轮工具调用|步数上限|请直接回复 「继续」|请直接回复「继续」|请回复「继续」|请回复 「继续」|请直接回复“继续”|请回复“继续”|请直接回复继续|请回复继续|直接回复「继续」|直接回复 「继续」|直接回复“继续”|直接回复继续|直接回一句「终端已连接，继续」|回复「终端已连接，继续」|回复“继续”即可|回复 「继续」|回复「继续」|回复“继续”|桌面端 回复 「继续」|桌面端回复「继续」|桌面端回复 「继续」|未挂载本机工作目录|未挂载本机|来自未挂载|本地连接流刚好断开|本地连接中断|本地连接休眠断开|本地连接未挂载|本地桥接刚好又断开|本机连接休眠断开|本机连接刚断开|本机连接刚刚断开|本机连接未挂载|本机文件与终端通道离线|暂时断开了本机目录与终端通道|当前对话窗口仍处于纯云端对话模式|当前回合的本地工具连接窗口已到期|未挂载本机文件系统读写工具|本机执行桥接恢复|恢复本地连接后|恢复本地设备连接后|恢复本机连接后|恢复本机执行通道后|等待用户连接恢复|连接恢复后告诉我|连接恢复后点一下或回我|重连后直接回复|本机 Mac 连接未挂载|Mac 连接未挂载|本机 Mac 工作区连接仍处于断开状态|工作区连接仍处于断开状态|恢复本机工作区连接后回复「已重连」|恢复本机工作区连接后回复|本机文件与终端通道重新挂上|恢复连接后回复“继续”|恢复连接后回复「继续」|恢复连接后回复 「继续」|恢复连接后告知我|本机客户端连接刚刚断开|客户端连接刚刚断开|客户端连接断开|暂未直接挂载你的本机|未挂载你的本地仓库目录|未挂载你的本机|桌面端确认本机连接|桌面端重新连接|本地设备连接断开|本机终端通道断开|本机通道断开|本机桥接断开|本地桥接断开|reply "continue"|reply 'continue'|tool call limit|step limit
+
+# 遇到这些不可恢复/人工停止提示时不自动回复（优先级高于 ERROR_NEEDLE）。
+AUTO_CONTINUE_DENY_NEEDLE=已达到用量上限|已达到当前用量限额|You’ve reached your usage limit|usage limit|用量限额已满|需要重新登录|sign in again|你已让系统停止回答|You stopped this response|抱歉，我没有权限完成该请求|don't have access|don’t have access|我无法帮助处理该请求|无法协助处理|can't help with that|can’t help with that|你的请求已取消|Your request was cancelled|Your request was canceled
+
+# 除红旗/失败外，额外监控的背景会话状态标签（以及"进行中 -> 空闲"转换），命中时仅巡检一次并在无报错时冷却 600s。
+AUTO_CONTINUE_WATCH_BADGE=未读|Unread|准备就绪|Ready|将在恢复联网后发送|Sending when back online
+
+# 可选：需要额外定时巡检的背景会话名称关键字（| 分隔，默认留空以避免无谓切换普通历史会话）。
+AUTO_CONTINUE_WATCH_SESSIONS=
+
+# 启动及周期性巡检侧栏前 N 个最近普通空闲会话（针对已被点开已读、无红旗/未读角标的卡死对话，设为 0 关闭）。
+AUTO_CONTINUE_SWEEP_TOP_N=15
+
+# 对最近前 N 个普通空闲会话做负向巡检后的冷却时间（秒，默认 1800s = 30 分钟）。
+AUTO_CONTINUE_SWEEP_COOLDOWN_SEC=1800
+
+# 同一会话两次自动续命之间的冷却时间（秒）。
+AUTO_CONTINUE_COOLDOWN_SEC=90
+
+# 同一会话连续自动续命的最大次数（达到上限后暂停，直到该会话恢复流式输出或成功点击允许按钮后重置）。
+AUTO_CONTINUE_MAX_RETRIES=3
+
+# 确定性诊断日志 & 元数据观察（只读监控 diagnostic*.log 协议断连/报错事件与 ChatInfo2.store 远端同步回合，0 关闭，1 开启）。
+AUTO_CONTINUE_DIAG_WATCH=1
+
+# 正交结构化匹配规则（基于行为指令、主体+状态组合与步数上限结构，作为确定性信号的补充兜底，0 关闭，1 开启）。
+AUTO_CONTINUE_STRUCTURAL_RULES=1
+
+# 可选：仅对标题以指定前缀开头的会话执行自动续命/恢复巡检（支持 | 分隔，例如 [进行中]；留空表示不限制）。
+AUTO_CONTINUE_TITLE_PREFIX=

@@ -18,7 +18,7 @@ mkdir -p "$OUT_DIR"
 trap 'rm -f "$TMP_OUT"' EXIT
 
 echo "==> 正在编译 gemini-allow..."
-xcrun swiftc -O -swift-version 5 -o "$TMP_OUT" "$SRC"
+xcrun swiftc -O -swift-version 5 -lsqlite3 -o "$TMP_OUT" "$SRC"
 
 echo "==> 正在进行稳定代码签名 (Identity: $SIGN_ID, Identifier: $IDENT)..."
 codesign --force --sign "$SIGN_ID" --identifier "$IDENT" "$TMP_OUT"
