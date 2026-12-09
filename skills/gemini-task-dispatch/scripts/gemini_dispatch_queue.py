@@ -71,6 +71,10 @@ except Exception:  # pragma: no cover
 
 STATES = ("pending", "running", "done", "failed", "review")
 TITLE_RE = re.compile(r"^\[进行中\]\[[^\]]+\].+$")
+RENAME_TITLE_RE = re.compile(
+    r"^(\[(待开始|进行中|已完成|已完结|阻塞|已废弃)\]\[[^\]]+\].+|\[管理\](\s*\S+|\[[^\]]+\].+))$"
+)
+TERMINAL_STATUS_RE = re.compile(r"^\[(已完成|已完结|已废弃|阻塞)\]")
 PHASES = ("composer_ready", "folder_attached", "pasted", "submitted", "renamed")
 POST_SEND_PHASES = ("submitted", "renamed")
 GEMINI_BUNDLE_ID = "com.google.GeminiMacOS"
@@ -79,8 +83,19 @@ SEND_LABEL_RE = re.compile(r"^(提交|发送|Submit|Send)(\s*[（(]Return[)）])
 NEW_CHAT_RE = re.compile(r"^(New chat|发起新对话|新对话)\b", re.IGNORECASE)
 TASK_MODE_RE = re.compile(r"^(Task|分配任务)$", re.IGNORECASE)
 FOLDERS_BTN_RE = re.compile(r"^(Folders|文件夹)$", re.IGNORECASE)
+CHIP_COUNT_RE = re.compile(r"\+\d+\b")
 ADD_FOLDER_RE = re.compile(r"(Add new folder|添加新文件夹)", re.IGNORECASE)
 RENAME_ITEM_RE = re.compile(r"^(Rename|重命名)$", re.IGNORECASE)
+SIDEBAR_UI_SUFFIXES = (
+    ", In progress",
+    "，进行中",
+    ", Needs attention",
+    "，需要注意",
+    ", Ready",
+    "，就绪",
+    ", Unread",
+    "，未读",
+)
 QUOTA_BANNER_RE = re.compile(
     r"(reached your (?:current )?usage limit|Tasks will be available again|已达到(?:当前)?用量(?:上限|限额)|达到使用上限|任务将于.*恢复)",
     re.IGNORECASE,
@@ -279,6 +294,33 @@ def norm_dir(path: str) -> str:
         return str(Path(path).expanduser().resolve())
     except OSError:
         return str(path)
+
+
+def job_kind(job: dict[str, Any]) -> str:
+    return "rename" if str(job.get("kind") or "").strip().lower() == "rename" else "dispatch"
+
+
+def _clean_sidebar_label(raw_label: str) -> str:
+    cleaned = (raw_label or "").strip()
+    changed = True
+    while changed:
+        changed = False
+        for suffix in SIDEBAR_UI_SUFFIXES:
+            if cleaned.endswith(suffix):
+                cleaned = cleaned[: -len(suffix)].strip()
+                changed = True
+        if len(cleaned) >= 2 and ((cleaned[0] == "“" and cleaned[-1] == "”") or (cleaned[0] == '"' and cleaned[-1] == '"')):
+            cleaned = cleaned[1:-1].strip()
+            changed = True
+    return cleaned
+
+
+def _counts_by_kind(root: Path) -> dict[str, dict[str, int]]:
+    out: dict[str, dict[str, int]] = {"dispatch": {s: 0 for s in STATES}, "rename": {s: 0 for s in STATES}}
+    for s in STATES:
+        for j in list_jobs(root, s):
+            out[job_kind(j)][s] += 1
+    return out
 
 
 # --------------------------------------------------------------------------- cua-driver v0.73.7 helpers
@@ -714,35 +756,60 @@ class Options:
 
 
 def evaluate_global_gates(opts: Options) -> dict[str, Any]:
-    """Gates that do not depend on the job (idle gate is evaluated per job: urgent bypasses it)."""
+    """Gates that do not depend on the job (idle gate is evaluated per job: urgent/rename bypasses it)."""
     blocked: list[str] = []
+    hard_blocked: list[str] = []
+    dispatch_blocked: list[str] = []
     details: dict[str, Any] = {}
     quota = probe_quota_available()
     details["quota"] = {"available": bool(quota.get("available")), "source": quota.get("source")}
     if not quota.get("available"):
         blocked.append("quota_exhausted")
+        dispatch_blocked.append("quota_exhausted")
     if not probe_gemini_running():
         blocked.append("gemini_not_running")
+        hard_blocked.append("gemini_not_running")
     if probe_screen_locked():
         blocked.append("screen_locked")
+        hard_blocked.append("screen_locked")
     open_count, open_dirs = open_task_worktrees()
     details["open_tasks"] = open_count
     details["open_dirs"] = sorted(open_dirs)
     if open_count >= opts.max_open:
-        blocked.append(f"open_cap({open_count}/{opts.max_open})")
-    return {"ok": not blocked, "blocked_by": blocked, "details": details, "open_dirs": open_dirs}
+        cap = f"open_cap({open_count}/{opts.max_open})"
+        blocked.append(cap)
+        dispatch_blocked.append(cap)
+    return {
+        "ok": not blocked,
+        "blocked_by": blocked,
+        "hard_blocked_by": hard_blocked,
+        "dispatch_blocked_by": dispatch_blocked,
+        "details": details,
+        "open_dirs": open_dirs,
+    }
 
 
-def eligible_jobs(root: Path, opts: Options, open_dirs: set[str]) -> tuple[list[dict[str, Any]], dict[str, str]]:
+def eligible_jobs(
+    root: Path,
+    opts: Options,
+    open_dirs: set[str],
+    *,
+    allow_dispatch: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, str]]:
     now = time.time()
     done_ids = {j["id"] for j in list_jobs(root, "done")}
-    running_dirs = {norm_dir(str(j.get("dir") or "")) for j in list_jobs(root, "running")}
+    running_dirs = {
+        norm_dir(str(j.get("dir") or ""))
+        for j in list_jobs(root, "running")
+        if job_kind(j) == "dispatch" and j.get("dir")
+    }
     busy = running_dirs | open_dirs
     ready: list[dict[str, Any]] = []
     skipped: dict[str, str] = {}
     pending = sorted(list_jobs(root, "pending"), key=lambda j: (-int(j.get("priority", 0)), float(j.get("created_at", 0))))
     for job in pending:
         jid = job["id"]
+        kind = job_kind(job)
         if float(job.get("not_before", 0) or 0) > now:
             skipped[jid] = "backoff"
             continue
@@ -750,9 +817,13 @@ def eligible_jobs(root: Path, opts: Options, open_dirs: set[str]) -> tuple[list[
         if deps:
             skipped[jid] = "waiting_for:" + ",".join(deps)
             continue
-        if norm_dir(str(job.get("dir") or "")) in busy:
-            skipped[jid] = "worktree_busy"
-            continue
+        if kind == "dispatch":
+            if not allow_dispatch:
+                skipped[jid] = "dispatch_gated"
+                continue
+            if norm_dir(str(job.get("dir") or "")) in busy:
+                skipped[jid] = "worktree_busy"
+                continue
         ready.append(job)
     return ready, skipped
 
@@ -800,6 +871,7 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         caller_origin = args.owner or ("gemini-desktop" if ".gemini/users/" in str(Path.cwd()) else "")
         job = {
             "version": 1,
+            "kind": "dispatch",
             "id": job_id,
             "created_at": time.time(),
             "priority": int(args.priority),
@@ -822,7 +894,96 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         write_json_atomic(job_file(root, "pending", job_id), job)
         position = len(list_jobs(root, "pending"))
     log(f"QUEUE add {job_id} title={title!r} dir={directory} owner={caller_origin or '-'} position={position}")
-    return 0, {"ok": True, "action": "add", "duplicate": False, "id": job_id, "position": position}
+    return 0, {"ok": True, "action": "add", "kind": "dispatch", "duplicate": False, "id": job_id, "position": position}
+
+
+def cmd_rename(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    root = queue_root()
+    conv_id = (args.conversation_id or "").strip()
+    if conv_id.startswith("sidebar.conversation."):
+        conv_id = conv_id.replace("sidebar.conversation.", "", 1)
+    match_title = (args.match_title or "").strip()
+    if not conv_id and not match_title:
+        return 2, {"ok": False, "action": "rename", "error": "one of --conversation-id or --match-title is required"}
+    title = (args.title or "").strip()
+    if not RENAME_TITLE_RE.match(title):
+        return 2, {
+            "ok": False,
+            "action": "rename",
+            "error": "title must match canonical [状态][项目]<内容> or [管理] format",
+            "title": title,
+        }
+    dedupe_key = args.dedupe_key or hashlib.sha1(f"rename\0{conv_id}\0{match_title}\0{title}".encode("utf-8")).hexdigest()[:16]
+
+    with queue_lock(root):
+        if not args.force:
+            now = time.time()
+            for state in ("pending", "running", "review", "done"):
+                for j in list_jobs(root, state):
+                    if j.get("dedupe_key") != dedupe_key:
+                        continue
+                    if state == "done" and now - float(j.get("finished_at", 0) or 0) > DEDUPE_DONE_WINDOW_SEC:
+                        continue
+                    return 0, {
+                        "ok": True,
+                        "action": "rename",
+                        "kind": "rename",
+                        "duplicate": True,
+                        "id": j["id"],
+                        "state": state,
+                    }
+        job_id = f"q_{int(time.time() * 1000)}_{secrets.token_hex(2)}"
+        caller_origin = args.owner or ("gemini-desktop" if ".gemini/users/" in str(Path.cwd()) else "")
+        job = {
+            "version": 1,
+            "kind": "rename",
+            "id": job_id,
+            "created_at": time.time(),
+            "priority": int(args.priority),
+            "urgent": bool(args.urgent),
+            "title": title,
+            "conversation_id": conv_id,
+            "match_title": match_title,
+            "close_tracker": bool(args.close_tracker),
+            "summary": (args.summary or "").strip(),
+            "dir": "",
+            "owner": caller_origin,
+            "depends_on": list(args.depends_on or []),
+            "dedupe_key": dedupe_key,
+            "attempts": 0,
+            "max_attempts": int(args.max_attempts),
+            "not_before": 0,
+            "history": [],
+        }
+        add_history(job, "added", f"rename target={conv_id or match_title}")
+        write_json_atomic(job_file(root, "pending", job_id), job)
+        position = len(list_jobs(root, "pending"))
+    log(f"QUEUE rename-add {job_id} target={conv_id or match_title!r} title={title!r} position={position}")
+    return 0, {"ok": True, "action": "rename", "kind": "rename", "duplicate": False, "id": job_id, "position": position}
+
+
+def _summarize_job(j: dict[str, Any], *, state: Optional[str] = None) -> dict[str, Any]:
+    kind = job_kind(j)
+    item: dict[str, Any] = {
+        "id": j["id"],
+        "kind": kind,
+        "title": j.get("title"),
+        "dir": j.get("dir"),
+        "owner": j.get("owner"),
+        "priority": j.get("priority"),
+        "attempts": j.get("attempts"),
+        "not_before": j.get("not_before"),
+        "depends_on": j.get("depends_on"),
+        "result": j.get("result"),
+        "last": (j.get("history") or [{}])[-1],
+    }
+    if state is not None:
+        item["state"] = state
+    if kind == "rename":
+        item["conversation_id"] = j.get("conversation_id") or ""
+        item["match_title"] = j.get("match_title") or ""
+        item["close_tracker"] = bool(j.get("close_tracker"))
+    return item
 
 
 def cmd_list(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -831,22 +992,9 @@ def cmd_list(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     states = STATES if args.all else ("pending", "running", "review")
     out: dict[str, Any] = {"ok": True, "action": "list", "jobs": {}}
     for state in states:
-        out["jobs"][state] = [
-            {
-                "id": j["id"],
-                "title": j.get("title"),
-                "dir": j.get("dir"),
-                "owner": j.get("owner"),
-                "priority": j.get("priority"),
-                "attempts": j.get("attempts"),
-                "not_before": j.get("not_before"),
-                "depends_on": j.get("depends_on"),
-                "result": j.get("result"),
-                "last": (j.get("history") or [{}])[-1],
-            }
-            for j in list_jobs(root, state)
-        ]
+        out["jobs"][state] = [_summarize_job(j) for j in list_jobs(root, state)]
     out["counts"] = {s: len(list_jobs(root, s)) for s in STATES}
+    out["counts_by_kind"] = _counts_by_kind(root)
     return 0, out
 
 
@@ -1020,15 +1168,31 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     _, listing = cmd_list(argparse.Namespace(all=False))
     _, gates = cmd_gates(argparse.Namespace(max_open=args.max_open, min_idle=args.min_idle))
     plist = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
+    try:
+        launchd_installed: Optional[bool] = plist.exists()
+    except OSError:
+        launchd_installed = None
+    rename_queue: list[dict[str, Any]] = []
+    dispatch_queue: list[dict[str, Any]] = []
+    for state in ("running", "pending", "review"):
+        for item in listing["jobs"].get(state, []):
+            entry = dict(item, state=state)
+            if entry.get("kind") == "rename":
+                rename_queue.append(entry)
+            else:
+                dispatch_queue.append(entry)
     return 0, {
         "ok": True,
         "action": "status",
         "counts": listing["counts"],
+        "counts_by_kind": listing["counts_by_kind"],
+        "rename_queue": rename_queue,
+        "dispatch_queue": dispatch_queue,
         "pending": listing["jobs"].get("pending", []),
         "running": listing["jobs"].get("running", []),
         "review": listing["jobs"].get("review", []),
         "gates": {k: v for k, v in gates.items() if k not in ("ok", "action")},
-        "launchd_installed": plist.exists(),
+        "launchd_installed": launchd_installed,
         "state_dir": str(state_dir_path()),
         "root": str(root),
     }
@@ -1054,22 +1218,132 @@ def _required_folders(job: dict[str, Any]) -> list[str]:
     return dirs
 
 
+def _is_under_home(folder_path: str) -> bool:
+    home_str = norm_dir(str(Path.home()))
+    target_str = norm_dir(folder_path)
+    return target_str == home_str or target_str.startswith(home_str + os.sep)
+
+
+def _is_sidebar_el(el: dict[str, Any]) -> bool:
+    return _el_ident(el).startswith("sidebar.")
+
+
+def _find_quota_banner(els: list[dict[str, Any]], md: str = "") -> str:
+    for el in els:
+        txt = f"{_el_label(el)} {el.get('value') or ''}"
+        if QUOTA_BANNER_RE.search(txt):
+            return txt.strip()[:160]
+    if md:
+        m = QUOTA_BANNER_RE.search(md)
+        if m:
+            return m.group(0)[:160]
+    return ""
+
+
+def _folder_chip_attached(els: list[dict[str, Any]], folder_path: str) -> bool:
+    basename = Path(folder_path).name
+    home_name = Path.home().name
+    under_home = _is_under_home(folder_path)
+    for el in els:
+        if _is_sidebar_el(el) or _el_role(el) not in ("button", "axbutton"):
+            continue
+        label = _el_label(el)
+        if not label or ADD_FOLDER_RE.search(label) or NEW_CHAT_RE.search(label):
+            continue
+        if basename and (label == basename or basename in label):
+            return True
+        if under_home and home_name and (label == home_name or home_name in label):
+            return True
+    return False
+
+
+def _find_folder_menu_button(els: list[dict[str, Any]]) -> tuple[Optional[dict[str, Any]], bool]:
+    """Return (button_el, is_exact_folders_button)."""
+    for e in els:
+        if _is_sidebar_el(e) or _el_role(e) not in ("button", "axbutton"):
+            continue
+        if FOLDERS_BTN_RE.match(_el_label(e)):
+            return e, True
+    home_name = Path.home().name
+    for e in els:
+        if _is_sidebar_el(e) or _el_role(e) not in ("button", "axbutton"):
+            continue
+        label = _el_label(e)
+        ident = _el_ident(e).lower()
+        if ADD_FOLDER_RE.search(label) or NEW_CHAT_RE.search(label):
+            continue
+        if (home_name and home_name in label) or CHIP_COUNT_RE.search(label) or ("folder" in ident):
+            return e, False
+    return None, False
+
+
+def _format_observed_buttons(els: list[dict[str, Any]], limit: int = 20) -> str:
+    items: list[str] = []
+    for e in els:
+        if _is_sidebar_el(e) or _el_role(e) not in ("button", "axbutton"):
+            continue
+        lbl = _el_label(e) or _el_ident(e) or "<unnamed>"
+        items.append(f"{lbl}(enabled={e.get('enabled')})")
+        if len(items) >= limit:
+            break
+    return ", ".join(items) if items else "none"
+
+
 def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str) -> tuple[bool, str]:
     basename = Path(folder_path).name
-    ok, els, _ = _read_elements(pid, win_id, session, max_elements=600)
+    ok, els, md = _read_elements(pid, win_id, session, max_elements=600)
     if not ok:
         return False, "cannot read composer before folder attach"
-    # Check if chip already attached
-    for el in els:
-        if _el_role(el) in ("button", "axbutton") and basename in _el_label(el):
-            return True, ""
 
-    folder_btn = next(
-        (e for e in els if _el_role(e) in ("button", "axbutton") and FOLDERS_BTN_RE.match(_el_label(e))),
-        None,
-    )
-    if not folder_btn or folder_btn.get("enabled") is False:
-        return False, "quota_or_folders_disabled"
+    banner = _find_quota_banner(els, md)
+    if banner:
+        return False, f"quota_exhausted:{banner}"
+
+    # Check if chip already attached (including home chip like 'lincoln' / 'lincoln +10' for ~ or ~/...)
+    if _folder_chip_attached(els, folder_path):
+        return True, ""
+
+    folder_btn, is_exact = _find_folder_menu_button(els)
+    if folder_btn is None:
+        # Retry switching to Task mode once in case mode switch hasn't settled yet
+        task_toggle = next(
+            (e for e in els if _el_ident(e) == "chat-input-mode-assign" or TASK_MODE_RE.match(_el_label(e))),
+            None,
+        )
+        if task_toggle and task_toggle.get("element_token"):
+            cua_call(
+                "click",
+                {
+                    "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                    "element_token": str(task_toggle["element_token"]),
+                    "session": session,
+                },
+                timeout_s=10.0,
+            )
+            time.sleep(0.4)
+            ok2, els2, md2 = _read_elements(pid, win_id, session, max_elements=600)
+            if ok2:
+                els, md = els2, md2
+                banner = _find_quota_banner(els, md)
+                if banner:
+                    return False, f"quota_exhausted:{banner}"
+                if _folder_chip_attached(els, folder_path):
+                    return True, ""
+                folder_btn, is_exact = _find_folder_menu_button(els)
+
+    if folder_btn is None:
+        return False, f"folders_button_not_found; buttons={_format_observed_buttons(els)}"
+
+    if folder_btn.get("enabled") is False:
+        if is_exact:
+            return False, "quota_or_folders_disabled"
+        banner = _find_quota_banner(els, md)
+        if banner:
+            return False, f"quota_exhausted:{banner}"
+        return False, f"folder_trigger_disabled({_el_label(folder_btn)}); buttons={_format_observed_buttons(els)}"
+
+    if not folder_btn.get("element_token"):
+        return False, f"folder_button_missing_token; buttons={_format_observed_buttons(els)}"
 
     cua_call(
         "click",
@@ -1308,9 +1582,10 @@ def cua_direct_executor(
     for folder in _required_folders(job):
         ok_f, reason_f = _attach_one_folder_cua(pid, win_id, folder, session)
         if not ok_f:
-            if reason_f == "quota_or_folders_disabled":
+            if reason_f == "quota_or_folders_disabled" or reason_f.startswith("quota_exhausted:"):
+                hint = reason_f.split(":", 1)[1].strip() if ":" in reason_f else "Folders disabled in Task mode"
                 return 0, json.dumps(
-                    {"status": "quota_exhausted", "reset_hint": "Folders disabled in Task mode", "detail": reason_f},
+                    {"status": "quota_exhausted", "reset_hint": hint, "detail": reason_f},
                     ensure_ascii=False,
                 )
             return 1, json.dumps({"status": "failed", "detail": f"folder attach failed: {reason_f}"}, ensure_ascii=False)
@@ -1627,7 +1902,7 @@ def parse_executor_output(stdout: str) -> Optional[dict[str, Any]]:
     top = _first_json_object(text)
     if top is None:
         return None
-    valid = ("dispatched", "quota_exhausted", "failed")
+    valid = ("dispatched", "renamed", "quota_exhausted", "failed")
     if "status" in top and top.get("status") in valid:
         return top
     structured = top.get("structured_output")
@@ -1742,7 +2017,322 @@ def cmd_resume_limit(_: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return 0, {"ok": True, "action": "resume-limit", "quota": probe_quota_available()}
 
 
+def _find_sidebar_target_row(
+    els: list[dict[str, Any]],
+    conv_id: str,
+    match_title: str,
+    target_title: str,
+) -> Optional[dict[str, Any]]:
+    want_ident = f"sidebar.conversation.{conv_id}" if conv_id and not conv_id.startswith("sidebar.conversation.") else conv_id
+    prefix_hit: Optional[dict[str, Any]] = None
+    substr_hit: Optional[dict[str, Any]] = None
+    already_hit: Optional[dict[str, Any]] = None
+    for el in els:
+        ident = _el_ident(el)
+        if not ident.startswith("sidebar.conversation.") or not el.get("element_token"):
+            continue
+        if want_ident and ident == want_ident:
+            return el
+        clean = _clean_sidebar_label(_el_label(el))
+        if match_title:
+            if clean == match_title:
+                return el
+            if clean.startswith(match_title) and prefix_hit is None:
+                prefix_hit = el
+            elif match_title in clean and substr_hit is None:
+                substr_hit = el
+        if target_title and clean == target_title and already_hit is None:
+            already_hit = el
+    return prefix_hit or substr_hit or already_hit
+
+
+def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
+    """Pure-background zero-focus-stealing sidebar rename via cua-driver v0.73.7+."""
+    jid = job["id"]
+    session = f"qren-{jid}"
+    conv_id = str(job.get("conversation_id") or "").strip()
+    match_title = str(job.get("match_title") or "").strip()
+    target_title = str(job.get("title") or "").strip()
+
+    pid: Optional[int] = None
+    win_id: Optional[int] = None
+    parent_conv_ident = ""
+    try:
+        ok_l, ldata, err_l = cua_call("launch_app", {"bundle_id": GEMINI_BUNDLE_ID, "session": session}, timeout_s=15.0)
+        if not ok_l or not ldata.get("pid"):
+            return 1, json.dumps({"status": "failed", "detail": f"launch_app failed: {err_l}"}, ensure_ascii=False)
+        pid = int(ldata["pid"])
+        ok_w, wdata, err_w = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=10.0)
+        wins = _non_settings_windows((wdata.get("windows") if ok_w else None) or ldata.get("windows") or [])
+        if not wins:
+            return 1, json.dumps({"status": "failed", "detail": f"no Gemini.app main window found: {err_w}"}, ensure_ascii=False)
+        win_id = int(wins[0]["window_id"])
+
+        ok_sb, sb_els, err_sb = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+        if not ok_sb:
+            return 1, json.dumps({"status": "failed", "detail": f"sidebar read failed: {err_sb}"}, ensure_ascii=False)
+        for el in sb_els:
+            ident = _el_ident(el)
+            if ident.startswith("sidebar.conversation.") and el.get("selected") is True:
+                parent_conv_ident = ident
+                break
+
+        target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title)
+        if target_row is None:
+            # Scroll sidebar down in pure background up to 6 steps to find off-viewport conversations
+            for _ in range(6):
+                anchor_tok = next(
+                    (str(e["element_token"]) for e in sb_els if _el_ident(e).startswith("sidebar.conversation.") and e.get("element_token")),
+                    "",
+                )
+                scroll_args: dict[str, Any] = {
+                    "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                    "direction": "down",
+                    "amount": 5,
+                    "session": session,
+                }
+                if anchor_tok:
+                    scroll_args["element_token"] = anchor_tok
+                cua_call("scroll", scroll_args, timeout_s=8.0)
+                time.sleep(0.3)
+                ok_sb, sb_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+                if not ok_sb:
+                    continue
+                target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title)
+                if target_row is not None:
+                    break
+
+        if target_row is None:
+            return 1, json.dumps(
+                {"status": "failed", "detail": f"sidebar conversation not found for target={conv_id or match_title!r}"},
+                ensure_ascii=False,
+            )
+
+        found_ident = _el_ident(target_row)
+        found_conv_id = found_ident.replace("sidebar.conversation.", "", 1)
+        current_clean = _clean_sidebar_label(_el_label(target_row))
+        if current_clean == target_title:
+            return 0, json.dumps(
+                {
+                    "status": "renamed",
+                    "conversation_id": found_conv_id,
+                    "title": target_title,
+                    "detail": "already renamed",
+                },
+                ensure_ascii=False,
+            )
+
+        ok_rc, _, err_rc = cua_call(
+            "right_click",
+            {
+                "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                "element_token": str(target_row["element_token"]),
+                "session": session,
+            },
+            timeout_s=8.0,
+        )
+        if not ok_rc:
+            return 1, json.dumps({"status": "failed", "detail": f"right_click failed: {err_rc}"}, ensure_ascii=False)
+        time.sleep(0.3)
+        _, menu_els, _ = _read_elements(pid, win_id, session, query="Rename|重命名", max_elements=250)
+        rename_item = next(
+            (e for e in menu_els if RENAME_ITEM_RE.match(_el_label(e)) and e.get("element_token")),
+            None,
+        )
+        if not rename_item:
+            return 1, json.dumps({"status": "failed", "detail": "Rename menu item not found after right_click"}, ensure_ascii=False)
+
+        cua_call(
+            "click",
+            {
+                "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                "element_token": str(rename_item["element_token"]),
+                "session": session,
+            },
+            timeout_s=8.0,
+        )
+        time.sleep(0.35)
+        _, sheet_els, _ = _read_elements(pid, win_id, session, max_elements=500)
+        rename_tf = next(
+            (
+                e
+                for e in sheet_els
+                if _el_role(e) in ("textfield", "axtextfield")
+                and _el_ident(e) not in ("settings_search_field", "chat_input_text_field")
+                and e.get("element_token")
+            ),
+            None,
+        )
+        if not rename_tf:
+            return 1, json.dumps({"status": "failed", "detail": "Rename AXTextField not found in AXSheet"}, ensure_ascii=False)
+
+        ok_rs, _, err_rs = cua_call(
+            "run_steps",
+            {
+                "session": session,
+                "delay_ms": 150,
+                "steps": [
+                    {
+                        "tool": "set_value",
+                        "args": {
+                            "pid": pid,
+                            "element_token": str(rename_tf["element_token"]),
+                            "value": target_title,
+                        },
+                    },
+                    {
+                        "tool": "press_key",
+                        "args": {
+                            "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                            "key": "return",
+                        },
+                    },
+                ],
+                "observe": {"since": "latest", "include_screenshot": False},
+            },
+            timeout_s=12.0,
+        )
+        if not ok_rs:
+            return 1, json.dumps({"status": "failed", "detail": f"rename run_steps failed: {err_rs}"}, ensure_ascii=False)
+        time.sleep(0.4)
+
+        # Verify updated title and restore parent selection if focus shifted
+        ok_v, verify_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+        verified = False
+        cur_selected = ""
+        if ok_v:
+            for el in verify_els:
+                ident = _el_ident(el)
+                if ident.startswith("sidebar.conversation.") and el.get("selected") is True:
+                    cur_selected = ident
+                if ident == found_ident and _clean_sidebar_label(_el_label(el)) == target_title:
+                    verified = True
+        if parent_conv_ident and cur_selected and cur_selected != parent_conv_ident:
+            _restore_selected_conversation(pid, win_id, parent_conv_ident, session)
+
+        if not verified:
+            return 1, json.dumps(
+                {"status": "failed", "detail": f"rename verification failed for {found_conv_id}"},
+                ensure_ascii=False,
+            )
+
+        return 0, json.dumps(
+            {
+                "status": "renamed",
+                "conversation_id": found_conv_id,
+                "title": target_title,
+                "detail": "cua pure-background renamed",
+            },
+            ensure_ascii=False,
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            cua_call("end_session", {"session": session}, timeout_s=8.0)
+
+
+def _close_in_tracker_if_needed(job: dict[str, Any], conv_id: str, final_title: str) -> tuple[bool, str]:
+    if tracker is None or not conv_id:
+        return False, ""
+    m = TERMINAL_STATUS_RE.match(final_title)
+    terminal_status = m.group(1) if m else ""
+    should_close = bool(job.get("close_tracker"))
+    if not should_close and terminal_status:
+        with contextlib.suppress(Exception):
+            paths = tracker.get_paths()
+            ledger = tracker.load_ledger(paths["ledger_file"])
+            idx = tracker.find_task_index(ledger["tasks"], conv_id)
+            if idx is not None and not ledger["tasks"][idx].get("closed"):
+                should_close = True
+    if not should_close or not terminal_status:
+        return False, ""
+    try:
+        rc, res = tracker.cmd_close(
+            argparse.Namespace(
+                id=conv_id,
+                status=terminal_status,
+                summary=str(job.get("summary") or f"renamed via queue:{job['id']}"),
+                verify_sidebar=False,
+                fixture=None,
+            )
+        )
+        if rc == 0:
+            return True, ""
+        err = str(res.get("error") or "")
+        if err == "task_not_found":
+            return False, ""
+        return False, err
+    except Exception as exc:
+        return False, str(exc)
+
+
+def run_rename_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
+    jid = job["id"]
+    with queue_lock(root):
+        if not job_file(root, "pending", jid).exists():
+            return {"id": jid, "kind": "rename", "outcome": "gone"}
+        add_history(job, "claimed")
+        move_job(root, job, "pending", "running")
+    log(f"QUEUE rename-claim {jid} target={job.get('conversation_id') or job.get('match_title')!r} title={job['title']!r}")
+
+    begun = False
+    try:
+        if opts.use_guard and guard is not None:
+            guard.cmd_begin(
+                argparse.Namespace(
+                    id=f"queue-{jid}",
+                    title=job["title"],
+                    owner="dispatch-queue",
+                    ttl=120.0,
+                    watch_pid=os.getpid(),
+                    wait_pause=5.0,
+                    ignore_quota=True,
+                )
+            )
+            begun = True
+        started = time.time()
+        try:
+            if opts.executor is not None:
+                rc, out = opts.executor(job, prompt_file(root, jid), opts)
+            else:
+                rc, out = cua_rename_executor(job, opts)
+        except Exception as exc:
+            rc, out = 1, f"rename executor exception: {exc}"
+        elapsed = round(time.time() - started, 1)
+    finally:
+        if begun and guard is not None:
+            with contextlib.suppress(Exception):
+                guard.cmd_end(argparse.Namespace(id=f"queue-{jid}"))
+
+    result = parse_executor_output(out)
+    status = (result or {}).get("status")
+    log(f"QUEUE rename-executor {jid} rc={rc} status={status} elapsed={elapsed}s")
+
+    if status in ("renamed", "dispatched"):
+        conv = str((result or {}).get("conversation_id") or job.get("conversation_id") or "").strip()
+        final_title = str((result or {}).get("title") or job["title"]).strip() or job["title"]
+        closed_ok, tracker_error = _close_in_tracker_if_needed(job, conv, final_title)
+        job["finished_at"] = time.time()
+        job["result"] = {
+            "conversation_id": conv,
+            "title": final_title,
+            "tracker_closed": closed_ok,
+            "tracker_error": tracker_error,
+        }
+        add_history(job, "renamed", conv or final_title)
+        move_job(root, job, "running", "done")
+        cleanup_sidecars(root, jid)
+        log(f"QUEUE rename-done {jid} conversation={conv or '-'} tracker_closed={closed_ok}")
+        return {"id": jid, "kind": "rename", "outcome": "renamed", "conversation_id": conv, "title": final_title}
+
+    err_msg = extract_executor_error(out)
+    detail = str((result or {}).get("detail") or (f"rc={rc}: {err_msg}" if err_msg else f"rc={rc}, unparseable output"))[:300]
+    to = fail_or_retry(root, job, "running", detail)
+    return {"id": jid, "kind": "rename", "outcome": to}
+
+
 def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
+    if job_kind(job) == "rename":
+        return run_rename_job(root, job, opts)
     jid = job["id"]
     with queue_lock(root):
         if not job_file(root, "pending", jid).exists():
@@ -1872,28 +2462,36 @@ def drain(opts: Options) -> dict[str, Any]:
             if not list_jobs(root, "pending"):
                 break
             gates = evaluate_global_gates(opts)
-            if not gates["ok"]:
+            hard_blocked = gates.get("hard_blocked_by") or []
+            if hard_blocked:
                 summary["blocked_by"] = gates["blocked_by"]
                 break
-            ready, skipped = eligible_jobs(root, opts, gates["open_dirs"])
+            dispatch_blocked = gates.get("dispatch_blocked_by") or []
+            ready, skipped = eligible_jobs(root, opts, gates["open_dirs"], allow_dispatch=not dispatch_blocked)
             summary["skipped"] = skipped
             if not ready:
+                if dispatch_blocked:
+                    summary["blocked_by"] = dispatch_blocked
                 break
             if opts.min_idle > 0 and probe_idle_seconds() < opts.min_idle:
-                ready = [j for j in ready if j.get("urgent")]
+                ready = [j for j in ready if j.get("urgent") or job_kind(j) == "rename"]
                 if not ready:
                     summary["blocked_by"] = [f"user_active(idle<{opts.min_idle:.0f}s)"]
                     break
             job = ready[0]
             if opts.dry_run:
-                summary["processed"].append({"id": job["id"], "outcome": "dry_run", "title": job["title"]})
+                summary["processed"].append(
+                    {"id": job["id"], "kind": job_kind(job), "outcome": "dry_run", "title": job["title"]}
+                )
                 break
             outcome = run_job(root, job, opts)
             summary["processed"].append(outcome)
             if outcome.get("outcome") in ("quota", "deferred_user_draft"):
                 if outcome.get("outcome") == "quota":
                     summary["blocked_by"] = ["quota_exhausted"]
-                break
+                has_ready_rename = any(job_kind(j) == "rename" for j in list_jobs(root, "pending"))
+                if not has_ready_rename:
+                    break
     return summary
 
 
@@ -2054,6 +2652,20 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--allow-missing-dir", action="store_true")
     a.add_argument("--force", action="store_true", help="Skip duplicate detection.")
 
+    rn = sub.add_parser("rename", help="Enqueue a pure-background Gemini.app sidebar rename job (exempt from quota/open_cap).")
+    rn.add_argument("--conversation-id", default="", help="Target sidebar conversation ID (e.g. c_644a3590ff0941e5).")
+    rn.add_argument("--match-title", default="", help="Existing sidebar title prefix to match when conversation-id is unknown.")
+    rn.add_argument("--title", required=True, help="New canonical title: [已完成][项目]<内容> or [管理]...")
+    rn.add_argument("--close-tracker", action="store_true", help="Also close the conversation in gemini-task-tracker.")
+    rn.add_argument("--summary", default="", help="Optional close summary for gemini-task-tracker.")
+    rn.add_argument("--owner", default="")
+    rn.add_argument("--priority", type=int, default=50, help="Higher runs first (default 50).")
+    rn.add_argument("--urgent", action="store_true", help="Bypass the user-idle gate (rename already bypasses idle).")
+    rn.add_argument("--depends-on", action="append", help="Job id that must be done first (repeatable).")
+    rn.add_argument("--dedupe-key", default="")
+    rn.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
+    rn.add_argument("--force", action="store_true", help="Skip duplicate detection.")
+
     l = sub.add_parser("list", help="List queued jobs.")
     l.add_argument("--all", action="store_true", help="Include done/failed.")
 
@@ -2115,6 +2727,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[int, dict[str, Any]]]] = {
     "add": cmd_add,
+    "rename": cmd_rename,
     "list": cmd_list,
     "show": cmd_show,
     "cancel": cmd_cancel,

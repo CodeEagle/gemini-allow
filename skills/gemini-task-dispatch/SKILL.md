@@ -14,12 +14,14 @@ description: >-
 
 Operate `Gemini.app` (`com.google.GeminiMacOS`) via `cua-driver` v0.73.7+ Computer Use MCP in pure background mode - whether initiated **directly inside Gemini Desktop (`Gemini.app` driving itself to open a `New chat`)** or from `agy` - to dispatch tasks, attach local folders/worktrees, patrol progress read-only, and enforce `[状态][项目]<内容>` titles without moving the hardware cursor, stealing focus, or touching the system clipboard.
 
-## 1. Conversation Title Specification: `[状态][项目]<内容>`
+## 1. Conversation Title Specification: `[状态][项目]<内容>` & `[管理]`
 
-Every managed conversation in `Gemini.app` must follow `[状态][项目]<内容>` (no spaces between brackets), matching `^\[(待开始|进行中|已完成|已完结|阻塞|已废弃)\]\[[^\]]+\].+$`:
+Every managed task conversation in `Gemini.app` must follow `[状态][项目]<内容>` (no spaces between brackets), and project orchestrator conversations use the **`[管理]`** tag (e.g. `[管理] BitDance`, `[管理] 键匠App`, `[管理][TypewriterKeyboard]总控调度`), matching:
+`^(\[(待开始|进行中|已完成|已完结|阻塞|已废弃)\]\[[^\]]+\].+|\[管理\](\s*\S+|\[[^\]]+\].+))$`
 
 | Tag | Meaning | When to Use |
 | :--- | :--- | :--- |
+| `[管理]` | 项目总控 / 调度会话 | Long-lived project orchestrator / manager chat (e.g. `[管理] BitDance`, `[管理] 键匠App`, `[管理][TypewriterKeyboard]总控调度`) |
 | `[待开始]` | 已创建待启动 | Drafted or queued conversation not yet sent |
 | `[进行中]` | 任务已派发执行中 | Mandatory immediately after sending a new task |
 | `[阻塞]` | 卡住 / 需人工介入 | Terminal-for-dispatch: waiting on error resolution or confirmation |
@@ -27,6 +29,7 @@ Every managed conversation in `Gemini.app` must follow `[状态][项目]<内容>
 | `[已完结]` | 已完结收口 | Terminal alias equivalent to `[已完成]` |
 | `[已废弃]` | 取消或被替代 | Terminal: cancelled, superseded, or obsolete |
 
+- **`[管理]` 总控对话硬性铁律**：凡带有 `[管理]` 标签的总控对话**严禁做任何实际编程、改业务代码或构建操作**，只允许只读盘点（查状态、看日志、核对分支/队列、巡检进度），所有写代码、修 Bug、构建验收、合入主干等执行工作一律通过派发新的 `[进行中][项目]<内容>` 任务对话出去执行。同时，`gemini-allow` 的自动续命前缀严格保持仅匹配 `[进行中]`，绝不对 `[管理]` 会话自动发送「继续」。
 - **`[项目]`**: Canonical repo/project basename (e.g. `BitDance`, `PocketShell`, `Logos`, `BabyLink`), or `[通用]` for cross-project work.
 - **`<内容>`**: Concise 8-24 char summary (e.g. `R28B 光照与材质对齐`); do not repeat `[项目]`.
 - **Transitions**: Update only the leading `[状态]` bracket in-place so history stays traceable.
@@ -160,7 +163,19 @@ Never click, focus, or activate `Gemini.app` during patrols:
 
 ### Workflow C: Update Status Tag / Close Task (Pure Background)
 
-Wrap with `gemini-dispatch-guard begin --ignore-quota` / `end`, run the pure-background Step 7 rename (`right_click` target `sidebar.conversation.c_*` -> `Rename` -> `set_value` updating `[状态]` to `[已完成]`/`[已完结]`/`[阻塞]`/`[已废弃]` + `press_key("return")`; if self-dispatched from Gemini Desktop, keep focus on `PARENT_CONV_ID`), then close in tracker:
+**Preferred inside Gemini Desktop Seatbelt (or batch closing)**: Enqueue via `gemini-dispatch-queue rename`, which executes outside Seatbelt via `launchd` (`cua-driver v0.73.7+` pure background, zero focus stealing, exempt from Task quota and `max_open` caps) and auto-closes tracked tasks on terminal status:
+```bash
+~/.local/bin/gemini-dispatch-queue rename \
+  --conversation-id "c_..." \
+  --title "[已完成][项目]<内容>" \
+  --close-tracker --summary "<验收结果>"
+# Or match by existing sidebar title prefix when conversation_id is unknown:
+~/.local/bin/gemini-dispatch-queue rename \
+  --match-title "[进行中][项目]<旧内容>" \
+  --title "[已完成][项目]<内容>"
+```
+
+When driving `cua-driver` directly: wrap with `gemini-dispatch-guard begin --ignore-quota` / `end`, run the pure-background Step 7 rename (`right_click` target `sidebar.conversation.c_*` -> `Rename` -> `set_value` updating `[状态]` to `[已完成]`/`[已完结]`/`[阻塞]`/`[已废弃]` + `press_key("return")`; if self-dispatched from Gemini Desktop, keep focus on `PARENT_CONV_ID`), then close in tracker:
 ```bash
 ~/.local/bin/gemini-task-tracker close --id "c_..." --status "<终态>" --verify-sidebar --summary "<验收结果>"
 ```
