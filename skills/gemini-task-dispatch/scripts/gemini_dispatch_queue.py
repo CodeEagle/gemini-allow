@@ -376,9 +376,16 @@ def cua_call(tool: str, payload: dict[str, Any], timeout_s: float = 20.0) -> tup
         if res.returncode != 0 and "unrecognized subcommand" in stderr.lower() and argv[1] == "call":
             continue
         data = _unwrap_cua_json(res.stdout)
-        is_err = bool(res.returncode != 0 or data.get("isError") or data.get("error"))
+        refusal = data.get("refusal") if isinstance(data.get("refusal"), dict) else None
+        refusal_msg = (
+            f"{refusal.get('code', 'refusal')}: {refusal.get('message', '')}".strip(": ")
+            if refusal
+            else ""
+        )
+        is_err = bool(res.returncode != 0 or data.get("isError") or data.get("error") or refusal)
         err_msg = str(
             data.get("error")
+            or refusal_msg
             or data.get("message")
             or stderr
             or (stdout_trim[:200] if is_err and stdout_trim else "")
@@ -393,7 +400,7 @@ def _el_label(el: dict[str, Any]) -> str:
 
 
 def _el_ident(el: dict[str, Any]) -> str:
-    return str(el.get("identifier") or el.get("id") or "").strip()
+    return str(el.get("identifier") or el.get("id") or el.get("ax_identifier") or el.get("accessibility_id") or "").strip()
 
 
 def _el_role(el: dict[str, Any]) -> str:
@@ -441,7 +448,7 @@ def _is_gemini_frontmost(session: str) -> bool:
 
 
 _MD_LINE_RE = re.compile(
-    r"^\s*[-*+~]?\s*(?:\[(?P<idx>[^\]]+)\]\s+)?(?P<role>AX[A-Za-z0-9_]+|[A-Za-z0-9_]+)(?:\s+\((?P<label>.*?)\))?(?:\s+\[(?P<meta>[^\]]*)\])?"
+    r"^\s*[-*+~]?\s*(?:\[(?P<idx>[^\]]+)\]\s+)?(?P<role>AX[A-Za-z0-9_]+)(?P<rest>.*)$"
 )
 
 
@@ -453,30 +460,37 @@ def _parse_tree_markdown_elements(tree_markdown: str, snapshot_id: str = "") -> 
             continue
         idx_raw = (m.group("idx") or "").strip()
         role = (m.group("role") or "").strip()
-        label = (m.group("label") or "").strip()
+        rest = (m.group("rest") or "").strip()
+        label = ""
+        m_lbl = re.match(r'^\((.*?)\)(?=\s+\[|\s+@|\s*$)', rest)
+        if m_lbl:
+            label = m_lbl.group(1).strip()
+        else:
+            m_lbl2 = re.match(r'^"([^"]*)"', rest)
+            if m_lbl2:
+                label = m_lbl2.group(1).strip()
         if len(label) >= 2 and label[0] == '"' and label[-1] == '"':
             label = label[1:-1].strip()
-        meta = (m.group("meta") or "").strip()
         ident = ""
         token = ""
         enabled: Optional[bool] = None
         selected: Optional[bool] = None
         value = ""
 
-        if meta:
-            m_id = re.search(r"\bid=([^\s\]]+)", meta)
+        if rest:
+            m_id = re.search(r"\bid=([^\s\]]+)", rest)
             if m_id:
                 ident = m_id.group(1).strip()
-            m_tok = re.search(r"\b(?:token|element_token)=([^\s\]]+)", meta)
+            m_tok = re.search(r"\b(?:token|element_token)=([^\s\]]+)", rest)
             if m_tok:
                 token = m_tok.group(1).strip()
-            if re.search(r"\benabled=false\b|\bdisabled\b", meta, re.IGNORECASE):
+            if re.search(r"\benabled=false\b|\bdisabled\b", rest, re.IGNORECASE):
                 enabled = False
-            elif re.search(r"\benabled=true\b", meta, re.IGNORECASE):
+            elif re.search(r"\benabled=true\b", rest, re.IGNORECASE):
                 enabled = True
-            if re.search(r"\bselected=true\b|\bselected\b", meta, re.IGNORECASE):
+            if re.search(r"\bselected=true\b|\bselected\b", rest, re.IGNORECASE):
                 selected = True
-            m_val = re.search(r'\bvalue="([^"]*)"', meta)
+            m_val = re.search(r'\bvalue="([^"]*)"', rest)
             if m_val:
                 value = m_val.group(1)
 
@@ -568,30 +582,45 @@ def _read_elements(pid: int, window_id: int, session: str, query: str = "", max_
         if not ok:
             return False, [], err
 
-    raw_els = state.get("elements")
-    if not isinstance(raw_els, list) or not raw_els:
-        ax_tree = state.get("accessibility_tree")
-        if isinstance(ax_tree, dict) and isinstance(ax_tree.get("elements"), list):
-            raw_els = ax_tree.get("elements")
-        elif isinstance(state.get("nodes"), list):
-            raw_els = state.get("nodes")
+    def _extract(st: dict[str, Any]) -> tuple[list[dict[str, Any]], str, str]:
+        raw_els = st.get("elements")
+        if not isinstance(raw_els, list) or not raw_els:
+            ax_tree = st.get("accessibility_tree")
+            if isinstance(ax_tree, dict) and isinstance(ax_tree.get("elements"), list):
+                raw_els = ax_tree.get("elements")
+            elif isinstance(st.get("nodes"), list):
+                raw_els = st.get("nodes")
+        out_els = [e for e in (raw_els or []) if isinstance(e, dict)]
+        out_md = str(st.get("tree_markdown") or "")
+        out_snap = str(st.get("snapshot_id") or "")
+        if not out_els and out_md:
+            out_els = _parse_tree_markdown_elements(out_md, snapshot_id=out_snap)
+        return out_els, out_md, out_snap
 
-    els = [e for e in (raw_els or []) if isinstance(e, dict)]
-    md = str(state.get("tree_markdown") or "")
-    snap_id = str(state.get("snapshot_id") or "")
-
-    if not els and md:
-        els = _parse_tree_markdown_elements(md, snapshot_id=snap_id)
+    els, md, snap_id = _extract(state)
     if not els and not md:
-        # Retry once in markdown format if elements mode returned an empty payload
-        md_args = dict(args)
-        md_args["tree_format"] = "markdown"
-        ok2, state2, _ = cua_call("get_window_state", md_args, timeout_s=15.0)
+        # Retry with minimal stateless payload (exact schema proven in gemini_task_tracker.py)
+        min_args: dict[str, Any] = {"pid": pid, "window_id": window_id, "include_screenshot": False}
+        if query:
+            min_args["query"] = query
+        ok2, state2, _ = cua_call("get_window_state", min_args, timeout_s=15.0)
         if ok2:
-            md = str(state2.get("tree_markdown") or "")
-            snap_id = str(state2.get("snapshot_id") or snap_id)
-            if md:
-                els = _parse_tree_markdown_elements(md, snapshot_id=snap_id)
+            state = state2
+            els, md, snap_id = _extract(state2)
+    if os.environ.get("GEMINI_QUEUE_DEBUG_STATE") == "1":
+        with contextlib.suppress(Exception):
+            write_json_atomic(
+                state_dir_path() / "last-window-state.json",
+                {
+                    "t": time.time(),
+                    "query": query,
+                    "keys": sorted(state.keys()),
+                    "snapshot_id": snap_id,
+                    "els_count": len(els),
+                    "els_head": els[:3],
+                    "md_head": md[:600],
+                },
+            )
     return True, els, md
 
 
