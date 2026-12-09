@@ -158,7 +158,11 @@ class QueueTests(unittest.TestCase):
         summary = q.drain(self.opts(run))
         self.assertEqual(order, [b["id"], a["id"]])
         self.assertEqual([p["outcome"] for p in summary["processed"]], ["dispatched", "dispatched"])
-        self.assertEqual(q.list_jobs(self.root, "pending"), [])
+        pending = q.list_jobs(self.root, "pending")
+        self.assertEqual([j for j in pending if q.job_kind(j) == "dispatch"], [])
+        self.assertEqual(len(pending), 2)
+        self.assertTrue(all(j.get("kind") == "rename" and j.get("owner") == "post-dispatch-verify" for j in pending))
+        self.assertTrue(all(float(j.get("not_before", 0)) > time.time() for j in pending))
         self.assertEqual(len(q.list_jobs(self.root, "done")), 2)
         self.assertEqual(self.register.call_count, 2)
         self.assertEqual(list((self.root / "running").glob("*")), [])
@@ -678,6 +682,182 @@ class ParseTests(unittest.TestCase):
         ]
         has_draft, _, _ = q._extract_draft_and_convs(els)
         self.assertFalse(has_draft)
+
+    def test_parse_tree_markdown_multiline_sidebar_row_and_markdown_match(self):
+        md = (
+            '- [12] AXRow "请在干净隔离工作区 `/Users/lincoln/TypewriterKeyboard`\n'
+            '1. 合并 **feat/a** 与 __feat/b__\n'
+            '2. # 跑全量测试\n'
+            '4. 汇报最终主干 SHA..." [id=sidebar.conversation.c_dbd085ef89cd1636] [s1:12]\n'
+            '- [13] AXRow "[已完成][Demo]普通单行会话" [id=sidebar.conversation.c_single01] [s1:13]\n'
+        )
+        els = q._parse_tree_markdown_elements(md, snapshot_id="s1")
+        self.assertEqual(len(els), 2)
+        self.assertEqual(els[0]["identifier"], "sidebar.conversation.c_dbd085ef89cd1636")
+        self.assertEqual(els[0]["element_token"], "s1:12")
+        self.assertIn("请在干净隔离工作区", els[0]["label"])
+        self.assertIn("汇报最终主干 SHA", els[0]["label"])
+
+        hit_by_id = q._find_sidebar_target_row(els, "c_dbd085ef89cd1636", "", "[进行中][TypewriterKeyboard]双分支合入")
+        self.assertIsNotNone(hit_by_id)
+        self.assertEqual(hit_by_id["element_token"], "s1:12")
+
+        hit_by_norm = q._find_sidebar_target_row(
+            els,
+            "",
+            "请在干净隔离工作区 /Users/lincoln/TypewriterKeyboard 1. 合并 feat/a 与 feat/b",
+            "[进行中][TypewriterKeyboard]双分支合入",
+        )
+        self.assertIsNotNone(hit_by_norm)
+        self.assertEqual(hit_by_norm["identifier"], "sidebar.conversation.c_dbd085ef89cd1636")
+
+    def test_menu_item_matches_folder_and_chip_strict_home_vs_subdir(self):
+        home = "/Users/lincoln"
+        subdir = "/Users/lincoln/gemini-allow"
+        self.assertFalse(q._menu_item_matches_folder("gemini-allow — /Users/lincoln/gemini-allow", home, home))
+        self.assertTrue(q._menu_item_matches_folder("gemini-allow — /Users/lincoln/gemini-allow", subdir, home))
+        self.assertTrue(q._menu_item_matches_folder("lincoln — /Users/lincoln", home, home))
+        self.assertFalse(q._menu_item_matches_folder("~/gemini-allow", home, home))
+        self.assertTrue(q._menu_item_matches_folder("~/gemini-allow", subdir, home))
+        self.assertTrue(q._menu_item_matches_folder("~", home, home))
+        self.assertTrue(q._menu_item_matches_folder("Home", home, home))
+        self.assertTrue(q._menu_item_matches_folder("lincoln +10", home, home))
+        self.assertFalse(q._menu_item_matches_folder("gemini-allow +2", home, home))
+
+        real_home = str(Path.home())
+        real_home_name = Path.home().name
+        real_sub = str(Path.home() / "gemini-allow")
+        els_subdir_and_avatar = [
+            {"role": "AXButton", "label": f"Google Account: {real_home_name}@gmail.com", "element_token": "s1:1"},
+            {"role": "AXButton", "label": f"{real_home_name} 账号", "element_token": "s1:2"},
+            {"role": "AXButton", "label": "gemini-allow", "element_token": "s1:3"},
+            {"role": "AXButton", "label": f"gemini-allow — {real_sub}", "element_token": "s1:4"},
+        ]
+        self.assertFalse(q._folder_chip_attached(els_subdir_and_avatar, real_home))
+        self.assertTrue(q._folder_chip_attached(els_subdir_and_avatar, real_sub))
+
+        els_home_chip = [{"role": "AXButton", "label": real_home_name, "element_token": "s1:5"}]
+        self.assertTrue(q._folder_chip_attached(els_home_chip, real_home))
+        self.assertTrue(q._folder_chip_attached(els_home_chip, real_sub))
+
+    def test_perform_sidebar_row_rename_cua_independent_popup_menu(self):
+        target_row = {
+            "role": "AXRow",
+            "identifier": "sidebar.conversation.c_pop99",
+            "label": "未重命名多行标题",
+            "element_token": "s1:12",
+        }
+        target_title = "[进行中][Demo]弹窗菜单重命名验证"
+        calls = []
+
+        def fake_cua(tool, payload, timeout_s=10.0):
+            calls.append((tool, payload))
+            if tool == "click" and payload.get("button") == "right":
+                return True, {}, ""
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 100, "is_on_screen": True}, {"window_id": 777, "is_on_screen": True}]}, ""
+            if tool == "click" and payload.get("element_token") == "s2:4":
+                return True, {}, ""
+            if tool == "set_value":
+                return True, {}, ""
+            if tool == "click" and payload.get("element_token") == "s3:9":
+                return True, {}, ""
+            return True, {}, ""
+
+        def fake_read(pid, win_id, session, **kwargs):
+            qstr = kwargs.get("query") or ""
+            if win_id == 777:
+                return True, [{"role": "AXMenuItem", "label": "Rename", "element_token": "s2:4"}], ""
+            if "Rename" in qstr or kwargs.get("since") == "latest":
+                return True, [], ""
+            if kwargs.get("max_depth") == 6 and not any(c[0] == "set_value" for c in calls):
+                return True, [{"role": "AXTextField", "identifier": "rename_field", "label": "", "element_token": "s3:8"}], ""
+            if kwargs.get("max_depth") == 6 and any(c[0] == "set_value" for c in calls):
+                return True, [{"role": "AXButton", "identifier": "action-button-1", "label": "Rename", "enabled": True, "element_token": "s3:9"}], ""
+            if "sidebar.conversation.c_pop99" in qstr:
+                return True, [{"role": "AXRow", "identifier": "sidebar.conversation.c_pop99", "label": target_title, "selected": True, "element_token": "s4:12"}], ""
+            return True, [], ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep", return_value=None):
+            ok, detail, cur_sel = q._perform_sidebar_row_rename_cua(42, 100, target_row, target_title, "sess-1")
+
+        self.assertTrue(ok, detail)
+        self.assertEqual(detail, "cua pure-background renamed")
+        self.assertEqual(cur_sel, "sidebar.conversation.c_pop99")
+        popup_clicks = [p for t, p in calls if t == "click" and p.get("element_token") == "s2:4"]
+        self.assertEqual(len(popup_clicks), 1)
+        self.assertEqual(popup_clicks[0]["target"]["window_id"], 777)
+
+    def test_post_dispatch_verify_auto_enqueued_without_rename_recursion(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        work = Path(td.name) / "repo"
+        work.mkdir()
+        env = mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": td.name, "GEMINI_DISPATCH_QUEUE_LOG": str(Path(td.name) / "q.log")})
+        env.start()
+        self.addCleanup(env.stop)
+        root = q.queue_root()
+        q.ensure_dirs(root)
+
+        rc, _ = q.cmd_add(
+            argparse.Namespace(
+                title="[进行中][Demo]防覆盖测试",
+                dir=str(work),
+                prompt="# **第一行** `提示词`\n第二行",
+                prompt_file=None,
+                needs_home=False,
+                extra_dir=[],
+                branch="",
+                priority=10,
+                urgent=False,
+                depends_on=[],
+                owner="tester",
+                dedupe_key="",
+                max_attempts=3,
+                force=True,
+                no_kick=True,
+            )
+        )
+        self.assertEqual(rc, 0)
+        job = q.list_jobs(root, "pending")[0]
+
+        def fake_dispatch_exec(j, pfile, opts):
+            return 0, json.dumps({"status": "dispatched", "conversation_id": "c_verify1", "title": j["title"]})
+
+        opts = q.Options(
+            use_guard=False,
+            use_agent_display=False,
+            executor=fake_dispatch_exec,
+        )
+        with mock.patch.object(q, "register_in_tracker", return_value=None):
+            out = q.run_job(root, job, opts)
+        self.assertEqual(out["outcome"], "dispatched")
+
+        pending = q.list_jobs(root, "pending")
+        self.assertEqual(len(pending), 1)
+        vj = pending[0]
+        self.assertEqual(vj["kind"], "rename")
+        self.assertEqual(vj["owner"], "post-dispatch-verify")
+        self.assertEqual(vj["priority"], 90)
+        self.assertFalse(vj["close_tracker"])
+        self.assertEqual(vj["conversation_id"], "c_verify1")
+        self.assertEqual(vj["title"], "[进行中][Demo]防覆盖测试")
+        self.assertEqual(vj["match_title"], "第一行 提示词")
+        self.assertGreater(float(vj["not_before"]), time.time() + 5.0)
+
+        # Running the rename job must NOT recursively enqueue another verify job
+        vj["not_before"] = 0
+        q.write_json_atomic(q.job_file(root, "pending", vj["id"]), vj)
+        with mock.patch.object(
+            q,
+            "cua_rename_executor",
+            return_value=(0, json.dumps({"status": "renamed", "conversation_id": "c_verify1", "title": vj["title"], "detail": "already renamed"})),
+        ):
+            out2 = q.run_job(root, vj, opts)
+        self.assertEqual(out2["outcome"], "renamed")
+        self.assertEqual(q.list_jobs(root, "pending"), [])
 
 
 if __name__ == "__main__":
