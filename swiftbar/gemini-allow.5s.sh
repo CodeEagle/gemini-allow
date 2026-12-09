@@ -10,6 +10,8 @@
 # Queue:   LaunchAgent local.gemini-dispatch-queue (~/.local/bin/gemini-dispatch-queue)
 
 STOP="$HOME/.gemini-allow.STOP"
+AUTO_STOP="$HOME/.gemini-allow.NOAUTO"
+CONF="$HOME/.gemini-allow.conf"
 LOG="$HOME/Library/Logs/gemini-allow.log"
 QUEUE_LOG="$HOME/Library/Logs/gemini-dispatch-queue.log"
 CRASH_LOG="$HOME/Library/Logs/ios-crash-bridge.log"
@@ -36,6 +38,24 @@ case "$1" in
             /bin/rm -f "$STOP"
         else
             /usr/bin/touch "$STOP"
+        fi
+        exit 0
+        ;;
+    toggle-auto)
+        if [ -x "$BIN" ]; then
+            "$BIN" --toggle-auto >/dev/null 2>&1 || {
+                if [ -f "$AUTO_STOP" ]; then
+                    /bin/rm -f "$AUTO_STOP"
+                else
+                    /usr/bin/touch "$AUTO_STOP"
+                fi
+            }
+        else
+            if [ -f "$AUTO_STOP" ]; then
+                /bin/rm -f "$AUTO_STOP"
+            else
+                /usr/bin/touch "$AUTO_STOP"
+            fi
         fi
         exit 0
         ;;
@@ -88,6 +108,19 @@ RUNNING=0
 /usr/bin/pgrep -x gemini-allow >/dev/null 2>&1 && RUNNING=1
 PAUSED=0
 [ -f "$STOP" ] && PAUSED=1
+AUTO_FILE_PAUSED=0
+[ -f "$AUTO_STOP" ] && AUTO_FILE_PAUSED=1
+AUTO_CONF_DISABLED=0
+if [ -f "$CONF" ]; then
+    AUTO_CONF_VAL=$(/usr/bin/grep -E '^[[:space:]]*AUTO_TAG_CONTINUE_ENABLED[[:space:]]*=' "$CONF" 2>/dev/null | /usr/bin/tail -1 | /usr/bin/sed 's/^[^=]*=//' | /usr/bin/tr -d ' \t\r"' | /usr/bin/tr '[:upper:]' '[:lower:]')
+    case "$AUTO_CONF_VAL" in
+        0|false|no|off) AUTO_CONF_DISABLED=1 ;;
+    esac
+fi
+AUTO_PAUSED=0
+if [ "$AUTO_FILE_PAUSED" = 1 ] || [ "$AUTO_CONF_DISABLED" = 1 ]; then
+    AUTO_PAUSED=1
+fi
 
 WAITING=0
 LAST_STATE=""
@@ -101,12 +134,15 @@ fi
 TODAY=$(/bin/date -u +%Y-%m-%d)
 COUNT=0
 CONTINUE_COUNT=0
+AUTO_CONTINUE_COUNT=0
 RECONNECT_COUNT=0
 if [ -f "$LOG" ]; then
     COUNT=$(/usr/bin/grep -c "^$TODAY.*PRESS" "$LOG" 2>/dev/null)
     [ -n "$COUNT" ] || COUNT=0
     CONTINUE_COUNT=$(/usr/bin/grep -c "^$TODAY.*CONTINUE\[" "$LOG" 2>/dev/null)
     [ -n "$CONTINUE_COUNT" ] || CONTINUE_COUNT=0
+    AUTO_CONTINUE_COUNT=$(/usr/bin/grep -c "^$TODAY.*AUTO_CONTINUE " "$LOG" 2>/dev/null)
+    [ -n "$AUTO_CONTINUE_COUNT" ] || AUTO_CONTINUE_COUNT=0
     RECONNECT_COUNT=$(/usr/bin/grep -c "^$TODAY.*RECONNECT\[" "$LOG" 2>/dev/null)
     [ -n "$RECONNECT_COUNT" ] || RECONNECT_COUNT=0
 fi
@@ -286,6 +322,11 @@ if [ "$QUEUE_ACTIVE_COUNT" -gt 0 ] 2>/dev/null; then
     QUEUE_BADGE=" · 队列 $QUEUE_ACTIVE_COUNT"
 fi
 
+AUTO_BADGE=""
+if [ "$AUTO_PAUSED" = 1 ]; then
+    AUTO_BADGE=" · Auto关"
+fi
+
 if [ "$RUNNING" = 0 ]; then
     printf '自动允许 离线%s | sfimage=hand.raised.fill color=red\n' "$QUEUE_BADGE"
 elif [ "$PAUSED" = 1 ]; then
@@ -293,7 +334,7 @@ elif [ "$PAUSED" = 1 ]; then
 elif [ "$WAITING" = 1 ]; then
     printf '自动允许 未授权%s | sfimage=exclamationmark.triangle.fill color=red\n' "$QUEUE_BADGE"
 else
-    printf '自动允许 %s%s | sfimage=hand.raised.fill color=green\n' "$COUNT" "$QUEUE_BADGE"
+    printf '自动允许 %s%s%s | sfimage=hand.raised.fill color=green\n' "$COUNT" "$AUTO_BADGE" "$QUEUE_BADGE"
 fi
 
 printf -- '---\n'
@@ -309,6 +350,11 @@ elif [ "$WAITING" = 1 ]; then
     printf '等待辅助功能授权（正在自动重试） | size=11 color=red\n'
 else
     printf '运行中：自动点击 Gemini.app 的「允许」 | size=11 color=green\n'
+fi
+if [ "$AUTO_PAUSED" = 1 ]; then
+    printf '[Auto] 自动发继续：已暂停（仅停发 [Auto] 继续） | size=11 color=orange\n'
+else
+    printf '[Auto] 自动发继续：开启中（今日 %s 次） | size=11 color=green\n' "$AUTO_CONTINUE_COUNT"
 fi
 printf '今日已自动点 %s 次 | size=11\n' "$COUNT"
 printf '今日已自动续命 %s 次 | size=11\n' "$CONTINUE_COUNT"
@@ -338,6 +384,11 @@ printf '--查看崩溃桥接日志 | bash="%s" param1=ios-crash-log terminal=fal
 printf -- '---\n'
 if [ "$WAITING" = 1 ]; then
     printf '打开辅助功能设置 | bash="%s" param1=accessibility terminal=false refresh=false\n' "$SELF"
+fi
+if [ "$AUTO_PAUSED" = 1 ]; then
+    printf '开启 [Auto] 自动发继续 | bash="%s" param1=toggle-auto terminal=false refresh=true\n' "$SELF"
+else
+    printf '暂停 [Auto] 自动发继续 | bash="%s" param1=toggle-auto terminal=false refresh=true\n' "$SELF"
 fi
 if [ "$PAUSED" = 1 ]; then
     printf '恢复监控 | bash="%s" param1=toggle terminal=false refresh=true\n' "$SELF"

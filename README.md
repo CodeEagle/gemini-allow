@@ -112,14 +112,20 @@ cd gemini-allow
 ## 常用操作与配置
 
 ### 状态控制
-- **暂停监控**：
+- **暂停 / 恢复全部监控**（含普通「允许」按钮点击与自动续命）：
   ```bash
-  touch ~/.gemini-allow.STOP
+  touch ~/.gemini-allow.STOP      # 暂停全部监控
+  rm -f ~/.gemini-allow.STOP      # 恢复全部监控
   ```
-- **恢复监控**：
-  ```bash
-  rm -f ~/.gemini-allow.STOP
-  ```
+- **仅暂停 / 开启 `[Auto]` 自动续命（免重启热开关，不影响普通「允许」按钮点击与非 `[Auto]` 会话）**：
+  - **SwiftBar 菜单栏**：点击顶栏图标，选择「暂停 `[Auto]` 自动发继续 / 开启 `[Auto]` 自动发继续」；暂停时顶栏会显示 ` · Auto关`。
+  - **命令行 / 状态文件**：
+    ```bash
+    gemini-allow --pause-auto       # 或: gemini-allow auto off    / touch ~/.gemini-allow.NOAUTO
+    gemini-allow --resume-auto      # 或: gemini-allow auto on     / rm -f ~/.gemini-allow.NOAUTO
+    gemini-allow --toggle-auto      # 或: gemini-allow auto toggle
+    gemini-allow --auto-status      # 或: gemini-allow auto status
+    ```
 - **查看实时日志**：
   ```bash
   tail -f ~/Library/Logs/gemini-allow.log

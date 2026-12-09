@@ -15,25 +15,33 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
 
     Usage:
       gemini-allow [options]
+      gemini-allow auto <on|off|toggle|status>
 
     Options:
+      --pause-auto        Pause [Auto] auto-continue without stopping normal allow clicks (creates ~/.gemini-allow.NOAUTO).
+      --resume-auto       Resume [Auto] auto-continue (removes ~/.gemini-allow.NOAUTO).
+      --toggle-auto       Toggle [Auto] auto-continue hot switch and print the new status.
+      --auto-status       Print current [Auto] auto-continue status (ON / PAUSED / DISABLED).
       --probe             Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
       --probe-chat <id>   Switch to sidebar conversation <id>, inspect latest rows and exit.
       --selftest-quota    Run offline self-tests for the quota limit/recovery detector and exit.
       -h, --help          Show this help message.
 
     Control:
-      Pause:   touch ~/.gemini-allow.STOP
-      Resume:  rm ~/.gemini-allow.STOP
-      Logs:    tail -f ~/Library/Logs/gemini-allow.log
-      Config:  ~/.gemini-allow.conf
+      Pause all:     touch ~/.gemini-allow.STOP
+      Resume all:    rm ~/.gemini-allow.STOP
+      Pause [Auto]:  gemini-allow --pause-auto   (or: touch ~/.gemini-allow.NOAUTO)
+      Resume [Auto]: gemini-allow --resume-auto  (or: rm ~/.gemini-allow.NOAUTO)
+      Logs:          tail -f ~/Library/Logs/gemini-allow.log
+      Config:        ~/.gemini-allow.conf
     """)
     exit(0)
 }
 
 let targetBundleIds = ["com.google.GeminiMacOS", "com.google.GeminiMacOS.launcher"]
-let home = NSHomeDirectory()
+let home = ProcessInfo.processInfo.environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
 let stopPath = home + "/.gemini-allow.STOP"
+let autoStopPath = home + "/.gemini-allow.NOAUTO"
 let logPath = home + "/Library/Logs/gemini-allow.log"
 let waitMarkerPath = "/tmp/gemini-allow.wait"
 let promptMarkerPath = "/tmp/gemini-allow.prompted"
@@ -424,26 +432,40 @@ func isSidebarInProgress(_ raw: String) -> Bool {
         || lower.hasSuffix("，in progress")
 }
 
-func isAutoContinueAllowedTitle(_ rawTitle: String) -> Bool {
+func hasAutoTagMarker(_ rawTitle: String) -> Bool {
+    guard !autoTagTitlePrefixes.isEmpty, !autoTagNeedles.isEmpty else { return false }
+    let norm = normalizeSessionKey(rawTitle)
+    guard !norm.isEmpty else { return false }
+    guard autoTagTitlePrefixes.contains(where: { norm.hasPrefix($0) }) else { return false }
+    return autoTagNeedles.contains(where: { norm.localizedCaseInsensitiveContains($0) })
+}
+
+func isAutoTagRuntimeEnabled(filePaused: Bool = FileManager.default.fileExists(atPath: autoStopPath)) -> Bool {
+    return autoTagContinueEnabled && !filePaused
+}
+
+func isAutoContinueAllowedTitle(_ rawTitle: String, filePaused: Bool = FileManager.default.fileExists(atPath: autoStopPath)) -> Bool {
+    if !isAutoTagRuntimeEnabled(filePaused: filePaused) && hasAutoTagMarker(rawTitle) {
+        return false
+    }
     if autoContinueTitlePrefixes.isEmpty { return true }
     let norm = normalizeSessionKey(rawTitle)
     guard !norm.isEmpty else { return false }
     return autoContinueTitlePrefixes.contains(where: { norm.hasPrefix($0) })
 }
 
-func isLimitResumeAllowedTitle(_ rawTitle: String) -> Bool {
+func isLimitResumeAllowedTitle(_ rawTitle: String, filePaused: Bool = FileManager.default.fileExists(atPath: autoStopPath)) -> Bool {
+    if !isAutoTagRuntimeEnabled(filePaused: filePaused) && hasAutoTagMarker(rawTitle) {
+        return false
+    }
     if limitResumePrefixes.isEmpty { return false }
     let norm = normalizeSessionKey(rawTitle)
     guard !norm.isEmpty else { return false }
     return limitResumePrefixes.contains(where: { norm.hasPrefix($0) })
 }
 
-func isAutoTagAllowedTitle(_ rawTitle: String) -> Bool {
-    guard autoTagContinueEnabled, !autoTagTitlePrefixes.isEmpty, !autoTagNeedles.isEmpty else { return false }
-    let norm = normalizeSessionKey(rawTitle)
-    guard !norm.isEmpty else { return false }
-    guard autoTagTitlePrefixes.contains(where: { norm.hasPrefix($0) }) else { return false }
-    return autoTagNeedles.contains(where: { norm.localizedCaseInsensitiveContains($0) })
+func isAutoTagAllowedTitle(_ rawTitle: String, filePaused: Bool = FileManager.default.fileExists(atPath: autoStopPath)) -> Bool {
+    return isAutoTagRuntimeEnabled(filePaused: filePaused) && hasAutoTagMarker(rawTitle)
 }
 
 func isRemoteReconnectAllowedTitle(_ rawTitle: String) -> Bool {
@@ -1619,7 +1641,7 @@ func scanWindow(
                        let frame = copyFrame(el), frame.width > 0, frame.height > 0 {
                         result.remoteReconnectSessions.append((el, ident, name, frame.origin))
                     }
-                    if autoTagContinueEnabled, isAutoTagAllowedTitle(name),
+                    if isAutoTagAllowedTitle(name),
                        let frame = copyFrame(el), frame.width > 0, frame.height > 0 {
                         result.autoTagIdleSessions.append((el, ident, name, frame.origin))
                     }
@@ -1959,7 +1981,7 @@ func tryAutoContinue(window: AXUIElement, scan: WindowScan, pid: Int32, sessionK
         guard scan.denyIsQuota || scan.errorReason != nil else { return false }
         reason = scan.errorReason ?? "limit:quota-banner"
     case .autoTag:
-        guard autoTagContinueEnabled,
+        guard isAutoTagRuntimeEnabled(),
               !scan.hasDenyError,
               !diagTailer.quotaMonitor.limited,
               scan.textRowsChecked > 0 else { return false }
@@ -2307,11 +2329,11 @@ func runQuotaSelfTest() -> Bool {
         check(normalizeSessionKey("Gemini – [进行中][X]abc, Needs attention") == "[进行中][X]abc", "F6 标题归一化")
     }
     do {  // G. [Auto] 标签自动续命标题匹配
-        check(isAutoTagAllowedTitle("[进行中][Auto][EndlessInvok]素材工坊B"), "G1 标准 [进行中][Auto] 匹配")
-        check(isAutoTagAllowedTitle("“[进行中][Auto][EndlessInvok]素材工坊B”，未读"), "G2 带未读后缀匹配")
-        check(isAutoTagAllowedTitle("[进行中][auto][BitDance]自动探索"), "G3 大小写不敏感匹配")
-        check(!isAutoTagAllowedTitle("[已完成][Auto][EndlessInvok]素材工坊B"), "G4 非进行中不匹配")
-        check(!isAutoTagAllowedTitle("[进行中][BitDance]R44B 常规任务"), "G5 无 [Auto] 不匹配")
+        check(isAutoTagAllowedTitle("[进行中][Auto][EndlessInvok]素材工坊B", filePaused: false), "G1 标准 [进行中][Auto] 匹配")
+        check(isAutoTagAllowedTitle("“[进行中][Auto][EndlessInvok]素材工坊B”，未读", filePaused: false), "G2 带未读后缀匹配")
+        check(isAutoTagAllowedTitle("[进行中][auto][BitDance]自动探索", filePaused: false), "G3 大小写不敏感匹配")
+        check(!isAutoTagAllowedTitle("[已完成][Auto][EndlessInvok]素材工坊B", filePaused: false), "G4 非进行中不匹配")
+        check(!isAutoTagAllowedTitle("[进行中][BitDance]R44B 常规任务", filePaused: false), "G5 无 [Auto] 不匹配")
         check(isSidebarInProgress("[进行中][Auto][X]abc, In progress"), "G6 进行中后缀判定")
     }
     do {  // H. 手机远程重连 [管理] Tab 判定
@@ -2330,6 +2352,18 @@ func runQuotaSelfTest() -> Bool {
         let metaMsg = "如果我发一个消息要求客户端重新连接上线，这个需要Gemini allow检测到这个关键字"
         check(matchRemoteReconnectTrigger(latestUserText: metaMsg, latestUserIdent: "userMessage.7") == nil, "H12 元讨论文本不触发")
     }
+    do {  // I. [Auto] 独立暂停开关判定
+        let autoTitle = "[进行中][Auto][EndlessInvok]素材工坊A"
+        let normalTitle = "[进行中][BitDance]R44"
+        check(hasAutoTagMarker(autoTitle), "I1 [Auto] 会话标记识别")
+        check(!hasAutoTagMarker(normalTitle), "I2 普通 [进行中] 会话无 [Auto] 标记")
+        check(!isAutoTagAllowedTitle(autoTitle, filePaused: true), "I3 暂停时 isAutoTagAllowedTitle 返回 false")
+        check(!isAutoContinueAllowedTitle(autoTitle, filePaused: true), "I4 暂停时 [Auto] 会话禁止进入普通 autoContinue")
+        check(!isLimitResumeAllowedTitle(autoTitle, filePaused: true), "I5 暂停时 [Auto] 会话禁止进入 limitResume")
+        check(isAutoContinueAllowedTitle(normalTitle, filePaused: true), "I6 暂停时普通 [进行中] 会话照常允许 autoContinue")
+        check(isAutoTagAllowedTitle(autoTitle, filePaused: false), "I7 恢复后 isAutoTagAllowedTitle 恢复匹配")
+        check(isAutoContinueAllowedTitle(autoTitle, filePaused: false), "I8 恢复后 [Auto] 会话恢复 autoContinue")
+    }
 
     if failures.isEmpty {
         print("selftest-quota: \(checks) checks PASSED")
@@ -2343,6 +2377,76 @@ func runQuotaSelfTest() -> Bool {
 if CommandLine.arguments.contains("--selftest-quota") {
     exit(runQuotaSelfTest() ? 0 : 1)
 }
+
+func handleAutoToggleCLI() {
+    let args = Array(CommandLine.arguments.dropFirst())
+    enum AutoAction { case pause, resume, toggle, status }
+    let action: AutoAction?
+    if args.contains("--pause-auto") || (args.count >= 2 && args[0] == "auto" && args[1] == "off") {
+        action = .pause
+    } else if args.contains("--resume-auto") || (args.count >= 2 && args[0] == "auto" && args[1] == "on") {
+        action = .resume
+    } else if args.contains("--toggle-auto") || (args.count >= 2 && args[0] == "auto" && args[1] == "toggle") {
+        action = .toggle
+    } else if args.contains("--auto-status") || (args.count >= 2 && args[0] == "auto" && args[1] == "status") {
+        action = .status
+    } else {
+        action = nil
+    }
+    guard let act = action else { return }
+
+    let fm = FileManager.default
+    func doPause() {
+        let stamp = ISO8601DateFormatter().string(from: Date()) + "\n"
+        do {
+            try stamp.write(toFile: autoStopPath, atomically: true, encoding: .utf8)
+        } catch {
+            if !fm.createFile(atPath: autoStopPath, contents: stamp.data(using: .utf8), attributes: nil) {
+                fputs("[Auto] 无法写入 \(autoStopPath): \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        }
+        print("[Auto] 自动续命已暂停 (~/.gemini-allow.NOAUTO)")
+    }
+    func doResume() {
+        if fm.fileExists(atPath: autoStopPath) {
+            do {
+                try fm.removeItem(atPath: autoStopPath)
+            } catch {
+                fputs("[Auto] 无法删除 \(autoStopPath): \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        }
+        if autoTagContinueEnabled {
+            print("[Auto] 自动续命已开启")
+        } else {
+            print("[Auto] 自动续命已开启（注意：~/.gemini-allow.conf 中 AUTO_TAG_CONTINUE_ENABLED=0，需改为 1 并重启服务后生效）")
+        }
+    }
+
+    switch act {
+    case .pause:
+        doPause()
+    case .resume:
+        doResume()
+    case .toggle:
+        if fm.fileExists(atPath: autoStopPath) {
+            doResume()
+        } else {
+            doPause()
+        }
+    case .status:
+        if !autoTagContinueEnabled {
+            print("DISABLED (conf: AUTO_TAG_CONTINUE_ENABLED=0)")
+        } else if fm.fileExists(atPath: autoStopPath) {
+            print("PAUSED (file: ~/.gemini-allow.NOAUTO)")
+        } else {
+            print("ON")
+        }
+    }
+    exit(0)
+}
+handleAutoToggleCLI()
 
 rotateLogIfNeeded()
 
@@ -2654,6 +2758,7 @@ let minSweepGapSec: TimeInterval = 2.0
 log("START targets=\(targetBundleIds.joined(separator: ",")) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms autoContinue=\(autoContinueEnabled ? 1 : 0)(text=\(autoContinueText),prefix=\(autoContinueTitlePrefixRaw.isEmpty ? "*" : autoContinueTitlePrefixRaw),cd=\(autoContinueCooldownSec)s,max=\(autoContinueMaxRetries),sweepTop=\(autoContinueSweepTopN)/\(autoContinueSweepCooldownSec)s,diag=\(autoContinueDiagWatchEnabled ? 1 : 0),struct=\(autoContinueStructuralEnabled ? 1 : 0)) limitResume=\(limitResumeEnabled ? 1 : 0)(prefix=\(limitResumeTitlePrefixRaw.isEmpty ? "-" : limitResumeTitlePrefixRaw),max=\(limitResumeMaxPerSession),gap=\(limitResumeGapSec)s,win=\(limitResumeWindowMin)m,probe=\(limitResumeProbeSec)s) autoTag=\(autoTagContinueEnabled ? 1 : 0)(prefix=\(autoTagTitlePrefixRaw),tag=\(autoTagNeedleRaw),settle=\(autoTagSettleSec)s,cd=\(autoTagCooldownSec)s,max=\(autoTagMaxRetries)) remoteReconnect=\(remoteReconnectEnabled ? 1 : 0)(prefix=\(remoteReconnectTitlePrefixRaw),text=\(remoteReconnectText),cd=\(remoteReconnectCooldownSec)s,sweep=\(remoteReconnectSweepSec)s)")
 var ticks = 0
 var paused = false
+var autoPaused = false
 var scanTimeSum: TimeInterval = 0
 var scanNodesSum = 0
 var scanCount = 0
@@ -2665,6 +2770,16 @@ while true {
         continue
     }
     if paused { log("RESUME：STOP 文件已删除"); paused = false }
+    let nowAutoPaused = FileManager.default.fileExists(atPath: autoStopPath)
+    if nowAutoPaused && !autoPaused {
+        log("AUTO_PAUSED：[Auto] 自动续命开关已关闭（检测到 ~/.gemini-allow.NOAUTO，普通允许按钮点击照常运行）")
+        autoPaused = true
+        autoTagIdleSince.removeAll()
+    } else if !nowAutoPaused && autoPaused {
+        log("AUTO_RESUME：[Auto] 自动续命开关已打开（~/.gemini-allow.NOAUTO 已移除）")
+        autoPaused = false
+        autoTagIdleSince.removeAll()
+    }
     autoreleasepool {
         let loopNow = Date()
         let metaTriggers: Set<String> = (robinEventsEnabled || remoteReconnectEnabled) ? metaObserver.refreshIfNeeded(now: loopNow) : []
@@ -2727,7 +2842,7 @@ while true {
                 let periodicTextScan = (ticks % 5 == 0)
                     && ((autoContinueEnabled && isAutoContinueAllowedTitle(winTitlePre))
                         || (limitResumeEnabled && isLimitResumeAllowedTitle(winTitlePre))
-                        || (autoTagContinueEnabled && isAutoTagAllowedTitle(winTitlePre))
+                        || (isAutoTagRuntimeEnabled() && isAutoTagAllowedTitle(winTitlePre))
                         || (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(winTitlePre)))
                 let resumeTextScan = limitResumeEnabled && limitResumePending && isLimitResumeAllowedTitle(winTitlePre)
                 let reconnectActivityNow = remoteReconnectEnabled
@@ -2816,7 +2931,7 @@ while true {
                         autoTagIdleSince.removeValue(forKey: curKey)
                         continue
                     }
-                    if checkCurrentErrorText, autoTagContinueEnabled, !scan.hasDenyError, !isQuotaPaused(now: now),
+                    if checkCurrentErrorText, isAutoTagRuntimeEnabled(), !scan.hasDenyError, !isQuotaPaused(now: now),
                        !hasUserDraft(scan), isAutoTagAllowedTitle(curKey) {
                         if autoTagIdleSince[curKey] == nil { autoTagIdleSince[curKey] = now }
                         if now.timeIntervalSince(autoTagIdleSince[curKey]!) >= TimeInterval(autoTagSettleSec),
@@ -3055,7 +3170,7 @@ while true {
                 }
 
                 // 2.8) 后台 [Auto] 标签空闲会话巡检：无需报错/红旗，停下并满足 settle 后自动跳进去继续。
-                if autoTagContinueEnabled, !isQuotaPaused(now: now), !hasUserDraft(scan) {
+                if isAutoTagRuntimeEnabled(), !isQuotaPaused(now: now), !hasUserDraft(scan) {
                     var selectedAuto: (el: AXUIElement, cid: String, name: String, ak: String)? = nil
                     var oldestAuto = Date.distantFuture
                     for (el, cid, name, _) in scan.autoTagIdleSessions {
