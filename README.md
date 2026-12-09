@@ -25,6 +25,7 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 - 🛡️ **持久化代码签名**：自动在本地登录钥匙串创建并配置专属自签名代码签名证书，固定 Designated Requirement。无论后续如何重编译或更新代码，辅助功能授权永久生效，绝不掉权。
 - 📊 **SwiftBar 菜单栏插件**：实时显示监控状态（运行/暂停/离线）、今日自动点击/续命/远程重连上线次数与派发队列状态，支持菜单一键暂停、恢复、重启服务与快速查阅日志。
 - 📱 **手机远程指令触发 `[管理]` Tab 客户端重连上线**：在手机端向 `[管理]` 会话发送包含重连关键字（如 `重连上线`、`客户端重连`、`连上本机`）的短消息时，Mac 端自动在对应 `[管理]` 会话输入框填入并发送 `连接上了`，把本机工作区重新挂载在线；内置启动历史基线、自身消息排除、长度与元讨论保护及冷却机制，严格隔离于 `[进行中]` 自动续命通道，绝不会向 `[管理]` 会话乱发 `继续`。
+- 🩺 **iOS 真机崩溃与 Jetsam 沙盒外桥接 (`ios-crash-bridge`)**：通过宿主机 LaunchAgent (`local.ios-crash-bridge`) 监听 `/tmp/ios-crash-bridge/requests/`，支持 `pymobiledevice3` / `idevicecrashreport -k` / `xcrun devicectl` / `CrashReporter/MobileDevice` 多后端增量拉取，同时解析 `bug_type 309` Crash 与 `bug_type 298` Jetsam 内存强杀，并经 `dwarfdump --uuid` 严格校验后调用 `xcrun atos` 输出 LLM 友好的 `/tmp/ios-crash-bridge/latest/summary.md`。
 - ⚙️ **外部配置解耦**：匹配规则、会话重试间隔、心跳频率与远程重连策略均保存在 `~/.gemini-allow.conf`，热修改免重编译。
 
 ---
@@ -36,18 +37,25 @@ gemini-allow/
 ├── config/
 │   └── gemini-allow.conf.example         # 配置文件模板 (~/.gemini-allow.conf)
 ├── launchagent/
-│   └── local.gemini-allow.plist.template # LaunchAgent 描述模板
+│   ├── local.gemini-allow.plist.template     # gemini-allow LaunchAgent 描述模板
+│   └── local.ios-crash-bridge.plist.template # ios-crash-bridge WatchPaths 守护模板
 ├── scripts/
 │   ├── build.sh                          # 编译并签名 Swift 源码
-│   ├── install.sh                        # 一键安装 gemini-allow + gemini-task-dispatch
+│   ├── install.sh                        # 一键安装 gemini-allow + dispatch + ios-crash-bridge
 │   ├── install-dispatch.sh               # 独立安装/迁移 dispatch（校验 cua-driver >= 0.73.7）
+│   ├── install-crash-bridge.sh           # 独立安装并启动 iOS 真机崩溃日志桥接守护
 │   ├── setup-cert.sh                     # 本地持久化自签名证书初始化
 │   └── uninstall.sh                      # 一键卸载清理
 ├── skills/
-│   └── gemini-task-dispatch/             # Gemini Desktop + agy 双宿主纯后台派发套件
+│   ├── gemini-task-dispatch/             # Gemini Desktop + agy 双宿主纯后台派发套件
+│   │   ├── SKILL.md
+│   │   ├── references/gemini-ui-map.md
+│   │   └── scripts/gemini_dispatch_queue.py
+│   └── ios-crash-bridge/                 # iOS 真机崩溃与 Jetsam 沙盒外桥接工具
 │       ├── SKILL.md
-│       ├── references/gemini-ui-map.md
-│       └── scripts/gemini_dispatch_queue.py
+│       ├── AGENT_USAGE.md
+│       ├── scripts/
+│       └── tests/test_ios_crash_bridge.py
 ├── sources/
 │   └── gemini-allow.swift                # 核心守护进程源码
 └── swiftbar/
@@ -70,12 +78,13 @@ cd gemini-allow
 
 ### 3. 执行一键安装
 ```bash
-# 完整安装 gemini-allow + gemini-task-dispatch（双宿主兼容）
+# 完整安装 gemini-allow + gemini-task-dispatch + ios-crash-bridge
 ./scripts/install.sh
 
 # 按需单独安装：
 ./scripts/install.sh --allow-only
 ./scripts/install.sh --dispatch-only
+./scripts/install.sh --crash-bridge-only
 ```
 
 脚本将自动完成：
@@ -85,6 +94,7 @@ cd gemini-allow
 4. 注册并启动 `local.gemini-allow` LaunchAgent 守护进程（开机自启、崩溃自动拉起）。
 5. 自动检测并挂载 SwiftBar 菜单栏插件。
 6. 迁移并安装 `gemini-task-dispatch` 至 `~/.local/share/gemini-task-dispatch` 与 `~/.local/state/gemini-dispatch`（建立 `~/.gemini/...` 反向软链兼容 `agy`，校验 `cua-driver >= 0.73.7`，并启动 `local.gemini-dispatch-queue` LaunchAgent）。
+7. 安装 `ios-crash-bridge` 至 `~/.local/share/gemini-ios-crash-bridge` 与 `~/.local/bin/ios-crash-bridge`，初始化 `/tmp/ios-crash-bridge/` 并启动 `local.ios-crash-bridge` WatchPaths LaunchAgent（沙盒内任意 Agent 可直接执行 `ios-crash-bridge trigger --process <关键词> --print` 拉取已符号化的 iPhone 真机崩溃与 Jetsam 报告）。
 
 ### 3. 授予系统辅助功能权限（仅首次需操作）
 安装脚本会自动拉起 macOS「系统设置 > 隐私与安全性 > 辅助功能」面板：

@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>local.ios-crash-bridge</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>__DAEMON_SCRIPT__</string>
+    </array>
+    <key>WatchPaths</key>
+    <array>
+        <string>/tmp/ios-crash-bridge/requests</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>1</integer>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:__LOCAL_BIN__:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>__REAL_HOME__</string>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>__LOG_DIR__/ios-crash-bridge.log</string>
+    <key>StandardErrorPath</key>
+    <string>__LOG_DIR__/ios-crash-bridge.log</string>
+</dict>
+</plist>

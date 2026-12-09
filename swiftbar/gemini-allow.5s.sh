@@ -12,8 +12,11 @@
 STOP="$HOME/.gemini-allow.STOP"
 LOG="$HOME/Library/Logs/gemini-allow.log"
 QUEUE_LOG="$HOME/Library/Logs/gemini-dispatch-queue.log"
+CRASH_LOG="$HOME/Library/Logs/ios-crash-bridge.log"
+CRASH_SUMMARY="/tmp/ios-crash-bridge/latest/summary.md"
 BIN="$HOME/.local/bin/gemini-allow"
 QUEUE_BIN="$HOME/.local/bin/gemini-dispatch-queue"
+CRASH_BIN="$HOME/.local/bin/ios-crash-bridge"
 LABEL="local.gemini-allow"
 
 if [ -d "$HOME/.local/state/gemini-dispatch" ]; then
@@ -54,6 +57,25 @@ case "$1" in
             GEMINI_DISPATCH_STATE_DIR="$STATE_DIR" "$QUEUE_BIN" resume-limit >/dev/null 2>&1 || true
             (GEMINI_DISPATCH_STATE_DIR="$STATE_DIR" "$QUEUE_BIN" drain >/dev/null 2>&1 &)
         fi
+        exit 0
+        ;;
+    ios-crash-pull)
+        if [ -x "$CRASH_BIN" ]; then
+            ("$CRASH_BIN" trigger --since-hours 24 --timeout 30 >/dev/null 2>&1 &)
+        fi
+        exit 0
+        ;;
+    ios-crash-summary)
+        if [ -f "$CRASH_SUMMARY" ]; then
+            /usr/bin/open "$CRASH_SUMMARY"
+        else
+            /usr/bin/open "/tmp/ios-crash-bridge"
+        fi
+        exit 0
+        ;;
+    ios-crash-log)
+        [ -f "$CRASH_LOG" ] || /usr/bin/touch "$CRASH_LOG"
+        /usr/bin/open "$CRASH_LOG"
         exit 0
         ;;
     accessibility)
@@ -306,6 +328,13 @@ fi
 printf -- '---\n'
 printf '立即唤醒队列（清除限额并排空） | bash="%s" param1=wake-queue terminal=false refresh=true\n' "$SELF"
 printf '查看派发队列日志 | bash="%s" param1=queue-log terminal=false refresh=false\n' "$SELF"
+printf -- '---\n'
+CRASH_RAW_COUNT=$(/usr/bin/find /tmp/ios-crash-bridge/latest/raw -maxdepth 1 -name '*.ips' 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')
+[ -n "$CRASH_RAW_COUNT" ] || CRASH_RAW_COUNT=0
+printf 'iOS 真机崩溃桥接（原始 .ips: %s） | size=12 color=cyan\n' "$CRASH_RAW_COUNT"
+printf '--立即拉取 iPhone 崩溃日志 | bash="%s" param1=ios-crash-pull terminal=false refresh=true\n' "$SELF"
+printf '--打开最新崩溃摘要 (summary.md) | bash="%s" param1=ios-crash-summary terminal=false refresh=false\n' "$SELF"
+printf '--查看崩溃桥接日志 | bash="%s" param1=ios-crash-log terminal=false refresh=false\n' "$SELF"
 printf -- '---\n'
 if [ "$WAITING" = 1 ]; then
     printf '打开辅助功能设置 | bash="%s" param1=accessibility terminal=false refresh=false\n' "$SELF"

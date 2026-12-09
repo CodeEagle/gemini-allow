@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# install.sh: 一键安装部署 gemini-allow 服务、SwiftBar 插件与 gemini-task-dispatch (双宿主版)
+# install.sh: 一键安装部署 gemini-allow 服务、SwiftBar 插件、gemini-task-dispatch 与 ios-crash-bridge
 # 用法:
-#   ./scripts/install.sh                # 完整安装 gemini-allow + gemini-task-dispatch
-#   ./scripts/install.sh --allow-only   # 仅安装 gemini-allow
-#   ./scripts/install.sh --dispatch-only # 仅安装 gemini-task-dispatch
+#   ./scripts/install.sh                    # 完整安装 gemini-allow + gemini-task-dispatch + ios-crash-bridge
+#   ./scripts/install.sh --allow-only       # 仅安装 gemini-allow
+#   ./scripts/install.sh --dispatch-only    # 仅安装 gemini-task-dispatch
+#   ./scripts/install.sh --crash-bridge-only # 仅安装 ios-crash-bridge
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="all"
@@ -13,9 +14,10 @@ for arg in "$@"; do
     case "$arg" in
         --allow-only) MODE="allow" ;;
         --dispatch-only) MODE="dispatch" ;;
+        --crash-bridge-only) MODE="crash-bridge" ;;
         *)
             echo "未知参数: $arg"
-            echo "用法: $0 [--allow-only | --dispatch-only]"
+            echo "用法: $0 [--allow-only | --dispatch-only | --crash-bridge-only]"
             exit 1
             ;;
     esac
@@ -23,6 +25,9 @@ done
 
 if [ "$MODE" = "dispatch" ]; then
     exec "$ROOT_DIR/scripts/install-dispatch.sh"
+fi
+if [ "$MODE" = "crash-bridge" ]; then
+    exec "$ROOT_DIR/scripts/install-crash-bridge.sh"
 fi
 
 BIN_DIR="$HOME/.local/bin"
@@ -34,10 +39,10 @@ LOG_DIR="$HOME/Library/Logs"
 LABEL="local.gemini-allow"
 UID_NUM="$(id -u)"
 
-echo "=== [1/6] 编译并签名 gemini-allow 二进制 ==="
+echo "=== [1/7] 编译并签名 gemini-allow 二进制 ==="
 "$ROOT_DIR/scripts/build.sh" "$BIN_DIR"
 
-echo "=== [2/6] 初始化配置文件 ==="
+echo "=== [2/7] 初始化配置文件 ==="
 if [ ! -f "$CONF_FILE" ]; then
     cp "$ROOT_DIR/config/gemini-allow.conf.example" "$CONF_FILE"
     echo "已生成默认配置文件: $CONF_FILE"
@@ -45,7 +50,7 @@ else
     echo "配置文件已存在，保持原样: $CONF_FILE"
 fi
 
-echo "=== [3/6] 安装 LaunchAgent 服务 ==="
+echo "=== [3/7] 安装 LaunchAgent 服务 ==="
 mkdir -p "$LAUNCH_AGENTS_DIR" "$LOG_DIR"
 sed -e "s|__BIN_PATH__|$BIN_PATH|g" \
     -e "s|__LOG_DIR__|$LOG_DIR|g" \
@@ -58,7 +63,7 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH"
 launchctl kickstart -k "gui/$UID_NUM/$LABEL"
 echo "已启动后台守护进程 (launchd 服务: $LABEL)"
 
-echo "=== [4/6] 检查 SwiftBar 插件集成 ==="
+echo "=== [4/7] 检查 SwiftBar 插件集成 ==="
 SWIFTBAR_DIRS=(
     "$HOME/.config/swiftbar"
     "$HOME/Library/Application Support/SwiftBar/Plugins"
@@ -77,23 +82,28 @@ if [ "$SWIFTBAR_INSTALLED" -eq 0 ]; then
     echo "未检测到已存在的 SwiftBar 插件目录。如果使用 SwiftBar，可手动链接 swiftbar/gemini-allow.5s.sh 到插件目录。"
 fi
 
-echo "=== [5/6] 检查 macOS 辅助功能 (Accessibility) 权限 ==="
+echo "=== [5/7] 检查 macOS 辅助功能 (Accessibility) 权限 ==="
 IS_TRUSTED=$(swift -e 'import Cocoa; print(AXIsProcessTrusted())' 2>/dev/null || echo "false")
 echo "当前 AXIsProcessTrusted(): $IS_TRUSTED"
 
 if [ "$MODE" = "all" ] && [ -x "$ROOT_DIR/scripts/install-dispatch.sh" ]; then
-    echo "=== [6/6] 安装 gemini-task-dispatch (Gemini Desktop + agy 双宿主) ==="
+    echo "=== [6/7] 安装 gemini-task-dispatch (Gemini Desktop + agy 双宿主) ==="
     "$ROOT_DIR/scripts/install-dispatch.sh"
+fi
+
+if [ "$MODE" = "all" ] && [ -x "$ROOT_DIR/scripts/install-crash-bridge.sh" ]; then
+    echo "=== [7/7] 安装 ios-crash-bridge (iPhone 真机崩溃日志沙盒外桥接) ==="
+    "$ROOT_DIR/scripts/install-crash-bridge.sh"
 fi
 
 echo ""
 echo "================================================================="
-echo "  gemini-allow + gemini-task-dispatch 安装完成！"
+echo "  gemini-allow + gemini-task-dispatch + ios-crash-bridge 安装完成！"
 echo "================================================================="
 echo "  • 二进制文件:   $BIN_PATH"
 echo "  • 配置文件:     $CONF_FILE"
 echo "  • 运行日志:     $LOG_DIR/gemini-allow.log"
-echo "  • 服务状态:     launchctl list | grep -E 'local\.gemini-allow|local\.gemini-dispatch-queue'"
+echo "  • 服务状态:     launchctl list | grep -E 'local\.gemini-allow|local\.gemini-dispatch-queue|local\.ios-crash-bridge'"
 echo "  • 暂停监控:     touch ~/.gemini-allow.STOP"
 echo "  • 恢复监控:     rm ~/.gemini-allow.STOP"
 echo "================================================================="

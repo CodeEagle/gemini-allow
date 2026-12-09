@@ -21,3 +21,7 @@ bin/
 *.key
 *.crt
 gemini-allow-sign/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
