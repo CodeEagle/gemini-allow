@@ -323,6 +323,36 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(len(st["rename_queue"]), 1)
         self.assertEqual(len(st["dispatch_queue"]), 1)
 
+    def test_parse_tree_markdown_elements_and_resolve_windows_prefers_list_windows(self):
+        md = "\n".join(
+            [
+                "  - [26] AXButton ([进行中][BitDance]R44A, In progress) [id=sidebar.conversation.c_644a selected]",
+                "  - [40] AXButton (Folders) [enabled=false]",
+            ]
+        )
+        els = q._parse_tree_markdown_elements(md, snapshot_id="s001")
+        self.assertEqual(len(els), 2)
+        self.assertEqual(els[0]["identifier"], "sidebar.conversation.c_644a")
+        self.assertEqual(els[0]["element_token"], "s001:26")
+        self.assertTrue(els[0]["selected"])
+        self.assertEqual(els[1]["label"], "Folders")
+        self.assertFalse(els[1]["enabled"])
+
+        calls: list[str] = []
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            calls.append(tool)
+            if tool == "list_windows":
+                return True, {"windows": [{"pid": 777, "window_id": 888, "title": "Gemini", "width": 1200}]}, ""
+            return False, {}, "should not be called"
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua):
+            pid, wins, err = q._resolve_gemini_windows("sess-test")
+        self.assertEqual(pid, 777)
+        self.assertEqual(wins[0]["window_id"], 888)
+        self.assertEqual(err, "")
+        self.assertEqual(calls, ["list_windows"])
+
     # ---- outcomes
     def test_quota_exhausted_requeues_and_marks_quota(self):
         a = self.add()

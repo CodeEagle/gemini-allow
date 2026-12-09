@@ -372,11 +372,18 @@ def cua_call(tool: str, payload: dict[str, Any], timeout_s: float = 20.0) -> tup
         except (OSError, subprocess.SubprocessError) as exc:
             return False, {}, str(exc)
         stderr = (res.stderr or "").strip()
+        stdout_trim = (res.stdout or "").strip()
         if res.returncode != 0 and "unrecognized subcommand" in stderr.lower() and argv[1] == "call":
             continue
         data = _unwrap_cua_json(res.stdout)
         is_err = bool(res.returncode != 0 or data.get("isError") or data.get("error"))
-        err_msg = str(data.get("error") or data.get("message") or stderr or f"rc={res.returncode}").strip()
+        err_msg = str(
+            data.get("error")
+            or data.get("message")
+            or stderr
+            or (stdout_trim[:200] if is_err and stdout_trim else "")
+            or f"rc={res.returncode}"
+        ).strip()
         return (not is_err), data, ("" if not is_err else err_msg)
     return False, {}, "cua-driver tool invocation failed"
 
@@ -433,6 +440,110 @@ def _is_gemini_frontmost(session: str) -> bool:
     return False
 
 
+_MD_LINE_RE = re.compile(
+    r"^\s*[-*+~]?\s*\[(?P<idx>[^\]]+)\]\s+(?P<role>AX[A-Za-z0-9_]+|[A-Za-z0-9_]+)(?:\s+\((?P<label>.*?)\))?(?:\s+\[(?P<meta>.*)\])?\s*$"
+)
+
+
+def _parse_tree_markdown_elements(tree_markdown: str, snapshot_id: str = "") -> list[dict[str, Any]]:
+    els: list[dict[str, Any]] = []
+    for line in (tree_markdown or "").splitlines():
+        m = _MD_LINE_RE.match(line)
+        if not m:
+            continue
+        idx_raw = (m.group("idx") or "").strip()
+        role = (m.group("role") or "").strip()
+        label = (m.group("label") or "").strip()
+        meta = (m.group("meta") or "").strip()
+        ident = ""
+        token = ""
+        enabled: Optional[bool] = None
+        selected: Optional[bool] = None
+        value = ""
+
+        if meta:
+            m_id = re.search(r"\bid=([^\s\]]+)", meta)
+            if m_id:
+                ident = m_id.group(1).strip()
+            m_tok = re.search(r"\b(?:token|element_token)=([^\s\]]+)", meta)
+            if m_tok:
+                token = m_tok.group(1).strip()
+            if re.search(r"\benabled=false\b|\bdisabled\b", meta, re.IGNORECASE):
+                enabled = False
+            elif re.search(r"\benabled=true\b", meta, re.IGNORECASE):
+                enabled = True
+            if re.search(r"\bselected=true\b|\bselected\b", meta, re.IGNORECASE):
+                selected = True
+            m_val = re.search(r'\bvalue="([^"]*)"', meta)
+            if m_val:
+                value = m_val.group(1)
+
+        if not token:
+            if ":" in idx_raw:
+                token = idx_raw
+            elif snapshot_id and idx_raw.isdigit():
+                token = f"{snapshot_id}:{idx_raw}"
+
+        el: dict[str, Any] = {
+            "role": role,
+            "label": label,
+            "identifier": ident,
+            "element_token": token,
+        }
+        if enabled is not None:
+            el["enabled"] = enabled
+        if selected is not None:
+            el["selected"] = selected
+        if value:
+            el["value"] = value
+        els.append(el)
+    return els
+
+
+def _resolve_gemini_windows(session: str) -> tuple[Optional[int], list[dict[str, Any]], str]:
+    """Locate running Gemini.app pid & non-settings windows without forcing launch_app first."""
+    last_err = ""
+    # 1) Direct list_windows by app bundle_id (works cleanly on running Gemini.app without FocusRestoreGuard)
+    for payload in ({"app": GEMINI_BUNDLE_ID, "session": session}, {"app": GEMINI_BUNDLE_ID}):
+        ok_w, wdata, err_w = cua_call("list_windows", payload, timeout_s=10.0)
+        if ok_w and isinstance(wdata.get("windows"), list):
+            wins = _non_settings_windows(wdata["windows"])
+            if wins:
+                pid = wins[0].get("pid")
+                if isinstance(pid, int) and pid > 0:
+                    return pid, wins, ""
+        elif err_w:
+            last_err = err_w
+
+    # 2) Fallback: list_apps -> pid -> list_windows
+    ok_a, adata, err_a = cua_call("list_apps", {"session": session}, timeout_s=8.0)
+    if ok_a:
+        for app in adata.get("apps") or []:
+            if isinstance(app, dict) and app.get("bundle_id") == GEMINI_BUNDLE_ID and isinstance(app.get("pid"), int):
+                pid = int(app["pid"])
+                ok_w2, wdata2, err_w2 = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=10.0)
+                if ok_w2 and isinstance(wdata2.get("windows"), list):
+                    wins = _non_settings_windows(wdata2["windows"])
+                    if wins:
+                        return pid, wins, ""
+                elif err_w2:
+                    last_err = err_w2
+    elif err_a:
+        last_err = err_a
+
+    # 3) Last resort: launch_app
+    ok_l, ldata, err_l = cua_call("launch_app", {"bundle_id": GEMINI_BUNDLE_ID, "session": session}, timeout_s=15.0)
+    if ok_l and isinstance(ldata.get("pid"), int) and int(ldata["pid"]) > 0:
+        pid = int(ldata["pid"])
+        ok_w3, wdata3, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=10.0)
+        raw = (wdata3.get("windows") if (ok_w3 and isinstance(wdata3.get("windows"), list)) else ldata.get("windows")) or []
+        wins = _non_settings_windows(raw) if isinstance(raw, list) else []
+        if wins:
+            return pid, wins, ""
+        return pid, [], "no non-settings Gemini.app windows found"
+    return None, [], err_l or last_err or "failed to resolve Gemini.app window"
+
+
 def _read_elements(pid: int, window_id: int, session: str, query: str = "", max_elements: int = 800) -> tuple[bool, list[dict[str, Any]], str]:
     args: dict[str, Any] = {
         "pid": pid,
@@ -446,9 +557,37 @@ def _read_elements(pid: int, window_id: int, session: str, query: str = "", max_
         args["query"] = query
     ok, state, err = cua_call("get_window_state", args, timeout_s=15.0)
     if not ok:
-        return False, [], err
-    els = [e for e in (state.get("elements") or []) if isinstance(e, dict)]
-    return True, els, str(state.get("tree_markdown") or "")
+        # Retry once without tree_format in case daemon version rejects or fails on elements mode
+        fallback_args = {k: v for k, v in args.items() if k != "tree_format"}
+        ok, state, err = cua_call("get_window_state", fallback_args, timeout_s=15.0)
+        if not ok:
+            return False, [], err
+
+    raw_els = state.get("elements")
+    if not isinstance(raw_els, list) or not raw_els:
+        ax_tree = state.get("accessibility_tree")
+        if isinstance(ax_tree, dict) and isinstance(ax_tree.get("elements"), list):
+            raw_els = ax_tree.get("elements")
+        elif isinstance(state.get("nodes"), list):
+            raw_els = state.get("nodes")
+
+    els = [e for e in (raw_els or []) if isinstance(e, dict)]
+    md = str(state.get("tree_markdown") or "")
+    snap_id = str(state.get("snapshot_id") or "")
+
+    if not els and md:
+        els = _parse_tree_markdown_elements(md, snapshot_id=snap_id)
+    if not els and not md:
+        # Retry once in markdown format if elements mode returned an empty payload
+        md_args = dict(args)
+        md_args["tree_format"] = "markdown"
+        ok2, state2, _ = cua_call("get_window_state", md_args, timeout_s=15.0)
+        if ok2:
+            md = str(state2.get("tree_markdown") or "")
+            snap_id = str(state2.get("snapshot_id") or snap_id)
+            if md:
+                els = _parse_tree_markdown_elements(md, snapshot_id=snap_id)
+    return True, els, md
 
 
 def _inspect_window_draft_and_selected_conv(pid: int, window_id: int, session: str) -> tuple[bool, str, set[str]]:
@@ -536,18 +675,10 @@ def offscreen_gemini_workspace(job_id: str, *, enabled: bool = True):
     orig_geom: Optional[dict[str, int]] = None
     gemini_frontmost = False
     try:
-        ok, launch_data, _ = cua_call("launch_app", {"bundle_id": GEMINI_BUNDLE_ID, "session": session}, timeout_s=15.0)
-        pid = launch_data.get("pid") if ok else None
+        pid, valid_wins, _ = _resolve_gemini_windows(session)
         if isinstance(pid, int) and pid > 0:
             ctx["pid"] = pid
             gemini_frontmost = _is_gemini_frontmost(session)
-            ok_w, win_data, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=10.0)
-            raw_wins = (
-                win_data.get("windows")
-                if (ok_w and isinstance(win_data.get("windows"), list))
-                else launch_data.get("windows")
-            )
-            valid_wins = _non_settings_windows(raw_wins) if isinstance(raw_wins, list) else []
             if valid_wins:
                 primary = valid_wins[0]
                 primary_id = int(primary["window_id"])
@@ -1503,14 +1634,10 @@ def cua_direct_executor(
     before_convs: set[str] = set(wctx.get("existing_conv_ids") or set())
 
     if not pid or not win_id:
-        ok, ldata, err = cua_call("launch_app", {"bundle_id": GEMINI_BUNDLE_ID, "session": session}, timeout_s=15.0)
-        if not ok or not ldata.get("pid"):
-            return 1, json.dumps({"status": "failed", "detail": f"launch_app failed: {err}"}, ensure_ascii=False)
-        pid = int(ldata["pid"])
-        ok_w, wdata, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=10.0)
-        wins = _non_settings_windows(wdata.get("windows") or ldata.get("windows") or []) if ok_w else []
-        if not wins:
-            return 1, json.dumps({"status": "failed", "detail": "no Gemini.app main window found"}, ensure_ascii=False)
+        resolved_pid, wins, err = _resolve_gemini_windows(session)
+        if not resolved_pid or not wins:
+            return 1, json.dumps({"status": "failed", "detail": f"resolve Gemini window failed: {err}"}, ensure_ascii=False)
+        pid = int(resolved_pid)
         win_id = int(wins[0]["window_id"])
         _, _, before_convs = _inspect_window_draft_and_selected_conv(pid, win_id, session)
 
@@ -2058,14 +2185,10 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
     win_id: Optional[int] = None
     parent_conv_ident = ""
     try:
-        ok_l, ldata, err_l = cua_call("launch_app", {"bundle_id": GEMINI_BUNDLE_ID, "session": session}, timeout_s=15.0)
-        if not ok_l or not ldata.get("pid"):
-            return 1, json.dumps({"status": "failed", "detail": f"launch_app failed: {err_l}"}, ensure_ascii=False)
-        pid = int(ldata["pid"])
-        ok_w, wdata, err_w = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=10.0)
-        wins = _non_settings_windows((wdata.get("windows") if ok_w else None) or ldata.get("windows") or [])
-        if not wins:
-            return 1, json.dumps({"status": "failed", "detail": f"no Gemini.app main window found: {err_w}"}, ensure_ascii=False)
+        resolved_pid, wins, err_w = _resolve_gemini_windows(session)
+        if not resolved_pid or not wins:
+            return 1, json.dumps({"status": "failed", "detail": f"resolve Gemini window failed: {err_w}"}, ensure_ascii=False)
+        pid = int(resolved_pid)
         win_id = int(wins[0]["window_id"])
 
         ok_sb, sb_els, err_sb = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
