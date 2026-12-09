@@ -557,9 +557,12 @@ def _read_elements(pid: int, window_id: int, session: str, query: str = "", max_
         args["query"] = query
     ok, state, err = cua_call("get_window_state", args, timeout_s=15.0)
     if not ok:
-        # Retry once without tree_format in case daemon version rejects or fails on elements mode
-        fallback_args = {k: v for k, v in args.items() if k != "tree_format"}
-        ok, state, err = cua_call("get_window_state", fallback_args, timeout_s=15.0)
+        # Retry with progressively stricter closed-schema payloads (matching gemini_task_tracker.py)
+        for drop_keys in (("tree_format",), ("tree_format", "max_elements"), ("tree_format", "max_elements", "session")):
+            fallback_args = {k: v for k, v in args.items() if k not in drop_keys}
+            ok, state, err = cua_call("get_window_state", fallback_args, timeout_s=15.0)
+            if ok:
+                break
         if not ok:
             return False, [], err
 
@@ -1424,7 +1427,7 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
     basename = Path(folder_path).name
     ok, els, md = _read_elements(pid, win_id, session, max_elements=600)
     if not ok:
-        return False, "cannot read composer before folder attach"
+        return False, f"cannot read composer before folder attach: {md}"
 
     banner = _find_quota_banner(els, md)
     if banner:
@@ -1642,9 +1645,9 @@ def cua_direct_executor(
         _, _, before_convs = _inspect_window_draft_and_selected_conv(pid, win_id, session)
 
     # 1) Open New chat
-    ok_e, els, _ = _read_elements(pid, win_id, session, max_elements=700)
+    ok_e, els, err_e = _read_elements(pid, win_id, session, max_elements=700)
     if not ok_e:
-        return 1, json.dumps({"status": "failed", "detail": "initial get_window_state failed"}, ensure_ascii=False)
+        return 1, json.dumps({"status": "failed", "detail": f"initial get_window_state failed: {err_e}"}, ensure_ascii=False)
     new_btn = next((e for e in els if _el_role(e) in ("button", "axbutton") and NEW_CHAT_RE.search(_el_label(e))), None)
     if new_btn and new_btn.get("element_token"):
         cua_call(
@@ -1672,7 +1675,7 @@ def cua_direct_executor(
     # 2) Switch to Task mode & inspect quota banner
     ok_e2, els2, md2 = _read_elements(pid, win_id, session, max_elements=700)
     if not ok_e2:
-        return 1, json.dumps({"status": "failed", "detail": "post-new-chat read failed"}, ensure_ascii=False)
+        return 1, json.dumps({"status": "failed", "detail": f"post-new-chat read failed: {md2}"}, ensure_ascii=False)
     task_toggle = next(
         (e for e in els2 if _el_ident(e) == "chat-input-mode-assign" or TASK_MODE_RE.match(_el_label(e))),
         None,
