@@ -323,35 +323,154 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(len(st["rename_queue"]), 1)
         self.assertEqual(len(st["dispatch_queue"]), 1)
 
-    def test_parse_tree_markdown_elements_and_resolve_windows_prefers_list_windows(self):
-        md = "\n".join(
-            [
-                "  - [26] AXButton ([进行中][BitDance]R44A, In progress) [id=sidebar.conversation.c_644a selected]",
-                "  - [40] AXButton (Folders) [enabled=false]",
-            ]
-        )
-        els = q._parse_tree_markdown_elements(md, snapshot_id="s001")
-        self.assertEqual(len(els), 2)
-        self.assertEqual(els[0]["identifier"], "sidebar.conversation.c_644a")
-        self.assertEqual(els[0]["element_token"], "s001:26")
-        self.assertTrue(els[0]["selected"])
-        self.assertEqual(els[1]["label"], "Folders")
-        self.assertFalse(els[1]["enabled"])
-
-        calls: list[str] = []
+    def test_resolve_windows_filters_chrome_and_uses_pid_only(self):
+        calls: list[tuple[str, dict]] = []
 
         def fake_cua(tool, payload, timeout_s=20.0):
-            calls.append(tool)
+            calls.append((tool, payload))
+            if tool == "list_apps":
+                return True, {
+                    "apps": [
+                        {"bundle_id": "com.google.Chrome", "pid": 555, "name": "Google Chrome"},
+                        {"bundle_id": "com.google.GeminiMacOS", "pid": 777, "name": "Gemini"},
+                    ]
+                }, ""
             if tool == "list_windows":
-                return True, {"windows": [{"pid": 777, "window_id": 888, "title": "Gemini", "width": 1200}]}, ""
+                self.assertNotIn("app", payload)
+                self.assertEqual(payload.get("pid"), 777)
+                return True, {
+                    "windows": [
+                        {"pid": 555, "bundle_id": "com.google.Chrome", "window_id": 999, "title": "Gemini - Google Chrome", "width": 1600, "is_on_screen": True},
+                        {"pid": 777, "bundle_id": "com.google.GeminiMacOS", "window_id": 887, "title": "Settings", "width": 600, "is_on_screen": True},
+                        {"pid": 777, "bundle_id": "com.google.GeminiMacOS", "window_id": 888, "title": "Gemini", "width": 1200, "is_on_screen": True},
+                    ]
+                }, ""
             return False, {}, "should not be called"
 
-        with mock.patch.object(q, "cua_call", side_effect=fake_cua):
+        with mock.patch.object(q, "probe_gemini_pids", return_value=set()), \
+             mock.patch.object(q, "cua_call", side_effect=fake_cua):
             pid, wins, err = q._resolve_gemini_windows("sess-test")
         self.assertEqual(pid, 777)
-        self.assertEqual(wins[0]["window_id"], 888)
+        self.assertEqual([w["window_id"] for w in wins], [888])
         self.assertEqual(err, "")
-        self.assertEqual(calls, ["list_windows"])
+        self.assertEqual([c[0] for c in calls], ["list_apps", "list_windows"])
+
+        # When pgrep already finds native Gemini PID, skip list_apps and query list_windows({pid}) directly
+        calls.clear()
+        with mock.patch.object(q, "probe_gemini_pids", return_value={777}), \
+             mock.patch.object(q, "cua_call", side_effect=fake_cua):
+            pid2, wins2, err2 = q._resolve_gemini_windows("sess-test2")
+        self.assertEqual(pid2, 777)
+        self.assertEqual([w["window_id"] for w in wins2], [888])
+        self.assertEqual(err2, "")
+        self.assertEqual([c[0] for c in calls], ["list_windows"])
+
+    def test_in_place_workspace_does_not_park_or_open_secondary_window(self):
+        called_tools: list[str] = []
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            called_tools.append(tool)
+            if tool == "list_windows":
+                return True, {
+                    "windows": [
+                        {"pid": 777, "bundle_id": "com.google.GeminiMacOS", "window_id": 100, "title": "Ghost", "width": 1400, "is_on_screen": False},
+                        {"pid": 777, "bundle_id": "com.google.GeminiMacOS", "window_id": 101, "title": "Gemini", "width": 1200, "is_on_screen": True},
+                    ]
+                }, ""
+            if tool == "get_window_state":
+                if payload.get("window_id") == 100:
+                    return True, {"elements": [], "tree_markdown": ""}, ""
+                return True, {
+                    "snapshot_id": "s10",
+                    "tree_markdown": "\n".join(
+                        [
+                            "  - [s10:1] AXButton (New chat)",
+                            "  - [s10:2] AXButton ([管理] BitDance) [id=sidebar.conversation.c_parent selected]",
+                            '  - [s10:3] AXTextArea (Assign a task) [id=chat_input_text_field]',
+                        ]
+                    ),
+                }, ""
+            return True, {}, ""
+
+        with mock.patch.object(q, "resolve_cua_bin", return_value="/fake/cua"), \
+             mock.patch.object(q, "probe_gemini_pids", return_value={777}), \
+             mock.patch.object(q, "cua_call", side_effect=fake_cua):
+            with q.offscreen_gemini_workspace("job1", enabled=True) as wctx:
+                self.assertEqual(wctx["pid"], 777)
+                self.assertEqual(wctx["window_id"], 101)
+                self.assertFalse(wctx["parked"])
+                self.assertFalse(wctx["secondary_window"])
+                self.assertEqual(wctx["parent_conv_ident"], "sidebar.conversation.c_parent")
+
+        for forbidden in ("agent_display", "set_window_frame", "invoke_menu", "hotkey"):
+            self.assertNotIn(forbidden, called_tools)
+        self.assertIn("click", called_tools)  # restored parent_conv_ident
+        self.assertIn("end_session", called_tools)
+
+    def test_cua_direct_executor_aborts_on_empty_ax_tree_without_hotkey(self):
+        called_tools: list[str] = []
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            called_tools.append(tool)
+            if tool == "get_window_state":
+                return True, {"elements": [], "tree_markdown": ""}, ""
+            return True, {}, ""
+
+        job = {"id": "q_empty", "title": "[进行中][Demo]x", "dir": str(self.workdir), "prompt": "hi"}
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua):
+            rc, out = q.cua_direct_executor(
+                job,
+                self.base / "p.txt",
+                self.opts(None),
+                {"pid": 777, "window_id": 101, "cua_session": "s-empty"},
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("initial AX tree empty", out)
+        self.assertNotIn("hotkey", called_tools)
+
+    def test_read_elements_merges_tree_markdown_when_elements_strip_identifiers(self):
+        # Simulates cua-driver returning elements[] without AXIdentifier while tree_markdown has full [id=...] & [sXXXX:NN]
+        real_state = {
+            "snapshot_id": "s0042",
+            "elements": [
+                {"role": "AXButton", "label": "[进行中][BitDance]R44A, In progress"},
+                {"role": "AXButton", "name": "Folders", "enabled": True},
+                {"role": "AXButton", "title": "Task", "attributes": {"AXIdentifier": "chat-input-mode-assign"}, "ref": "s0042:30"},
+                {"role": "AXTextArea", "description": "Assign a task", "token": "s0042:31"},
+                {"role": "AXButton", "label": "Submit (Return)", "token": "s0042:32", "enabled": True},
+            ],
+            "tree_markdown": "\n".join(
+                [
+                    "  - [s0042:26] AXButton ([进行中][BitDance]R44A, In progress) [id=sidebar.conversation.c_644a3590ff0941e5 selected]",
+                    '  - [s0042:29] AXButton "Folders" [id=folders_button enabled=true]',
+                    "  - [s0042:30] AXButton (Task) [id=chat-input-mode-assign]",
+                    '  - [s0042:31] AXTextArea (Assign a task) [id=chat_input_text_field value="hello"]',
+                    "  - [s0042:32] AXButton (Submit (Return)) [id=send_button enabled=true]",
+                ]
+            ),
+        }
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            self.assertEqual(tool, "get_window_state")
+            self.assertNotIn("tree_format", payload)
+            return True, real_state, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua):
+            ok, els, _ = q._read_elements(777, 101, "sess-md", query="sidebar.conversation.")
+
+        self.assertTrue(ok)
+        by_id = {q._el_ident(e): e for e in els if q._el_ident(e)}
+        self.assertIn("sidebar.conversation.c_644a3590ff0941e5", by_id)
+        self.assertEqual(by_id["sidebar.conversation.c_644a3590ff0941e5"]["element_token"], "s0042:26")
+        self.assertTrue(by_id["sidebar.conversation.c_644a3590ff0941e5"]["selected"])
+        self.assertEqual(by_id["folders_button"]["element_token"], "s0042:29")
+        self.assertEqual(by_id["chat-input-mode-assign"]["element_token"], "s0042:30")
+        self.assertEqual(by_id["chat_input_text_field"]["element_token"], "s0042:31")
+        self.assertEqual(by_id["send_button"]["element_token"], "s0042:32")
+        composer, send_btn = q._find_composer_and_send(els)
+        self.assertIsNotNone(composer)
+        self.assertIsNotNone(send_btn)
+        self.assertEqual(send_btn["element_token"], "s0042:32")
 
     # ---- outcomes
     def test_quota_exhausted_requeues_and_marks_quota(self):
@@ -495,6 +614,70 @@ class ParseTests(unittest.TestCase):
         for needle in ("inject-prompt q_1", "phase q_1 submitted", "[进行中][A]b", "禁止运行 `gemini-dispatch-guard"):
             self.assertIn(needle, text)
         self.assertIn(str(Path.home()), text)
+
+    def test_is_already_in_task_mode_guard(self):
+        self.assertTrue(q._is_already_in_task_mode({"value": "Switch to chat (⌘.)", "identifier": "chat-input-mode-assign"}))
+        self.assertTrue(q._is_already_in_task_mode({"help": "切换到对话 (⌘.)"}))
+        self.assertFalse(q._is_already_in_task_mode({"value": "Switch to task (⌘.)", "identifier": "chat-input-mode-assign"}))
+        self.assertFalse(q._is_already_in_task_mode(None))
+
+    def test_find_folder_menu_button_structural_slot(self):
+        els = [
+            {"role": "AXButton", "label": "Attach", "element_token": "s1:169"},
+            {"role": "AXButton", "label": "Remove", "element_token": "s1:170"},
+            {"role": "AXButton", "label": "gemini-allow", "element_token": "s1:171"},
+            {"role": "AXButton", "label": "Share screen", "element_token": "s1:172"},
+            {"role": "AXButton", "label": "Submit", "identifier": "send_button", "element_token": "s1:175"},
+        ]
+        btn, is_exact = q._find_folder_menu_button(els)
+        self.assertIsNotNone(btn)
+        self.assertFalse(is_exact)
+        self.assertEqual(btn["label"], "gemini-allow")
+
+    def test_parse_tree_markdown_escaped_quotes_and_newlines(self):
+        md = '[167] AXScrollArea = "line1\\n\\"quoted\\" text" [s1:167]\n[177] AXButton (Task) [id=chat-input-mode-assign help="Switch to chat (⌘.)"] [s1:177]'
+        parsed = q._parse_tree_markdown_elements(md, snapshot_id="s1")
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0]["value"], 'line1\n"quoted" text')
+        self.assertEqual(parsed[1]["identifier"], "chat-input-mode-assign")
+        self.assertEqual(parsed[1]["value"], "Switch to chat (⌘.)")
+
+    def test_strip_status_prefix_body_match(self):
+        els = [
+            {
+                "role": "AXButton",
+                "identifier": "sidebar.conversation.c_abc123",
+                "label": "[进行中][BitDance]R44A PortalCream Offset+Bloom",
+                "element_token": "s1:22",
+            }
+        ]
+        hit = q._find_sidebar_target_row(
+            els,
+            conv_id="c_other",
+            match_title="",
+            target_title="[已完成][BitDance]R44A PortalCream Offset+Bloom",
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["identifier"], "sidebar.conversation.c_abc123")
+
+    def test_extract_draft_ignores_describe_a_task_placeholder(self):
+        els = [
+            {
+                "role": "AXTextArea",
+                "identifier": "chat_input_text_field",
+                "value": "Describe a task",
+                "element_token": "s1:168",
+            },
+            {
+                "role": "AXButton",
+                "identifier": "send_button",
+                "label": "Submit",
+                "enabled": True,
+                "element_token": "s1:175",
+            },
+        ]
+        has_draft, _, _ = q._extract_draft_and_convs(els)
+        self.assertFalse(has_draft)
 
 
 if __name__ == "__main__":
