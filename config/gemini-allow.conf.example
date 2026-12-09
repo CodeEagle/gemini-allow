@@ -105,3 +105,26 @@ AUTO_TAG_COOLDOWN_SEC=60
 
 # 同一 [Auto] 会话最多自动继续次数（0 表示只要仍是 [进行中] 就不限次数）。
 AUTO_TAG_MAX_RETRIES=0
+
+# === 手机远程指令触发管理 Tab 客户端重新连接上线 ===
+# 开关：1/true/yes 开启，0/false/no 关闭。
+# 当用户在手机端向 [管理] 会话发送包含重连关键字的消息时，Mac 端 gemini-allow 自动在该会话输入框发送「连接上了」，使管理 Tab 重新挂载本机工作区保持在线。
+REMOTE_RECONNECT_ENABLED=1
+
+# 生效的会话标题前缀（支持 | 分隔，默认仅对 [管理] 会话生效）。
+REMOTE_RECONNECT_TITLE_PREFIX=[管理]
+
+# 手机端用户消息触发重连的关键字（支持 | 分隔，不区分大小写）。
+REMOTE_RECONNECT_NEEDLE=重新连接上线|重连上线|客户端重新连接|客户端重连|客户端上线|重新连接客户端|连接上线|恢复本机连接|恢复本地连接|连上本机|连接本机|桌面端上线|桌面端重连|本机上线|Mac上线|reconnect client|client reconnect
+
+# 检测到重连关键字后，由 Mac 客户端自动填入并发送的文本。
+REMOTE_RECONNECT_TEXT=连接上了
+
+# 触发重连的用户消息最大字符数（默认 120，避免长篇需求讨论或代码说明中包含关键字时误触发；设为 0 表示不限制）。
+REMOTE_RECONNECT_MAX_MSG_LEN=120
+
+# 同一管理会话两次自动重连回复之间的最小冷却时间（秒）。
+REMOTE_RECONNECT_COOLDOWN_SEC=30
+
+# 后台可见 [管理] 会话兜底巡检间隔（秒，配合 ChatInfo2.store 远端同步事件与未读角标实时触发）。
+REMOTE_RECONNECT_SWEEP_SEC=45

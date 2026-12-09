@@ -83,6 +83,14 @@ var autoTagContinueTextRaw = ""
 var autoTagSettleSec = 10
 var autoTagCooldownSec = 60
 var autoTagMaxRetries = 0
+// 手机远程指令触发 [管理] Tab 客户端重新连接上线
+var remoteReconnectEnabled = true
+var remoteReconnectTitlePrefixRaw = "[管理]"
+var remoteReconnectNeedleRaw = "重新连接上线|重连上线|客户端重新连接|客户端重连|客户端上线|重新连接客户端|连接上线|恢复本机连接|恢复本地连接|连上本机|连接本机|桌面端上线|桌面端重连|本机上线|Mac上线|reconnect client|client reconnect"
+var remoteReconnectText = "连接上了"
+var remoteReconnectMaxMsgLen = 120
+var remoteReconnectCooldownSec = 30
+var remoteReconnectSweepSec = 45
 let shortOnlyErrorNeedles: Set<String> = [
     "出了点问题", "发生错误。请重试", "Something went wrong",
     "用时过长", "That took too long", "我无法完成该请求", "暂时无法使用",
@@ -157,6 +165,18 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             case "AUTO_TAG_SETTLE_SEC": if let n = Int(val), n >= 0 { autoTagSettleSec = n }
             case "AUTO_TAG_COOLDOWN_SEC": if let n = Int(val), n > 0 { autoTagCooldownSec = n }
             case "AUTO_TAG_MAX_RETRIES": if let n = Int(val), n >= 0 { autoTagMaxRetries = n }
+            case "REMOTE_RECONNECT_ENABLED":
+                switch val.lowercased() {
+                    case "1", "true", "yes": remoteReconnectEnabled = true
+                    case "0", "false", "no": remoteReconnectEnabled = false
+                    default: break
+                }
+            case "REMOTE_RECONNECT_TITLE_PREFIX": remoteReconnectTitlePrefixRaw = val
+            case "REMOTE_RECONNECT_NEEDLE" where !val.isEmpty: remoteReconnectNeedleRaw = val
+            case "REMOTE_RECONNECT_TEXT" where !val.isEmpty: remoteReconnectText = val
+            case "REMOTE_RECONNECT_MAX_MSG_LEN": if let n = Int(val), n >= 0 { remoteReconnectMaxMsgLen = n }
+            case "REMOTE_RECONNECT_COOLDOWN_SEC": if let n = Int(val), n > 0 { remoteReconnectCooldownSec = n }
+            case "REMOTE_RECONNECT_SWEEP_SEC": if let n = Int(val), n > 0 { remoteReconnectSweepSec = n }
             default: break
         }
     }
@@ -174,8 +194,10 @@ let limitResumeText = limitResumeTextRaw.isEmpty ? autoContinueText : limitResum
 let autoTagTitlePrefixes = autoTagTitlePrefixRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
 let autoTagNeedles = autoTagNeedleRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
 let autoTagContinueText = autoTagContinueTextRaw.isEmpty ? autoContinueText : autoTagContinueTextRaw
-// 文本/流式状态扫描（断连续命、限额恢复与 [Auto] 标签续命共用）
-let contentScanEnabled = autoContinueEnabled || limitResumeEnabled || autoTagContinueEnabled
+let remoteReconnectTitlePrefixes = remoteReconnectTitlePrefixRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+let remoteReconnectNeedles = remoteReconnectNeedleRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+// 文本/流式状态扫描（断连续命、限额恢复、[Auto] 标签续命与手机远程重连共用）
+let contentScanEnabled = autoContinueEnabled || limitResumeEnabled || autoTagContinueEnabled || remoteReconnectEnabled
 // 诊断日志里的会话级事件（robin → 侧栏）仅为断连续命服务
 let robinEventsEnabled = autoContinueEnabled && autoContinueDiagWatchEnabled
 
@@ -424,6 +446,48 @@ func isAutoTagAllowedTitle(_ rawTitle: String) -> Bool {
     return autoTagNeedles.contains(where: { norm.localizedCaseInsensitiveContains($0) })
 }
 
+func isRemoteReconnectAllowedTitle(_ rawTitle: String) -> Bool {
+    guard remoteReconnectEnabled, !remoteReconnectTitlePrefixes.isEmpty else { return false }
+    let norm = normalizeSessionKey(rawTitle)
+    guard !norm.isEmpty else { return false }
+    return remoteReconnectTitlePrefixes.contains(where: { norm.hasPrefix($0) })
+}
+
+private let remoteReconnectMetaDiscussionHints = [
+    "如果我发", "检测到这个关键字", "REMOTE_RECONNECT",
+    "假设我发", "需求讨论", "测试关键字", "匹配关键字"
+]
+
+func matchRemoteReconnectTrigger(latestUserText: String, latestUserIdent: String) -> String? {
+    _ = latestUserIdent
+    guard remoteReconnectEnabled else { return nil }
+    let trimmed = latestUserText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+
+    let selfReply = remoteReconnectText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let contReply = autoContinueText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.caseInsensitiveCompare(selfReply) == .orderedSame
+        || trimmed == "现在连上了"
+        || trimmed == "继续"
+        || trimmed.caseInsensitiveCompare(contReply) == .orderedSame {
+        return nil
+    }
+
+    if remoteReconnectMaxMsgLen > 0 && trimmed.count > remoteReconnectMaxMsgLen {
+        return nil
+    }
+    if remoteReconnectMetaDiscussionHints.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
+        return nil
+    }
+
+    for needle in remoteReconnectNeedles {
+        if trimmed.localizedCaseInsensitiveContains(needle) {
+            return needle
+        }
+    }
+    return nil
+}
+
 let leafRoles: Set<String> = [
     "AXStaticText", "AXImage", "AXScrollBar", "AXValueIndicator",
     "AXSlider", "AXProgressIndicator", "AXBusyIndicator", "AXSplitter",
@@ -438,6 +502,7 @@ struct WindowScan {
     var continueWatchSessions: [(AXUIElement, String, String, CGPoint)] = []
     var sweepCandidateSessions: [(AXUIElement, String, String, CGPoint)] = []
     var autoTagIdleSessions: [(AXUIElement, String, String, CGPoint)] = []
+    var remoteReconnectSessions: [(AXUIElement, String, String, CGPoint)] = []
     var inProgressConvIds: Set<String> = []
     var sidebarTitleMap: [String: String] = [:]
     var visited: Int = 0
@@ -460,6 +525,8 @@ struct WindowScan {
     var invalidRowsHit: Int = 0
     var isRemoteSynced: Bool = false
     var latestTextSample: String = ""
+    var latestUserText: String = ""
+    var latestUserIdent: String = ""
 }
 
 final class ChatStoreMetaObserver {
@@ -472,6 +539,15 @@ final class ChatStoreMetaObserver {
     var robinToSidebarId: [String: String] = [:]
     var remoteSyncedSidebarIds: Set<String> = []
     var titleKeyToSidebarId: [String: String] = [:]
+    var latestMsgIdxBySidebarId: [String: Int] = [:]
+    var bootMaxMsgIdxBySidebarId: [String: Int] = [:]
+    var remoteActivityConvIds: Set<String> = []
+
+    func takeRemoteActivityConvIds() -> Set<String> {
+        let ids = remoteActivityConvIds
+        remoteActivityConvIds.removeAll()
+        return ids
+    }
 
     func refreshIfNeeded(now: Date = Date(), seedOnly: Bool = false) -> Set<String> {
         guard seedOnly || now.timeIntervalSince(lastRefreshTime) >= refreshIntervalSec else {
@@ -563,6 +639,20 @@ final class ChatStoreMetaObserver {
                         let t = sqlite3_column_double(stmt, 2)
                         rows.append((idx, isUser, t))
                     }
+                    guard !rows.isEmpty else { continue }
+
+                    let sidebarId = "sidebar.conversation.\(uuid)"
+                    let maxIdx = rows.map(\.idx).max() ?? rows[0].idx
+                    let prevMaxIdx = latestMsgIdxBySidebarId[sidebarId]
+                    if !hasSeededInitial || seedOnly {
+                        bootMaxMsgIdxBySidebarId[sidebarId] = max(bootMaxMsgIdxBySidebarId[sidebarId] ?? Int.min, maxIdx)
+                        latestMsgIdxBySidebarId[sidebarId] = max(prevMaxIdx ?? Int.min, maxIdx)
+                    } else if prevMaxIdx == nil || maxIdx > prevMaxIdx! {
+                        latestMsgIdxBySidebarId[sidebarId] = maxIdx
+                        remoteActivityConvIds.insert(sidebarId)
+                        log("META_EVENT remoteActivity [\(sidebarId)] idx=\(maxIdx)")
+                    }
+
                     guard rows.count >= 2 else { continue }
 
                     let latest = rows[0]
@@ -577,11 +667,11 @@ final class ChatStoreMetaObserver {
                     }
 
                     if isLatestRemoteSynced && hasPriorLocalTurn {
-                        let sidebarId = "sidebar.conversation.\(uuid)"
                         newRemoteSynced.insert(sidebarId)
                         let prevSeenIdx = lastSeenRemoteSyncMsgIdx[sidebarId] ?? Int.min
                         if hasSeededInitial && !seedOnly && latest.idx > prevSeenIdx {
                             newlyTriggered.insert(sidebarId)
+                            remoteActivityConvIds.insert(sidebarId)
                             log("META_EVENT remoteSyncTurn [\(sidebarId)] idx=\(latest.idx)")
                         }
                         if latest.idx > prevSeenIdx {
@@ -1145,11 +1235,13 @@ func scanWindow(
             var sawHeading = false
             var headingText = ""
             var sawUserMarker = false
+            var userMarkerIdent = ""
+            var userTexts: [String] = []
             var sawAssistantMarker = false
             var rowTexts: [String] = []
             var rowButtons: [(AXUIElement, String, Int)] = []
 
-            func walkRow(_ el: AXUIElement, _ d: Int) {
+            func walkRow(_ el: AXUIElement, _ d: Int, _ insideUserNode: Bool) {
                 if foundAllow || baseDepth + d > 50 || visited >= maxNodes || rowNodes >= 300 || consecutiveTimeouts >= 3 { return }
                 if visited % 16 == 0 && Date() >= deadline {
                     result.timedOut = true
@@ -1167,8 +1259,17 @@ func scanWindow(
                 consecutiveTimeouts = 0
                 if (d > 0 && role == "AXApplication") || role == "AXScrollBar" || role == "AXColumn" { return }
 
-                if ident.hasPrefix("userMessage.") {
+                let isUserIdent = ident.hasPrefix("userMessage.")
+                let inUser = insideUserNode || isUserIdent
+                if isUserIdent {
                     sawUserMarker = true
+                    if userMarkerIdent.isEmpty { userMarkerIdent = ident }
+                    if role == "AXGroup" {
+                        let (ut, ud) = copyTitleAndDesc(el)
+                        let ubody = ut.isEmpty ? ud : ut
+                        let uTrimmed = ubody.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !uTrimmed.isEmpty { userTexts.append(uTrimmed) }
+                    }
                 }
                 if contentScanEnabled && errorViewIds.contains(ident) {
                     sawAssistantMarker = true
@@ -1190,6 +1291,13 @@ func scanWindow(
                             return
                         }
                     }
+                    if isUserIdent {
+                        if !trimmed.isEmpty,
+                           !ident.localizedCaseInsensitiveContains("edit"),
+                           !ident.localizedCaseInsensitiveContains("copy") {
+                            userTexts.append(trimmed)
+                        }
+                    }
                     if ident == "thumb-up-unselected" || ident == "thumb-down-unselected" || ident == "copy-button" || ident == retryButtonId {
                         sawAssistantMarker = true
                     } else if isRetryButton(trimmed, ident: ident) {
@@ -1204,15 +1312,24 @@ func scanWindow(
                     let val = copyStaticText(el)
                     let desc = str(el, "AXDescription")
                     let h = val.isEmpty ? desc : val
-                    if !h.isEmpty { headingText = h }
+                    if !h.isEmpty {
+                        headingText = h
+                        if inUser { userTexts.append(h.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                    }
+                    if userMarkerIdent.isEmpty && !ident.isEmpty { userMarkerIdent = ident }
                     return
                 }
 
                 if role == "AXTextArea" || role == "AXStaticText" {
-                    sawAssistantMarker = true
-                    if checkErrorText {
-                        let txt = copyStaticText(el)
-                        if !txt.isEmpty { rowTexts.append(txt) }
+                    if inUser {
+                        let txt = copyStaticText(el).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !txt.isEmpty { userTexts.append(txt) }
+                    } else {
+                        sawAssistantMarker = true
+                        if checkErrorText {
+                            let txt = copyStaticText(el)
+                            if !txt.isEmpty { rowTexts.append(txt) }
+                        }
                     }
                     return
                 }
@@ -1228,11 +1345,11 @@ func scanWindow(
                 guard let children = cVal as? [AXUIElement] else { return }
                 for k in children.prefix(120).reversed() {
                     if foundAllow || visited >= maxNodes || rowNodes >= 300 || consecutiveTimeouts >= 3 { break }
-                    walkRow(k, d + 1)
+                    walkRow(k, d + 1, inUser)
                 }
             }
 
-            walkRow(rowEl, 1)
+            walkRow(rowEl, 1, false)
             rowsChecked += 1
             result.rowsChecked += 1
             if foundAllow { break }
@@ -1247,6 +1364,25 @@ func scanWindow(
             let isFooterInfoRow = rowTexts.contains(where: { $0.contains("此任务的关联文件夹已备份") || $0.contains("Gemini 是一款 AI 工具") }) && rowButtons.isEmpty
 
             if isUserRow {
+                if result.latestUserText.isEmpty {
+                    var parts: [String] = []
+                    for s in userTexts.reversed() {
+                        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !t.isEmpty && !parts.contains(t) { parts.append(t) }
+                    }
+                    if parts.isEmpty {
+                        let ht = headingText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !ht.isEmpty { parts.append(ht) }
+                    }
+                    if parts.isEmpty && sawUserMarker {
+                        for s in rowTexts.reversed() {
+                            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !t.isEmpty && !parts.contains(t) { parts.append(t) }
+                        }
+                    }
+                    result.latestUserText = parts.joined(separator: "\n")
+                    result.latestUserIdent = userMarkerIdent
+                }
                 reachedUserBoundary = true
                 break
             }
@@ -1374,6 +1510,7 @@ func scanWindow(
         result.allowButtons.removeAll()
         result.flaggedSessions.removeAll()
         result.continueWatchSessions.removeAll()
+        result.remoteReconnectSessions.removeAll()
         result.visited = visited
         return result
     }
@@ -1469,7 +1606,7 @@ func scanWindow(
                     return
                 }
 
-                if (autoContinueEnabled || autoTagContinueEnabled) && ident.hasPrefix("sidebar.conversation.") {
+                if (autoContinueEnabled || autoTagContinueEnabled || remoteReconnectEnabled) && ident.hasPrefix("sidebar.conversation.") {
                     let titleKey = normalizeSessionKey(name)
                     if !titleKey.isEmpty {
                         result.sidebarTitleMap[titleKey] = ident
@@ -1477,6 +1614,10 @@ func scanWindow(
                     if isSidebarInProgress(name) {
                         result.inProgressConvIds.insert(ident)
                         return
+                    }
+                    if remoteReconnectEnabled, isRemoteReconnectAllowedTitle(name),
+                       let frame = copyFrame(el), frame.width > 0, frame.height > 0 {
+                        result.remoteReconnectSessions.append((el, ident, name, frame.origin))
                     }
                     if autoTagContinueEnabled, isAutoTagAllowedTitle(name),
                        let frame = copyFrame(el), frame.width > 0, frame.height > 0 {
@@ -1979,6 +2120,122 @@ func tryAutoContinue(window: AXUIElement, scan: WindowScan, pid: Int32, sessionK
     return false
 }
 
+// 手机远程指令触发 [管理] Tab 客户端重连上线状态
+var lastHandledReconnectSig: [String: String] = [:]
+var reconnectAttempts: [String: Date] = [:]
+var seenBootReconnectBaseline: [String: String] = [:]
+var pendingRemoteReconnectConvIds: Set<String> = []
+var lastRemoteReconnectInspect: [String: Date] = [:]
+var remoteReconnectUnloadedRetry: [String: Int] = [:]
+
+@discardableResult
+func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessionKey: String, sidebarId: String?, tag: String) -> Bool {
+    _ = pid
+    guard remoteReconnectEnabled,
+          !scan.isStreaming,
+          scan.allowButtons.isEmpty,
+          !scan.hasDenyError,
+          !diagTailer.quotaMonitor.limited else { return false }
+
+    let liveWinTitle = str(window, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard isRemoteReconnectAllowedTitle(sessionKey),
+          (liveWinTitle.isEmpty || isRemoteReconnectAllowedTitle(liveWinTitle)) else { return false }
+
+    let normalizedUserText = scan.latestUserText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !normalizedUserText.isEmpty else { return false }
+
+    let resolvedSid = sidebarId ?? metaObserver.titleKeyToSidebarId[sessionKey]
+    let knownMsgIdx = resolvedSid.flatMap { metaObserver.latestMsgIdxBySidebarId[$0] } ?? -1
+    let bootMaxIdx = resolvedSid.flatMap { metaObserver.bootMaxMsgIdxBySidebarId[$0] }
+    let sig = "\(scan.latestUserIdent)|\(normalizedUserText)|\(knownMsgIdx)"
+
+    // 无 store 映射时，记录进程启动后首次看到的用户消息文本作为基线，避免重启回放历史消息
+    let isFirstUnmappedSight = (bootMaxIdx == nil && knownMsgIdx == -1 && seenBootReconnectBaseline[sessionKey] == nil)
+    if isFirstUnmappedSight {
+        seenBootReconnectBaseline[sessionKey] = normalizedUserText
+        lastHandledReconnectSig[sessionKey] = sig
+        return false
+    }
+    if seenBootReconnectBaseline[sessionKey] == nil {
+        seenBootReconnectBaseline[sessionKey] = normalizedUserText
+    }
+
+    // 启动历史基线保护：若该会话在启动前已有历史消息且尚未产生新消息，记录基线不触发
+    if let bootIdx = bootMaxIdx, knownMsgIdx <= bootIdx {
+        if lastHandledReconnectSig[sessionKey] != sig {
+            lastHandledReconnectSig[sessionKey] = sig
+        }
+        return false
+    }
+
+    guard let trigger = matchRemoteReconnectTrigger(latestUserText: normalizedUserText, latestUserIdent: scan.latestUserIdent) else {
+        return false
+    }
+
+    if lastHandledReconnectSig[sessionKey] == sig {
+        return false
+    }
+
+    let now = Date()
+    if let lastAt = reconnectAttempts[sessionKey], now.timeIntervalSince(lastAt) < TimeInterval(remoteReconnectCooldownSec) {
+        return false
+    }
+
+    guard let inputEl = scan.composerInput, isAttributeSettable(inputEl, "AXValue") else {
+        return false
+    }
+    let curVal = str(inputEl, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+    let placeholder = str(inputEl, "AXPlaceholderValue").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !curVal.isEmpty && curVal != placeholder {
+        let lastLog = lastDraftSkipLog[sessionKey] ?? .distantPast
+        if now.timeIntervalSince(lastLog) >= 30.0 {
+            lastDraftSkipLog[sessionKey] = now
+            log("RECONNECT 跳过 [\(sessionKey.prefix(50))]：输入框非空（避免覆盖用户输入）")
+        }
+        return false
+    }
+
+    let sendText = remoteReconnectText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !sendText.isEmpty else { return false }
+
+    let setErr = AXUIElementSetAttributeValue(inputEl, "AXValue" as CFString, sendText as CFTypeRef)
+    if setErr == .success {
+        Thread.sleep(forTimeInterval: 0.15)
+        let afterVal = str(inputEl, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+        if afterVal == sendText {
+            var sendBtn: AXUIElement? = nil
+            let pollDelays: [TimeInterval] = [0.0, 0.20, 0.30]
+            for delay in pollDelays {
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                if let btn = findEnabledSendButton(in: window) {
+                    sendBtn = btn
+                    break
+                }
+            }
+            if sendBtn == nil, let sb = scan.sendButton, isElementEnabled(sb) {
+                sendBtn = sb
+            }
+            if let sendBtn = sendBtn {
+                let pressErr = AXUIElementPerformAction(sendBtn, "AXPress" as CFString)
+                Thread.sleep(forTimeInterval: 0.40)
+                let postSendVal = str(inputEl, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+                let startedStreaming = isStopButtonPresent(in: window)
+                let delivered = (postSendVal.isEmpty || postSendVal != sendText || startedStreaming) && postSendVal != sendText
+                if delivered {
+                    lastHandledReconnectSig[sessionKey] = sig
+                    reconnectAttempts[sessionKey] = Date()
+                    seenBootReconnectBaseline[sessionKey] = normalizedUserText
+                    log("RECONNECT[发消息][\(tag)] [\(sessionKey.prefix(50))] trigger=\(trigger) text=[\(sendText)] -> ok")
+                    return true
+                }
+                log("RECONNECT 提交未生效[\(tag)] [\(sessionKey.prefix(50))] pressErr=\(pressErr.rawValue) postVal=[\(postSendVal.prefix(40))] streaming=\(startedStreaming)")
+            }
+        }
+        _ = AXUIElementSetAttributeValue(inputEl, "AXValue" as CFString, "" as CFTypeRef)
+    }
+    return false
+}
+
 // 离线自检：模拟 diagnostic 日志中的额度心跳，验证「限额→恢复」判定与防抖，无需等待真实限额。
 func runQuotaSelfTest() -> Bool {
     var failures: [String] = []
@@ -2056,6 +2313,22 @@ func runQuotaSelfTest() -> Bool {
         check(!isAutoTagAllowedTitle("[已完成][Auto][EndlessInvok]素材工坊B"), "G4 非进行中不匹配")
         check(!isAutoTagAllowedTitle("[进行中][BitDance]R44B 常规任务"), "G5 无 [Auto] 不匹配")
         check(isSidebarInProgress("[进行中][Auto][X]abc, In progress"), "G6 进行中后缀判定")
+    }
+    do {  // H. 手机远程重连 [管理] Tab 判定
+        check(isRemoteReconnectAllowedTitle("[管理] BitDance"), "H1 [管理] BitDance 匹配")
+        check(isRemoteReconnectAllowedTitle("“[管理] 键匠App”，未读"), "H2 带未读后缀 [管理] 会话匹配")
+        check(isRemoteReconnectAllowedTitle("[管理][TypewriterKeyboard]总控"), "H3 [管理][项目]总控 匹配")
+        check(!isRemoteReconnectAllowedTitle("[进行中][BitDance]R44B 常规任务"), "H4 [进行中] 会话不走重连通道")
+        check(!isAutoContinueAllowedTitle("[管理] BitDance"), "H5 [管理] 会话绝不走自动续命通道")
+        check(matchRemoteReconnectTrigger(latestUserText: "客户端重新连接上线", latestUserIdent: "userMessage.1") != nil, "H6 客户端重新连接上线 命中")
+        check(matchRemoteReconnectTrigger(latestUserText: "重连上线", latestUserIdent: "userMessage.2") != nil, "H7 重连上线 命中")
+        check(matchRemoteReconnectTrigger(latestUserText: "请先连上本机", latestUserIdent: "userMessage.3") != nil, "H8 请先连上本机 命中")
+        check(matchRemoteReconnectTrigger(latestUserText: "连接上了", latestUserIdent: "userMessage.4") == nil, "H9 自身回复 连接上了 不触发")
+        check(matchRemoteReconnectTrigger(latestUserText: "现在连上了", latestUserIdent: "userMessage.5") == nil, "H10 现在连上了 不触发")
+        let longMsg = String(repeating: "这是一段很长的背景说明文字", count: 12) + "重连上线"
+        check(longMsg.count > 120 && matchRemoteReconnectTrigger(latestUserText: longMsg, latestUserIdent: "userMessage.6") == nil, "H11 超长文本(>120字)不触发")
+        let metaMsg = "如果我发一个消息要求客户端重新连接上线，这个需要Gemini allow检测到这个关键字"
+        check(matchRemoteReconnectTrigger(latestUserText: metaMsg, latestUserIdent: "userMessage.7") == nil, "H12 元讨论文本不触发")
     }
 
     if failures.isEmpty {
@@ -2200,12 +2473,13 @@ func dumpBottomRows(in window: AXUIElement, maxRows: Int = 3) {
 
 func formatScanSummary(_ w: AXUIElement, _ scan: WindowScan) -> String {
     let wt = str(w, "AXTitle").replacingOccurrences(of: "\n", with: " ")
-    return "📊 title=[\(wt.prefix(50))] visited=\(scan.visited) visibleRows=\(scan.usedVisibleRows) timedOut=\(scan.timedOut) isStreaming=\(scan.isStreaming) remoteSync=\(scan.isRemoteSynced) scrollBtn=\(scan.scrollToBottomButton != nil) rowsChecked=\(scan.rowsChecked) textRowsChecked=\(scan.textRowsChecked) invalidRows=\(scan.invalidRowsHit) error=\(scan.errorReason ?? "none") deny=\(scan.hasDenyError) input=\(scan.composerInput != nil) send=\(scan.sendButton != nil) retry=\(scan.retryButton != nil) sample=[\(scan.latestTextSample)]"
+    let lu = scan.latestUserText.replacingOccurrences(of: "\n", with: " ")
+    return "📊 title=[\(wt.prefix(50))] visited=\(scan.visited) visibleRows=\(scan.usedVisibleRows) timedOut=\(scan.timedOut) isStreaming=\(scan.isStreaming) remoteSync=\(scan.isRemoteSynced) scrollBtn=\(scan.scrollToBottomButton != nil) rowsChecked=\(scan.rowsChecked) textRowsChecked=\(scan.textRowsChecked) invalidRows=\(scan.invalidRowsHit) error=\(scan.errorReason ?? "none") deny=\(scan.hasDenyError) input=\(scan.composerInput != nil) send=\(scan.sendButton != nil) retry=\(scan.retryButton != nil) latestUser=[\(lu.prefix(40))] sample=[\(scan.latestTextSample)]"
 }
 
 let metaObserver = ChatStoreMetaObserver()
 let diagTailer = DiagnosticLogTailer()
-if robinEventsEnabled {
+if robinEventsEnabled || remoteReconnectEnabled {
     _ = metaObserver.refreshIfNeeded(seedOnly: true)
 }
 if robinEventsEnabled || limitResumeEnabled {
@@ -2366,7 +2640,7 @@ func rescanAfterSwitch(
             if allowEarlyContinue && passIdx >= 1 && lr.errorReason != nil && !lr.isStreaming && !lr.hasDenyError {
                 return (lastWin, lr, false)
             }
-            if stopOnContentLoaded && lr.composerInput != nil && (lr.errorReason != nil || lr.isStreaming || lr.hasDenyError || lr.textRowsChecked > 0) {
+            if stopOnContentLoaded && lr.composerInput != nil && (lr.errorReason != nil || lr.isStreaming || lr.hasDenyError || lr.textRowsChecked > 0 || !lr.latestUserText.isEmpty) {
                 return (lastWin, lr, false)
             }
         }
@@ -2377,7 +2651,7 @@ func rescanAfterSwitch(
 var lastSweepTime: Date = .distantPast
 let minSweepGapSec: TimeInterval = 2.0
 
-log("START targets=\(targetBundleIds.joined(separator: ",")) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms autoContinue=\(autoContinueEnabled ? 1 : 0)(text=\(autoContinueText),prefix=\(autoContinueTitlePrefixRaw.isEmpty ? "*" : autoContinueTitlePrefixRaw),cd=\(autoContinueCooldownSec)s,max=\(autoContinueMaxRetries),sweepTop=\(autoContinueSweepTopN)/\(autoContinueSweepCooldownSec)s,diag=\(autoContinueDiagWatchEnabled ? 1 : 0),struct=\(autoContinueStructuralEnabled ? 1 : 0)) limitResume=\(limitResumeEnabled ? 1 : 0)(prefix=\(limitResumeTitlePrefixRaw.isEmpty ? "-" : limitResumeTitlePrefixRaw),max=\(limitResumeMaxPerSession),gap=\(limitResumeGapSec)s,win=\(limitResumeWindowMin)m,probe=\(limitResumeProbeSec)s) autoTag=\(autoTagContinueEnabled ? 1 : 0)(prefix=\(autoTagTitlePrefixRaw),tag=\(autoTagNeedleRaw),settle=\(autoTagSettleSec)s,cd=\(autoTagCooldownSec)s,max=\(autoTagMaxRetries))")
+log("START targets=\(targetBundleIds.joined(separator: ",")) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms autoContinue=\(autoContinueEnabled ? 1 : 0)(text=\(autoContinueText),prefix=\(autoContinueTitlePrefixRaw.isEmpty ? "*" : autoContinueTitlePrefixRaw),cd=\(autoContinueCooldownSec)s,max=\(autoContinueMaxRetries),sweepTop=\(autoContinueSweepTopN)/\(autoContinueSweepCooldownSec)s,diag=\(autoContinueDiagWatchEnabled ? 1 : 0),struct=\(autoContinueStructuralEnabled ? 1 : 0)) limitResume=\(limitResumeEnabled ? 1 : 0)(prefix=\(limitResumeTitlePrefixRaw.isEmpty ? "-" : limitResumeTitlePrefixRaw),max=\(limitResumeMaxPerSession),gap=\(limitResumeGapSec)s,win=\(limitResumeWindowMin)m,probe=\(limitResumeProbeSec)s) autoTag=\(autoTagContinueEnabled ? 1 : 0)(prefix=\(autoTagTitlePrefixRaw),tag=\(autoTagNeedleRaw),settle=\(autoTagSettleSec)s,cd=\(autoTagCooldownSec)s,max=\(autoTagMaxRetries)) remoteReconnect=\(remoteReconnectEnabled ? 1 : 0)(prefix=\(remoteReconnectTitlePrefixRaw),text=\(remoteReconnectText),cd=\(remoteReconnectCooldownSec)s,sweep=\(remoteReconnectSweepSec)s)")
 var ticks = 0
 var paused = false
 var scanTimeSum: TimeInterval = 0
@@ -2393,7 +2667,15 @@ while true {
     if paused { log("RESUME：STOP 文件已删除"); paused = false }
     autoreleasepool {
         let loopNow = Date()
-        let metaTriggers: Set<String> = robinEventsEnabled ? metaObserver.refreshIfNeeded(now: loopNow) : []
+        let metaTriggers: Set<String> = (robinEventsEnabled || remoteReconnectEnabled) ? metaObserver.refreshIfNeeded(now: loopNow) : []
+        let remoteActivityIds = metaObserver.takeRemoteActivityConvIds()
+        if remoteReconnectEnabled {
+            for cid in remoteActivityIds {
+                pendingRemoteReconnectConvIds.insert(cid)
+                lastRemoteReconnectInspect.removeValue(forKey: cid)
+                remoteReconnectUnloadedRetry.removeValue(forKey: cid)
+            }
+        }
         let diagTriggers = diagTailer.poll(metaObserver: metaObserver, now: loopNow)
         for cid in metaTriggers.union(diagTriggers) {
             pendingIdleWatchConvIds.insert(cid)
@@ -2445,9 +2727,13 @@ while true {
                 let periodicTextScan = (ticks % 5 == 0)
                     && ((autoContinueEnabled && isAutoContinueAllowedTitle(winTitlePre))
                         || (limitResumeEnabled && isLimitResumeAllowedTitle(winTitlePre))
-                        || (autoTagContinueEnabled && isAutoTagAllowedTitle(winTitlePre)))
+                        || (autoTagContinueEnabled && isAutoTagAllowedTitle(winTitlePre))
+                        || (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(winTitlePre)))
                 let resumeTextScan = limitResumeEnabled && limitResumePending && isLimitResumeAllowedTitle(winTitlePre)
-                let checkCurrentErrorText = periodicTextScan || resumeTextScan
+                let reconnectActivityNow = remoteReconnectEnabled
+                    && isRemoteReconnectAllowedTitle(winTitlePre)
+                    && (curSidPre.map { pendingRemoteReconnectConvIds.contains($0) } ?? false)
+                let checkCurrentErrorText = periodicTextScan || resumeTextScan || reconnectActivityNow
                 let tScan0 = Date()
                 let scan = scanWindow(w, collectFlags: true, watchedPrevInProgress: pendingIdleWatchConvIds, isRemoteSynced: isCurRemote, checkErrorText: checkCurrentErrorText)
                 if scan.isSettingsWindow { continue }
@@ -2473,6 +2759,10 @@ while true {
                 if scan.usedVisibleRows || !scan.inProgressConvIds.isEmpty {
                     let newlyIdle = previousInProgressConvIds.subtracting(scan.inProgressConvIds)
                     for cid in newlyIdle {
+                        if remoteReconnectEnabled {
+                            pendingRemoteReconnectConvIds.insert(cid)
+                            lastRemoteReconnectInspect.removeValue(forKey: cid)
+                        }
                         if let lastInsp = inspectedIdleConv[cid], now.timeIntervalSince(lastInsp) < idleInspectCooldownSec {
                             continue
                         }
@@ -2482,6 +2772,7 @@ while true {
                         inspectedIdleConv.removeValue(forKey: cid)
                         unloadedRetryCount.removeValue(forKey: cid)
                         pendingIdleWatchConvIds.remove(cid)
+                        pendingRemoteReconnectConvIds.remove(cid)
                     }
                     previousInProgressConvIds = scan.inProgressConvIds
                 }
@@ -2489,6 +2780,7 @@ while true {
                 let winTitle = str(w, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
                 let normTitle = normalizeSessionKey(winTitle)
                 let curKey = normTitle.isEmpty ? "window:\(pid)" : normTitle
+                let curSid = normTitle.isEmpty ? nil : metaObserver.titleKeyToSidebarId[normTitle]
 
                 if checkCurrentErrorText { noteLimitStall(scan, key: curKey) }
 
@@ -2499,13 +2791,23 @@ while true {
                     continue
                 }
 
-                // 1.5) 当前会话无允许按钮：先查断连/报错，再查 [Auto] 标签空闲自动恢复。
+                // 1.5) 当前会话无允许按钮：先查手机远程重连 [管理] Tab，再查断连/报错与 [Auto] 标签空闲自动恢复。
                 if scan.isStreaming {
                     autoTagIdleSince.removeValue(forKey: curKey)
                     if let att = continueAttempts[curKey], Date().timeIntervalSince(att.lastTime) > 120 {
                         continueAttempts.removeValue(forKey: curKey)
                     }
                 } else {
+                    if checkCurrentErrorText, remoteReconnectEnabled, isRemoteReconnectAllowedTitle(curKey),
+                       !scan.hasDenyError, !diagTailer.quotaMonitor.limited, !hasUserDraft(scan) {
+                        if let sid = curSid {
+                            pendingRemoteReconnectConvIds.remove(sid)
+                            lastRemoteReconnectInspect[sid] = now
+                        }
+                        if tryRemoteReconnect(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: curSid, tag: "当前") {
+                            continue
+                        }
+                    }
                     if checkCurrentErrorText && scan.errorReason == nil {
                         if let att = continueAttempts[curKey], Date().timeIntervalSince(att.lastTime) > 120 {
                             continueAttempts.removeValue(forKey: curKey)
@@ -2522,6 +2824,91 @@ while true {
                            tryAutoContinue(window: w, scan: scan, pid: pid, sessionKey: curKey, tag: "当前", mode: .autoTag) {
                             continue
                         }
+                    }
+                }
+
+                // 1.8) 后台侧边栏 [管理] 会话远程重连巡检（独立于外部新建 Task 限额状态，严禁执行普通自动续命）。
+                if remoteReconnectEnabled, !diagTailer.quotaMonitor.limited, !hasUserDraft(scan) {
+                    var selectedReconnect: (prio: Int, oldest: Date, el: AXUIElement, cid: String, name: String, rk: String)? = nil
+                    for (el, cid, name, _) in scan.remoteReconnectSessions {
+                        let rk = normalizeSessionKey(name)
+                        guard !rk.isEmpty, rk != curKey else {
+                            pendingRemoteReconnectConvIds.remove(cid)
+                            continue
+                        }
+                        if let lastSent = reconnectAttempts[rk],
+                           now.timeIntervalSince(lastSent) < TimeInterval(remoteReconnectCooldownSec) {
+                            continue
+                        }
+                        let hasStoreActivity = pendingRemoteReconnectConvIds.contains(cid)
+                        let hasBadge = continueWatchBadges.contains(where: { name.contains($0) })
+                        let lastInsp = lastRemoteReconnectInspect[cid]
+                        let badgeEligible = hasBadge && (lastInsp.map { now.timeIntervalSince($0) >= 15.0 } ?? true)
+                        let sweepDue = lastInsp.map { now.timeIntervalSince($0) >= TimeInterval(remoteReconnectSweepSec) } ?? true
+
+                        let prio: Int?
+                        if hasStoreActivity {
+                            prio = 0
+                        } else if badgeEligible {
+                            prio = 1
+                        } else if sweepDue {
+                            prio = 2
+                        } else {
+                            prio = nil
+                        }
+                        guard let p = prio else { continue }
+                        let ts = lastInsp ?? .distantPast
+                        if let cur = selectedReconnect {
+                            if p < cur.prio || (p == cur.prio && ts < cur.oldest) {
+                                selectedReconnect = (p, ts, el, cid, name, rk)
+                            }
+                        } else {
+                            selectedReconnect = (p, ts, el, cid, name, rk)
+                        }
+                    }
+
+                    if let target = selectedReconnect {
+                        log("RECONNECT 巡检 [\(target.name.prefix(50))] prio=\(target.prio)")
+                        let rjr = AXUIElementPerformAction(target.el, "AXPress" as CFString)
+                        log("  巡检 AXPress -> \(rjr == .success ? "ok" : "err(\(rjr.rawValue))")")
+                        let (recWin, recRescan, recHitAllow) = rescanAfterSwitch(
+                            ax: ax,
+                            fallbackWindow: w,
+                            pid: pid,
+                            tag: "重连巡检",
+                            delaysMs: [max(switchWaitMs, 450), 650, 950, 1200],
+                            deadline: Date().addingTimeInterval(4.5),
+                            isRemoteSynced: metaObserver.remoteSyncedSidebarIds.contains(target.cid),
+                            allowEarlyContinue: false,
+                            stopOnContentLoaded: true
+                        )
+                        var loadedRec = recHitAllow
+                        if !recHitAllow, let wr = recRescan, let ww = recWin {
+                            loadedRec = (wr.composerInput != nil && (wr.textRowsChecked > 0 || !wr.latestUserText.isEmpty)) || wr.isStreaming || wr.hasDenyError
+                            let wt = str(ww, "AXTitle").replacingOccurrences(of: "\n", with: " ")
+                            log("  重连巡检结果 [\(wt.prefix(40))] streaming=\(wr.isStreaming) deny=\(wr.hasDenyError) latestUser=[\(wr.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] input=\(wr.composerInput != nil)")
+                            if !wr.isStreaming && !wr.hasDenyError && !diagTailer.quotaMonitor.limited {
+                                _ = tryRemoteReconnect(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后")
+                            }
+                        } else if !recHitAllow {
+                            log("  重连巡检结果 [\(target.name.prefix(40))] rescan=nil")
+                        }
+                        pendingRemoteReconnectConvIds.remove(target.cid)
+                        if loadedRec {
+                            remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
+                            lastRemoteReconnectInspect[target.cid] = Date()
+                        } else {
+                            let nextUnloaded = (remoteReconnectUnloadedRetry[target.cid] ?? 0) + 1
+                            remoteReconnectUnloadedRetry[target.cid] = nextUnloaded
+                            if nextUnloaded >= 3 {
+                                remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
+                                lastRemoteReconnectInspect[target.cid] = Date()
+                            } else {
+                                let retryOffset = max(0, TimeInterval(remoteReconnectSweepSec) - 15.0)
+                                lastRemoteReconnectInspect[target.cid] = Date().addingTimeInterval(-retryOffset)
+                            }
+                        }
+                        continue
                     }
                 }
 

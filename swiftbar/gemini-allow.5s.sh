@@ -79,11 +79,14 @@ fi
 TODAY=$(/bin/date -u +%Y-%m-%d)
 COUNT=0
 CONTINUE_COUNT=0
+RECONNECT_COUNT=0
 if [ -f "$LOG" ]; then
     COUNT=$(/usr/bin/grep -c "^$TODAY.*PRESS" "$LOG" 2>/dev/null)
     [ -n "$COUNT" ] || COUNT=0
     CONTINUE_COUNT=$(/usr/bin/grep -c "^$TODAY.*CONTINUE\[" "$LOG" 2>/dev/null)
     [ -n "$CONTINUE_COUNT" ] || CONTINUE_COUNT=0
+    RECONNECT_COUNT=$(/usr/bin/grep -c "^$TODAY.*RECONNECT\[" "$LOG" 2>/dev/null)
+    [ -n "$RECONNECT_COUNT" ] || RECONNECT_COUNT=0
 fi
 
 # 限额(5h limit)状态与限额恢复续命统计（需 AUTO_RESUME_AFTER_LIMIT=1）
@@ -287,6 +290,7 @@ else
 fi
 printf '今日已自动点 %s 次 | size=11\n' "$COUNT"
 printf '今日已自动续命 %s 次 | size=11\n' "$CONTINUE_COUNT"
+printf '今日远程重连上线 %s 次 | size=11\n' "$RECONNECT_COUNT"
 if [ "$LIMITED" = 1 ]; then
     printf '额度限额中：恢复后将自动续命 [进行中] 会话 | size=11 color=orange\n'
 fi
