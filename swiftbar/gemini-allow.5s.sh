@@ -378,9 +378,9 @@ printf -- '---\n'
 CRASH_RAW_COUNT=$(/usr/bin/find /tmp/ios-crash-bridge/latest/raw -maxdepth 1 -name '*.ips' 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')
 [ -n "$CRASH_RAW_COUNT" ] || CRASH_RAW_COUNT=0
 printf 'iOS 真机崩溃桥接（原始 .ips: %s） | size=12 color=cyan\n' "$CRASH_RAW_COUNT"
-printf '--立即拉取 iPhone 崩溃日志 | bash="%s" param1=ios-crash-pull terminal=false refresh=true\n' "$SELF"
-printf '--打开最新崩溃摘要 (summary.md) | bash="%s" param1=ios-crash-summary terminal=false refresh=false\n' "$SELF"
-printf '--查看崩溃桥接日志 | bash="%s" param1=ios-crash-log terminal=false refresh=false\n' "$SELF"
+printf -- '--立即拉取 iPhone 崩溃日志 | bash="%s" param1=ios-crash-pull terminal=false refresh=true\n' "$SELF"
+printf -- '--打开最新崩溃摘要 (summary.md) | bash="%s" param1=ios-crash-summary terminal=false refresh=false\n' "$SELF"
+printf -- '--查看崩溃桥接日志 | bash="%s" param1=ios-crash-log terminal=false refresh=false\n' "$SELF"
 printf -- '---\n'
 if [ "$WAITING" = 1 ]; then
     printf '打开辅助功能设置 | bash="%s" param1=accessibility terminal=false refresh=false\n' "$SELF"
