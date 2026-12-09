@@ -33,18 +33,24 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 ```text
 gemini-allow/
 ├── config/
-│   └── gemini-allow.conf.example    # 配置文件模板 (~/.gemini-allow.conf)
+│   └── gemini-allow.conf.example         # 配置文件模板 (~/.gemini-allow.conf)
 ├── launchagent/
 │   └── local.gemini-allow.plist.template # LaunchAgent 描述模板
 ├── scripts/
-│   ├── build.sh                     # 编译并签名 Swift 源码
-│   ├── install.sh                   # 一键安装部署服务与插件
-│   ├── setup-cert.sh                # 本地持久化自签名证书初始化
-│   └── uninstall.sh                 # 一键卸载清理
+│   ├── build.sh                          # 编译并签名 Swift 源码
+│   ├── install.sh                        # 一键安装 gemini-allow + gemini-task-dispatch
+│   ├── install-dispatch.sh               # 独立安装/迁移 dispatch（校验 cua-driver >= 0.73.7）
+│   ├── setup-cert.sh                     # 本地持久化自签名证书初始化
+│   └── uninstall.sh                      # 一键卸载清理
+├── skills/
+│   └── gemini-task-dispatch/             # Gemini Desktop + agy 双宿主纯后台派发套件
+│       ├── SKILL.md
+│       ├── references/gemini-ui-map.md
+│       └── scripts/gemini_dispatch_queue.py
 ├── sources/
-│   └── gemini-allow.swift           # 核心守护进程源码
+│   └── gemini-allow.swift                # 核心守护进程源码
 └── swiftbar/
-    └── gemini-allow.5s.sh           # SwiftBar 菜单栏状态监控插件
+    └── gemini-allow.5s.sh                # SwiftBar 菜单栏状态监控插件
 ```
 
 ---
@@ -57,17 +63,27 @@ git clone https://github.com/HibernalGlow/gemini-allow.git
 cd gemini-allow
 ```
 
-### 2. 执行一键安装
+### 2. 前置依赖
+- **macOS 辅助功能权限**（`gemini-allow` 首次安装需授权一次）
+- **`cua-driver >= 0.73.7`**（`gemini-task-dispatch` 固定依赖，用于 `agent_display` / `set_value` / `invoke_menu` 纯后台派发）
+
+### 3. 执行一键安装
 ```bash
+# 完整安装 gemini-allow + gemini-task-dispatch（双宿主兼容）
 ./scripts/install.sh
+
+# 按需单独安装：
+./scripts/install.sh --allow-only
+./scripts/install.sh --dispatch-only
 ```
 
 脚本将自动完成：
 1. 生成专属代码签名证书并导入钥匙串。
 2. 编译并使用固定标识符签名 `gemini-allow` 二进制至 `~/.local/bin/gemini-allow`。
 3. 初始化配置文件 `~/.gemini-allow.conf`。
-4. 注册并启动 LaunchAgent 守护进程（开机自启、奔溃自动拉起）。
+4. 注册并启动 `local.gemini-allow` LaunchAgent 守护进程（开机自启、崩溃自动拉起）。
 5. 自动检测并挂载 SwiftBar 菜单栏插件。
+6. 迁移并安装 `gemini-task-dispatch` 至 `~/.local/share/gemini-task-dispatch` 与 `~/.local/state/gemini-dispatch`（建立 `~/.gemini/...` 反向软链兼容 `agy`，校验 `cua-driver >= 0.73.7`，并启动 `local.gemini-dispatch-queue` LaunchAgent）。
 
 ### 3. 授予系统辅助功能权限（仅首次需操作）
 安装脚本会自动拉起 macOS「系统设置 > 隐私与安全性 > 辅助功能」面板：

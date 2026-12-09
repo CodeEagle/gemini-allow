@@ -1,9 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# install.sh: 一键安装部署 gemini-allow 服务与 SwiftBar 插件
+# install.sh: 一键安装部署 gemini-allow 服务、SwiftBar 插件与 gemini-task-dispatch (双宿主版)
+# 用法:
+#   ./scripts/install.sh                # 完整安装 gemini-allow + gemini-task-dispatch
+#   ./scripts/install.sh --allow-only   # 仅安装 gemini-allow
+#   ./scripts/install.sh --dispatch-only # 仅安装 gemini-task-dispatch
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODE="all"
+for arg in "$@"; do
+    case "$arg" in
+        --allow-only) MODE="allow" ;;
+        --dispatch-only) MODE="dispatch" ;;
+        *)
+            echo "未知参数: $arg"
+            echo "用法: $0 [--allow-only | --dispatch-only]"
+            exit 1
+            ;;
+    esac
+done
+
+if [ "$MODE" = "dispatch" ]; then
+    exec "$ROOT_DIR/scripts/install-dispatch.sh"
+fi
+
 BIN_DIR="$HOME/.local/bin"
 BIN_PATH="$BIN_DIR/gemini-allow"
 CONF_FILE="$HOME/.gemini-allow.conf"
@@ -13,10 +34,10 @@ LOG_DIR="$HOME/Library/Logs"
 LABEL="local.gemini-allow"
 UID_NUM="$(id -u)"
 
-echo "=== [1/5] 编译并签名 gemini-allow 二进制 ==="
+echo "=== [1/6] 编译并签名 gemini-allow 二进制 ==="
 "$ROOT_DIR/scripts/build.sh" "$BIN_DIR"
 
-echo "=== [2/5] 初始化配置文件 ==="
+echo "=== [2/6] 初始化配置文件 ==="
 if [ ! -f "$CONF_FILE" ]; then
     cp "$ROOT_DIR/config/gemini-allow.conf.example" "$CONF_FILE"
     echo "已生成默认配置文件: $CONF_FILE"
@@ -24,7 +45,7 @@ else
     echo "配置文件已存在，保持原样: $CONF_FILE"
 fi
 
-echo "=== [3/5] 安装 LaunchAgent 服务 ==="
+echo "=== [3/6] 安装 LaunchAgent 服务 ==="
 mkdir -p "$LAUNCH_AGENTS_DIR" "$LOG_DIR"
 sed -e "s|__BIN_PATH__|$BIN_PATH|g" \
     -e "s|__LOG_DIR__|$LOG_DIR|g" \
@@ -37,7 +58,7 @@ launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH"
 launchctl kickstart -k "gui/$UID_NUM/$LABEL"
 echo "已启动后台守护进程 (launchd 服务: $LABEL)"
 
-echo "=== [4/5] 检查 SwiftBar 插件集成 ==="
+echo "=== [4/6] 检查 SwiftBar 插件集成 ==="
 SWIFTBAR_DIRS=(
     "$HOME/.config/swiftbar"
     "$HOME/Library/Application Support/SwiftBar/Plugins"
@@ -56,31 +77,35 @@ if [ "$SWIFTBAR_INSTALLED" -eq 0 ]; then
     echo "未检测到已存在的 SwiftBar 插件目录。如果使用 SwiftBar，可手动链接 swiftbar/gemini-allow.5s.sh 到插件目录。"
 fi
 
-echo "=== [5/5] 检查 macOS 辅助功能 (Accessibility) 权限 ==="
-# 快速探测权限
+echo "=== [5/6] 检查 macOS 辅助功能 (Accessibility) 权限 ==="
 IS_TRUSTED=$(swift -e 'import Cocoa; print(AXIsProcessTrusted())' 2>/dev/null || echo "false")
+echo "当前 AXIsProcessTrusted(): $IS_TRUSTED"
+
+if [ "$MODE" = "all" ] && [ -x "$ROOT_DIR/scripts/install-dispatch.sh" ]; then
+    echo "=== [6/6] 安装 gemini-task-dispatch (Gemini Desktop + agy 双宿主) ==="
+    "$ROOT_DIR/scripts/install-dispatch.sh"
+fi
 
 echo ""
 echo "================================================================="
-echo "  gemini-allow 安装完成！"
+echo "  gemini-allow + gemini-task-dispatch 安装完成！"
 echo "================================================================="
-echo "  • 二进制文件: $BIN_PATH"
-echo "  • 配置文件:   $CONF_FILE"
-echo "  • 运行日志:   $LOG_DIR/gemini-allow.log"
-echo "  • 服务状态:   launchctl list | grep $LABEL"
-echo "  • 暂停监控:   touch ~/.gemini-allow.STOP"
-echo "  • 恢复监控:   rm ~/.gemini-allow.STOP"
+echo "  • 二进制文件:   $BIN_PATH"
+echo "  • 配置文件:     $CONF_FILE"
+echo "  • 运行日志:     $LOG_DIR/gemini-allow.log"
+echo "  • 服务状态:     launchctl list | grep -E 'local\.gemini-allow|local\.gemini-dispatch-queue'"
+echo "  • 暂停监控:     touch ~/.gemini-allow.STOP"
+echo "  • 恢复监控:     rm ~/.gemini-allow.STOP"
 echo "================================================================="
 echo ""
 
-echo "⚠️  【关键步骤】macOS 辅助功能授权（仅需一次，后续升级永不掉）："
-echo "1. 正在为您打开「系统设置 > 隐私与安全性 > 辅助功能」..."
-open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility" || true
-echo "2. 在列表中找到并勾选 'gemini-allow'。"
-echo "   若列表中未出现，请点击下方 '+' 按钮，按 Shift+Command+G 输入："
-echo "   $BIN_PATH"
-echo "   选中并添加后，确保开关保持开启。"
-echo ""
-echo "由于采用了专有的持久化代码签名，后续对源码进行重新编译或更新时，"
-echo "系统授权将自动继承，无需重复进行上述勾选操作！"
-echo ""
+if [ "$IS_TRUSTED" != "true" ]; then
+    echo "⚠️  【关键步骤】macOS 辅助功能授权（仅需一次，后续升级永不掉）："
+    echo "1. 正在为您打开「系统设置 > 隐私与安全性 > 辅助功能」..."
+    open "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility" || true
+    echo "2. 在列表中找到并勾选 'gemini-allow'。"
+    echo "   若列表中未出现，请点击下方 '+' 按钮，按 Shift+Command+G 输入："
+    echo "   $BIN_PATH"
+    echo "   选中并添加后，确保开关保持开启。"
+    echo ""
+fi
