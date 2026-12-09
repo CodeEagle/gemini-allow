@@ -441,7 +441,7 @@ def _is_gemini_frontmost(session: str) -> bool:
 
 
 _MD_LINE_RE = re.compile(
-    r"^\s*[-*+~]?\s*\[(?P<idx>[^\]]+)\]\s+(?P<role>AX[A-Za-z0-9_]+|[A-Za-z0-9_]+)(?:\s+\((?P<label>.*?)\))?(?:\s+\[(?P<meta>.*)\])?\s*$"
+    r"^\s*[-*+~]?\s*(?:\[(?P<idx>[^\]]+)\]\s+)?(?P<role>AX[A-Za-z0-9_]+|[A-Za-z0-9_]+)(?:\s+\((?P<label>.*?)\))?(?:\s+\[(?P<meta>[^\]]*)\])?"
 )
 
 
@@ -454,6 +454,8 @@ def _parse_tree_markdown_elements(tree_markdown: str, snapshot_id: str = "") -> 
         idx_raw = (m.group("idx") or "").strip()
         role = (m.group("role") or "").strip()
         label = (m.group("label") or "").strip()
+        if len(label) >= 2 and label[0] == '"' and label[-1] == '"':
+            label = label[1:-1].strip()
         meta = (m.group("meta") or "").strip()
         ident = ""
         token = ""
@@ -1466,7 +1468,9 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
                 folder_btn, is_exact = _find_folder_menu_button(els)
 
     if folder_btn is None:
-        return False, f"folders_button_not_found; buttons={_format_observed_buttons(els)}"
+        observed = _format_observed_buttons(els)
+        extra = f"; els={len(els)} md={md[:160]!r}" if observed == "none" else ""
+        return False, f"folders_button_not_found; buttons={observed}{extra}"
 
     if folder_btn.get("enabled") is False:
         if is_exact:
@@ -2205,32 +2209,36 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
 
         target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title)
         if target_row is None:
-            # Scroll sidebar down in pure background up to 12 steps to find off-viewport conversations
-            for _ in range(12):
-                anchor_tok = next(
-                    (str(e["element_token"]) for e in sb_els if _el_ident(e).startswith("sidebar.conversation.") and e.get("element_token")),
-                    "",
-                )
-                scroll_args: dict[str, Any] = {
-                    "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                    "direction": "down",
-                    "amount": 8,
-                    "session": session,
-                }
-                if anchor_tok:
-                    scroll_args["element_token"] = anchor_tok
-                cua_call("scroll", scroll_args, timeout_s=8.0)
-                time.sleep(0.3)
-                ok_sb, sb_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
-                if not ok_sb:
-                    continue
-                target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title)
+            # Search UP first (recover if sidebar was scrolled down), then DOWN
+            for direction, steps, amount in (("up", 4, 15), ("down", 10, 8)):
+                for _ in range(steps):
+                    anchor_tok = next(
+                        (str(e["element_token"]) for e in sb_els if _el_ident(e).startswith("sidebar.conversation.") and e.get("element_token")),
+                        "",
+                    )
+                    scroll_args: dict[str, Any] = {
+                        "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                        "direction": direction,
+                        "amount": amount,
+                        "session": session,
+                    }
+                    if anchor_tok:
+                        scroll_args["element_token"] = anchor_tok
+                    cua_call("scroll", scroll_args, timeout_s=8.0)
+                    time.sleep(0.25)
+                    ok_sb, sb_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+                    if not ok_sb:
+                        continue
+                    target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title)
+                    if target_row is not None:
+                        break
                 if target_row is not None:
                     break
 
         if target_row is None:
+            sample_ids = [_el_ident(e).replace("sidebar.conversation.", "", 1) for e in sb_els if _el_ident(e).startswith("sidebar.conversation.")][:6]
             return 1, json.dumps(
-                {"status": "failed", "detail": f"sidebar conversation not found for target={conv_id or match_title!r}"},
+                {"status": "failed", "detail": f"sidebar conversation not found for target={conv_id or match_title!r} (sb_count={len(sb_els)}, sample={sample_ids})"},
                 ensure_ascii=False,
             )
 
