@@ -2072,57 +2072,89 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
         time.sleep(0.65)
         open_win = _find_open_panel()
     elif popup_win is not None:
-        # Click "+ Add new folder…" at the bottom of the layer-101 Folders NSMenu.
-        # macOS NSMenu popup bounds include ~75pt of drop-shadow padding on top/bottom, so the
-        # bottom "+ Add new folder…" row sits ~95pt above (pb.y + pb.height).
-        for attempt_idx, bottom_inset in enumerate((95.0, 108.0)):
+        # Click "+ Add new folder..." in the open layer-101 Folders popup.
+        # Note: cua-driver refuses delivery_mode="foreground" on layer-101 popups (foreground_unavailable),
+        # and requires a prior screenshot on the target window before coordinate clicks.
+        # Try pure-background clicks on cur_pop_wid / win_id first, then foreground click on win_id.
+        strategies = (
+            ("popup_bg", 95.0),
+            ("main_bg", 95.0),
+            ("main_fg", 95.0),
+            ("main_fg", 52.0),
+        )
+        for attempt_idx, (mode, bottom_inset) in enumerate(strategies):
             cur_pop = popup_win if attempt_idx == 0 else _reopen_folders_if_closed()
             if cur_pop is None:
+                debug_trace[f"try_{attempt_idx}_{mode}"] = {"reopen_failed": True}
                 break
+            cur_pop_wid = int(cur_pop["window_id"])
             pb = cur_pop.get("bounds") if isinstance(cur_pop.get("bounds"), dict) else cur_pop.get("frame") or {}
             pw = float(pb.get("width") or 505)
             ph = float(pb.get("height") or 692)
-            ok_lwm3, lwm3, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=8.0)
-            main_win_meta = next(
-                (w for w in ((lwm3.get("windows") or []) if ok_lwm3 else []) if isinstance(w, dict) and int(w.get("window_id") or -1) == win_id),
-                None,
-            )
-            mb = (main_win_meta.get("bounds") if isinstance((main_win_meta or {}).get("bounds"), dict) else (main_win_meta or {}).get("frame")) or {}
-            mw = float(mb.get("width") or 1553)
-            mh = float(mb.get("height") or 1323)
-            _, ss_data, _ = cua_call(
-                "get_window_state",
-                {
-                    "pid": pid,
-                    "window_id": win_id,
-                    "include_screenshot": True,
-                    "include_accessibility_tree": False,
+            if mode == "popup_bg":
+                ok_pss, pss_data, pss_err = cua_call(
+                    "get_window_state",
+                    {
+                        "pid": pid,
+                        "window_id": cur_pop_wid,
+                        "include_screenshot": True,
+                        "include_accessibility_tree": False,
+                        "session": session,
+                    },
+                    timeout_s=10.0,
+                )
+                img_w = float((pss_data or {}).get("screenshot_width") or pw)
+                img_h = float((pss_data or {}).get("screenshot_height") or ph)
+                tx = int(round((pw * 0.5) * (img_w / pw))) if pw > 0 else int(round(pw * 0.5))
+                ty = int(round(max(20.0, ph - bottom_inset) * (img_h / ph))) if ph > 0 else int(round(max(20.0, ph - bottom_inset)))
+                click_payload: dict[str, Any] = {
+                    "target": {"kind": "window", "pid": pid, "window_id": cur_pop_wid},
+                    "x": tx,
+                    "y": ty,
                     "session": session,
-                },
-                timeout_s=10.0,
-            )
-            img_w = float(ss_data.get("screenshot_width") or mw)
-            img_h = float(ss_data.get("screenshot_height") or mh)
-            rel_x = (float(pb.get("x") or 0) - float(mb.get("x") or 0)) + pw * 0.5
-            rel_y = min(mh - 8.0, (float(pb.get("y") or 0) - float(mb.get("y") or 0)) + max(20.0, ph - bottom_inset))
-            sx = int(round(rel_x * (img_w / mw))) if mw > 0 else int(round(rel_x))
-            sy = int(round(rel_y * (img_h / mh))) if mh > 0 else int(round(rel_y))
-            pop_click_ok, pop_click_data, pop_click_err = cua_call(
-                "click",
-                {
+                }
+            else:
+                ok_lwm3, lwm3, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=8.0)
+                main_win_meta = next(
+                    (w for w in ((lwm3.get("windows") or []) if ok_lwm3 else []) if isinstance(w, dict) and int(w.get("window_id") or -1) == win_id),
+                    None,
+                )
+                mb = (main_win_meta.get("bounds") if isinstance((main_win_meta or {}).get("bounds"), dict) else (main_win_meta or {}).get("frame")) or {}
+                mw = float(mb.get("width") or 1553)
+                mh = float(mb.get("height") or 1323)
+                ok_pss, pss_data, pss_err = cua_call(
+                    "get_window_state",
+                    {
+                        "pid": pid,
+                        "window_id": win_id,
+                        "include_screenshot": True,
+                        "include_accessibility_tree": False,
+                        "session": session,
+                    },
+                    timeout_s=10.0,
+                )
+                img_w = float((pss_data or {}).get("screenshot_width") or mw)
+                img_h = float((pss_data or {}).get("screenshot_height") or mh)
+                rel_x = (float(pb.get("x") or 0) - float(mb.get("x") or 0)) + pw * 0.5
+                rel_y = min(mh - 8.0, (float(pb.get("y") or 0) - float(mb.get("y") or 0)) + max(20.0, ph - bottom_inset))
+                tx = int(round(rel_x * (img_w / mw))) if mw > 0 else int(round(rel_x))
+                ty = int(round(rel_y * (img_h / mh))) if mh > 0 else int(round(rel_y))
+                click_payload = {
                     "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                    "x": sx,
-                    "y": sy,
-                    "delivery_mode": "foreground",
+                    "x": tx,
+                    "y": ty,
                     "session": session,
-                },
-                timeout_s=10.0,
-            )
-            debug_trace[f"try_{attempt_idx}"] = {
+                }
+                if mode == "main_fg":
+                    click_payload["delivery_mode"] = "foreground"
+            pop_click_ok, pop_click_data, pop_click_err = cua_call("click", click_payload, timeout_s=10.0)
+            debug_trace[f"try_{attempt_idx}_{mode}"] = {
                 "inset": bottom_inset,
-                "sxy": [sx, sy],
+                "pop_wid": cur_pop_wid,
+                "txy": [tx, ty],
+                "pss_ok": ok_pss,
                 "ok": pop_click_ok,
-                "err": pop_click_err,
+                "err": pop_click_err[:120],
             }
             time.sleep(0.75)
             open_win = _find_open_panel()
@@ -2164,6 +2196,25 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
         ok_lw, lw_data, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=8.0)
         cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=5.0)
         win_summary = [(w.get("window_id"), w.get("layer"), w.get("title"), w.get("is_on_screen")) for w in (lw_data.get("windows") or []) if isinstance(w, dict)]
+        if os.environ.get("GEMINI_QUEUE_DEBUG_STATE") == "1":
+            with contextlib.suppress(Exception):
+                ok_lwa, lwa_data, _ = cua_call("list_windows", {"session": session}, timeout_s=8.0)
+                ok_chk, chk_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=300)
+                write_json_atomic(
+                    state_dir_path() / "debug-nsopenpanel.json",
+                    {
+                        "t": time.time(),
+                        "folder_path": folder_path,
+                        "folder_btn": {"label": _el_label(folder_btn), "ident": _el_ident(folder_btn)},
+                        "popup_win": popup_win,
+                        "popup_debug": popup_debug,
+                        "debug_trace": debug_trace,
+                        "chip_attached_now": _folder_chip_attached(chk_els, folder_path) if ok_chk else None,
+                        "buttons_now": _format_observed_buttons(chk_els) if ok_chk else "",
+                        "pid_windows": lw_data.get("windows") if ok_lw else [],
+                        "all_windows_count": len(lwa_data.get("windows") or []) if ok_lwa else 0,
+                    },
+                )
         return False, f"NSOpenPanel window did not appear (pop_ok={pop_click_ok}, pop_err={pop_click_err[:80]!r}, wins={win_summary[:5]})"
     open_pid = int(open_win.get("pid") or pid)
     open_wid = int(open_win["window_id"])
