@@ -807,9 +807,7 @@ final class DiagnosticLogTailer {
 
         var triggered: Set<String> = []
         for line in lines where !line.isEmpty {
-            if limitResumeEnabled {
-                pendingQuotaEvents.append(contentsOf: quotaMonitor.consume(line: line, now: now))
-            }
+            pendingQuotaEvents.append(contentsOf: quotaMonitor.consume(line: line, now: now))
             guard robinEventsEnabled else { continue }
             if let ctxId = extractFirst(robinContextRegex, in: line) {
                 lastActiveRobinId = (ctxId, now)
@@ -1666,7 +1664,78 @@ var limitResumeSentThisEpoch = 0
 var lastLimitProbe: Date = Date()
 var limitResumeEmptyCount = 0
 
+var axQuotaLimitedUntil: Date = .distantPast
+var lastQuotaStateCheck: Date = .distantPast
+var cachedExternalQuotaPaused = false
+var lastQuotaPauseLog: Date = .distantPast
+
+func quotaStateFilePaths() -> [String] {
+    return [
+        home + "/.local/state/gemini-dispatch/gemini-quota-state.json",
+        home + "/.gemini/state/gemini-quota-state.json"
+    ]
+}
+
+func isExternalQuotaExhausted(now: Date = Date()) -> Bool {
+    if now.timeIntervalSince(lastQuotaStateCheck) < 2.0 {
+        return cachedExternalQuotaPaused
+    }
+    lastQuotaStateCheck = now
+    let ts = now.timeIntervalSince1970
+    for path in quotaStateFilePaths() {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+        let exhausted = (obj["exhausted"] as? Bool) ?? false
+        let until = (obj["cooldown_until"] as? Double) ?? Double((obj["cooldown_until"] as? Int) ?? 0)
+        if exhausted && until > ts {
+            cachedExternalQuotaPaused = true
+            return true
+        }
+    }
+    cachedExternalQuotaPaused = false
+    return false
+}
+
+func isQuotaPaused(now: Date = Date()) -> Bool {
+    return diagTailer.quotaMonitor.limited || now < axQuotaLimitedUntil || isExternalQuotaExhausted(now: now)
+}
+
+func logQuotaPauseThrottled(now: Date = Date()) {
+    if now.timeIntervalSince(lastQuotaPauseLog) >= 60.0 {
+        lastQuotaPauseLog = now
+        log("LIMIT_PAUSE 限额生效中，已暂停所有自动重试与巡检（等待限额解除）")
+    }
+}
+
 func syncDispatchQuotaState(exhausted: Bool, reason: String) {
+    let nowTs = Date().timeIntervalSince1970
+    let payload: [String: Any] = exhausted
+        ? [
+            "exhausted": true,
+            "source": "gemini_allow",
+            "reason": reason,
+            "marked_at": nowTs,
+            "cooldown_until": nowTs + 240.0 * 60.0
+        ]
+        : [
+            "exhausted": false,
+            "source": "gemini_allow",
+            "reason": reason,
+            "cleared_at": nowTs,
+            "cooldown_until": 0.0
+        ]
+    if let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]) {
+        for path in quotaStateFilePaths() {
+            let dir = (path as NSString).deletingLastPathComponent
+            if FileManager.default.fileExists(atPath: dir) {
+                try? jsonData.write(to: URL(fileURLWithPath: path), options: .atomic)
+                break
+            }
+        }
+    }
+    cachedExternalQuotaPaused = exhausted
+    lastQuotaStateCheck = Date()
+
     let guardPath = home + "/.local/bin/gemini-dispatch-guard"
     guard FileManager.default.isExecutableFile(atPath: guardPath) else { return }
     DispatchQueue.global(qos: .utility).async {
@@ -1701,9 +1770,17 @@ func startLimitResumeEpoch(probe: Bool) {
 }
 
 func noteLimitStall(_ scan: WindowScan, key: String) {
-    guard limitResumeEnabled, scan.denyIsQuota, isLimitResumeAllowedTitle(key) else { return }
+    guard scan.denyIsQuota else { return }
+    let now = Date()
+    let wasPaused = now < axQuotaLimitedUntil
+    axQuotaLimitedUntil = now.addingTimeInterval(300)
+    if !wasPaused {
+        log("LIMIT_PAUSE 检测到限额横幅 [\(key.prefix(50))]，暂停所有自动重试与巡检")
+        syncDispatchQuotaState(exhausted: true, reason: "gemini_allow: AX quota banner [\(key.prefix(40))]")
+    }
+    guard limitResumeEnabled, isLimitResumeAllowedTitle(key) else { return }
     if limitStalled[key] == nil {
-        limitStalled[key] = Date()
+        limitStalled[key] = now
         log("LIMIT 记录停滞会话 [\(key.prefix(50))]（限额横幅）")
     }
 }
@@ -2315,38 +2392,38 @@ while true {
     }
     if paused { log("RESUME：STOP 文件已删除"); paused = false }
     autoreleasepool {
-        if robinEventsEnabled || limitResumeEnabled {
-            let loopNow = Date()
-            let metaTriggers: Set<String> = robinEventsEnabled ? metaObserver.refreshIfNeeded(now: loopNow) : []
-            let diagTriggers = diagTailer.poll(metaObserver: metaObserver, now: loopNow)
-            for cid in metaTriggers.union(diagTriggers) {
-                pendingIdleWatchConvIds.insert(cid)
-                inspectedIdleConv.removeValue(forKey: cid)
-                unloadedRetryCount.removeValue(forKey: cid)
-            }
+        let loopNow = Date()
+        let metaTriggers: Set<String> = robinEventsEnabled ? metaObserver.refreshIfNeeded(now: loopNow) : []
+        let diagTriggers = diagTailer.poll(metaObserver: metaObserver, now: loopNow)
+        for cid in metaTriggers.union(diagTriggers) {
+            pendingIdleWatchConvIds.insert(cid)
+            inspectedIdleConv.removeValue(forKey: cid)
+            unloadedRetryCount.removeValue(forKey: cid)
         }
-        if limitResumeEnabled {
-            let nowLR = Date()
-            for ev in diagTailer.takeQuotaEvents() {
-                switch ev {
-                case .limited:
-                    log("LIMIT 检测到限额（over quota / modes disabled）")
-                    syncDispatchQuotaState(exhausted: true, reason: "gemini_allow: over quota / modes disabled")
-                case .recovered(let dur):
-                    log(String(format: "LIMIT 限额已恢复（持续约 %.0f 分钟）", dur / 60.0))
-                    syncDispatchQuotaState(exhausted: false, reason: String(format: "gemini_allow: recovered after %.0fm", dur / 60.0))
+        for ev in diagTailer.takeQuotaEvents() {
+            switch ev {
+            case .limited:
+                log("LIMIT_PAUSE 检测到限额（over quota / modes disabled），暂停所有自动重试与巡检")
+                syncDispatchQuotaState(exhausted: true, reason: "gemini_allow: over quota / modes disabled")
+            case .recovered(let dur):
+                axQuotaLimitedUntil = .distantPast
+                log(String(format: "LIMIT 限额已解除（持续约 %.0f 分钟），恢复自动重试与巡检", dur / 60.0))
+                syncDispatchQuotaState(exhausted: false, reason: String(format: "gemini_allow: recovered after %.0fm", dur / 60.0))
+                if limitResumeEnabled {
                     startLimitResumeEpoch(probe: false)
                 }
             }
-            if limitResumePending && nowLR > limitResumeUntil {
+        }
+        if limitResumeEnabled {
+            if limitResumePending && loopNow > limitResumeUntil {
                 limitResumePending = false
                 log("LIMIT 恢复窗口结束 epoch=\(limitResumeEpoch) 续命=\(limitResumeSentThisEpoch)")
             }
             // 兜底：日志格式未命中时，按停滞会话定时探测（监控显示仍在限额时不探测）
-            if !limitResumePending, !diagTailer.quotaMonitor.limited,
+            if !limitResumePending, !isQuotaPaused(now: loopNow),
                let oldest = limitStalled.values.min(),
-               nowLR.timeIntervalSince(oldest) >= TimeInterval(limitResumeProbeSec),
-               nowLR.timeIntervalSince(lastLimitProbe) >= TimeInterval(limitResumeProbeSec) {
+               loopNow.timeIntervalSince(oldest) >= TimeInterval(limitResumeProbeSec),
+               loopNow.timeIntervalSince(lastLimitProbe) >= TimeInterval(limitResumeProbeSec) {
                 log("LIMIT probe：停滞会话超过 \(limitResumeProbeSec)s 未见恢复信号，执行一次探测")
                 startLimitResumeEpoch(probe: true)
             }
@@ -2433,11 +2510,11 @@ while true {
                         if let att = continueAttempts[curKey], Date().timeIntervalSince(att.lastTime) > 120 {
                             continueAttempts.removeValue(forKey: curKey)
                         }
-                    } else if checkCurrentErrorText, tryAutoContinue(window: w, scan: scan, pid: pid, sessionKey: curKey, tag: "当前") {
+                    } else if checkCurrentErrorText, !isQuotaPaused(now: now), tryAutoContinue(window: w, scan: scan, pid: pid, sessionKey: curKey, tag: "当前") {
                         autoTagIdleSince.removeValue(forKey: curKey)
                         continue
                     }
-                    if checkCurrentErrorText, autoTagContinueEnabled, !scan.hasDenyError, !diagTailer.quotaMonitor.limited,
+                    if checkCurrentErrorText, autoTagContinueEnabled, !scan.hasDenyError, !isQuotaPaused(now: now),
                        !hasUserDraft(scan), isAutoTagAllowedTitle(curKey) {
                         if autoTagIdleSince[curKey] == nil { autoTagIdleSince[curKey] = now }
                         if now.timeIntervalSince(autoTagIdleSince[curKey]!) >= TimeInterval(autoTagSettleSec),
@@ -2446,6 +2523,11 @@ while true {
                             continue
                         }
                     }
+                }
+
+                if isQuotaPaused(now: now) {
+                    logQuotaPauseThrottled(now: now)
+                    continue
                 }
 
                 // 2) 当前没有 → 先检查带红旗/失败会话（需要注意/Needs attention/失败/Failed），挑最久未尝试的一个跳进去。
@@ -2586,7 +2668,7 @@ while true {
                 }
 
                 // 2.8) 后台 [Auto] 标签空闲会话巡检：无需报错/红旗，停下并满足 settle 后自动跳进去继续。
-                if autoTagContinueEnabled, !diagTailer.quotaMonitor.limited, !hasUserDraft(scan) {
+                if autoTagContinueEnabled, !isQuotaPaused(now: now), !hasUserDraft(scan) {
                     var selectedAuto: (el: AXUIElement, cid: String, name: String, ak: String)? = nil
                     var oldestAuto = Date.distantFuture
                     for (el, cid, name, _) in scan.autoTagIdleSessions {
@@ -2657,7 +2739,7 @@ while true {
                 }
 
                 // 3) 若当前窗口无用户草稿，依次巡检 WATCH（转空闲/未读/准备就绪/watch-sessions）和 SWEEP（最近前 N 个普通空闲会话）。
-                guard autoContinueEnabled, !hasUserDraft(scan) else { continue }
+                guard autoContinueEnabled, !isQuotaPaused(now: now), !hasUserDraft(scan) else { continue }
 
                 func pickNextCandidate(
                     from candidates: [(AXUIElement, String, String, CGPoint)],

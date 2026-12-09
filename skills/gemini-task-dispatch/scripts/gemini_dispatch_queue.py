@@ -1700,9 +1700,46 @@ def register_in_tracker(job: dict[str, Any], conversation_id: str, title: str) -
 
 
 def mark_quota(reason: str, reset_hint: str) -> None:
+    marked = False
     if tracker is not None:
-        tracker.mark_quota_exhausted(reason=reason, source="dispatch_queue", reset_at="", cooldown_minutes=240.0)
+        with contextlib.suppress(Exception):
+            tracker.mark_quota_exhausted(reason=reason, source="dispatch_queue", reset_at="", cooldown_minutes=240.0)
+            marked = True
+    if not marked:
+        qfile = state_dir_path() / "gemini-quota-state.json"
+        qfile.parent.mkdir(parents=True, exist_ok=True)
+        now_ts = time.time()
+        write_json_atomic(
+            qfile,
+            {
+                "exhausted": True,
+                "source": "dispatch_queue",
+                "reason": reason,
+                "reset_hint": reset_hint,
+                "marked_at": now_ts,
+                "cooldown_until": now_ts + 240.0 * 60.0,
+            },
+        )
     log(f"QUEUE quota-mark reason={reason} reset_hint={reset_hint!r}")
+
+
+def clear_quota(reason: str = "manual resume-limit") -> None:
+    if tracker is not None:
+        with contextlib.suppress(Exception):
+            if hasattr(tracker, "clear_quota_state"):
+                tracker.clear_quota_state()
+    qfile = state_dir_path() / "gemini-quota-state.json"
+    if qfile.exists():
+        write_json_atomic(
+            qfile,
+            {"exhausted": False, "source": "dispatch_queue", "reason": reason, "cleared_at": time.time(), "cooldown_until": 0.0},
+        )
+    log(f"QUEUE quota-clear reason={reason}")
+
+
+def cmd_resume_limit(_: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    clear_quota("cli resume-limit")
+    return 0, {"ok": True, "action": "resume-limit", "quota": probe_quota_available()}
 
 
 def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
@@ -1804,6 +1841,13 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
     # failed / unknown output / timeout
     err_msg = extract_executor_error(out)
     detail = str((result or {}).get("detail") or (f"rc={rc}: {err_msg}" if err_msg else f"rc={rc}, unparseable output"))[:300]
+    if phase not in POST_SEND_PHASES and (QUOTA_BANNER_RE.search(detail) or QUOTA_BANNER_RE.search(out or "")):
+        with contextlib.suppress(Exception):
+            mark_quota("dispatch_queue: quota limit detected in executor output", detail)
+        add_history(job, "quota_exhausted", detail)
+        move_job(root, job, "running", "pending")
+        cleanup_sidecars(root, jid)
+        return {"id": jid, "outcome": "quota", "reset_hint": detail}
     if phase in POST_SEND_PHASES:
         job["failure"] = f"executor failed after send (phase={phase}): {detail}"
         add_history(job, "needs_review", job["failure"])
@@ -2065,6 +2109,7 @@ def build_parser() -> argparse.ArgumentParser:
     il.add_argument("--model", default=DEFAULT_AGY_MODEL)
     il.add_argument("--backend", default=DEFAULT_BACKEND, choices=["auto", "cua", "agy"])
     sub.add_parser("uninstall-launchd", help="Remove the LaunchAgent.")
+    sub.add_parser("resume-limit", help="Manually clear quota limit pause state and allow queue drain to resume.")
     return p
 
 
@@ -2082,6 +2127,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[int, dict[str, Any]]]] 
     "selftest-agy": cmd_selftest_agy,
     "install-launchd": cmd_install_launchd,
     "uninstall-launchd": cmd_uninstall_launchd,
+    "resume-limit": cmd_resume_limit,
 }
 
 
