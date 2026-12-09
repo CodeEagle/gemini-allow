@@ -660,7 +660,7 @@ def _restore_selected_conversation(pid: int, window_id: int, conv_ident: str, se
 def offscreen_gemini_workspace(job_id: str, *, enabled: bool = True):
     """Prepare a non-intrusive Gemini.app target window (safe even when initiated from Gemini Desktop itself)."""
     ctx: dict[str, Any] = {
-        "cua_session": f"qdisp-{job_id}",
+        "cua_session": f"qdisp-{job_id}-{secrets.token_hex(3)}",
         "pid": None,
         "window_id": None,
         "display_id": None,
@@ -1223,7 +1223,7 @@ def cmd_inject_prompt(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if not prompt_text.strip():
         return 2, {"ok": False, "action": "inject-prompt", "error": "empty prompt file", "id": args.id}
 
-    session = args.session or f"qdisp-{args.id}"
+    session = args.session or f"qdisp-{args.id}-{secrets.token_hex(3)}"
     pid = int(args.pid)
     win_id = int(args.window_id)
     token = (args.element_token or "").strip()
@@ -1631,7 +1631,7 @@ def cua_direct_executor(
     root = queue_root()
     jid = job["id"]
     wctx = workspace_ctx or {}
-    session = str(wctx.get("cua_session") or f"qdisp-{jid}")
+    session = str(wctx.get("cua_session") or f"qdisp-{jid}-{secrets.token_hex(3)}")
     pid = wctx.get("pid")
     win_id = wctx.get("window_id")
     before_convs: set[str] = set(wctx.get("existing_conv_ids") or set())
@@ -2179,7 +2179,7 @@ def _find_sidebar_target_row(
 def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
     """Pure-background zero-focus-stealing sidebar rename via cua-driver v0.73.7+."""
     jid = job["id"]
-    session = f"qren-{jid}"
+    session = f"qren-{jid}-{secrets.token_hex(3)}"
     conv_id = str(job.get("conversation_id") or "").strip()
     match_title = str(job.get("match_title") or "").strip()
     target_title = str(job.get("title") or "").strip()
@@ -2205,8 +2205,8 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
 
         target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title)
         if target_row is None:
-            # Scroll sidebar down in pure background up to 6 steps to find off-viewport conversations
-            for _ in range(6):
+            # Scroll sidebar down in pure background up to 12 steps to find off-viewport conversations
+            for _ in range(12):
                 anchor_tok = next(
                     (str(e["element_token"]) for e in sb_els if _el_ident(e).startswith("sidebar.conversation.") and e.get("element_token")),
                     "",
@@ -2214,7 +2214,7 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
                 scroll_args: dict[str, Any] = {
                     "target": {"kind": "window", "pid": pid, "window_id": win_id},
                     "direction": "down",
-                    "amount": 5,
+                    "amount": 8,
                     "session": session,
                 }
                 if anchor_tok:
