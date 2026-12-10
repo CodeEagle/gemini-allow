@@ -463,6 +463,37 @@ def _select_devicectl_physical_devices(
     return [info for _, info in ranked]
 
 
+def _extract_process_filter_tokens(process_filter: Optional[str]) -> List[str]:
+    """Split a process_filter string (e.g. 'Typewriter|KeyboardSmith|Keysmith') into lowercase tokens."""
+    if not process_filter:
+        return []
+    raw = str(process_filter).strip()
+    if not raw or raw == "*":
+        return []
+    tokens: List[str] = []
+    for part in re.split(r"[|,\s]+", raw):
+        tok = part.strip().lower()
+        if tok and tok != "*" and tok not in tokens:
+            tokens.append(tok)
+    # Expand known Typewriter/KeyboardSmith/Keysmith aliases if any one is requested
+    alias_group = ("typewriter", "keyboardsmith", "keysmith")
+    if any(t in alias_group for t in tokens):
+        for alias in alias_group:
+            if alias not in tokens:
+                tokens.append(alias)
+    return tokens
+
+
+def _devicectl_entry_priority(entry: Dict[str, object], process_tokens: Sequence[str]) -> int:
+    """Priority tier for copying: 0=matches process_filter, 1=JetsamEvent, 2=other crash/diagnostic."""
+    low_name = str(entry.get("name") or "").lower()
+    if process_tokens and any(tok in low_name for tok in process_tokens):
+        return 0
+    if low_name.startswith("jetsamevent"):
+        return 1
+    return 2
+
+
 def _pull_devicectl(
     raw_dir: Path,
     result: PullResult,
@@ -472,6 +503,7 @@ def _pull_devicectl(
     now_utc: Optional[datetime] = None,
     copy_budget_seconds: float = DEFAULT_DEVICECTL_COPY_BUDGET_SECONDS,
     max_copy_files: int = DEFAULT_DEVICECTL_MAX_COPY_FILES,
+    process_filter: Optional[str] = None,
 ) -> bool:
     """List connected physical iOS devices and incrementally pull systemCrashLogs via `xcrun devicectl`."""
     xcrun = xcrun_path or _find_tool("xcrun")
@@ -536,7 +568,7 @@ def _pull_devicectl(
 
         copy_stage = tmp_root / "copied"
         copy_stage.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + max(5.0, float(copy_budget_seconds))
+        process_tokens = _extract_process_filter_tokens(process_filter)
 
         for dev_idx, dev_info in enumerate(device_targets):
             udid = dev_info["udid"]
@@ -697,12 +729,15 @@ def _pull_devicectl(
             selected = recent_entries if recent_entries else crash_entries
             selected.sort(
                 key=lambda e: (
-                    e["mtime"].timestamp() if isinstance(e["mtime"], datetime) else 0.0,
+                    _devicectl_entry_priority(e, process_tokens),
+                    -(e["mtime"].timestamp() if isinstance(e["mtime"], datetime) else 0.0),
                     str(e["name"]),
-                ),
-                reverse=True,
+                )
             )
 
+            # Start copy budget timer AFTER directory enumeration completes so slow listing
+            # over localNetwork does not starve per-file crash log copying.
+            deadline = time.monotonic() + max(5.0, float(copy_budget_seconds))
             copied_ok = 0
             skipped_cached = 0
             copy_errors: List[str] = []
@@ -807,6 +842,7 @@ def pull_crash_logs(
     extra_local_dirs: Optional[List[Path]] = None,
     skip_usb_backends: bool = False,
     since_hours: Optional[float] = None,
+    process_filter: Optional[str] = None,
 ) -> PullResult:
     """Run multi-backend incremental pull into raw_dir and emit clear diagnostics."""
     result = PullResult()
@@ -826,7 +862,12 @@ def pull_crash_logs(
                 usb_pulled = _pull_idevicecrashreport(idevice, raw_dir, result)
 
         if not usb_pulled:
-            _pull_devicectl(raw_dir, result, since_hours=since_hours)
+            _pull_devicectl(
+                raw_dir,
+                result,
+                since_hours=since_hours,
+                process_filter=process_filter,
+            )
 
     # Always also aggregate local synced logs
     _pull_local_mobiledevice(raw_dir, result, extra_local_dirs=extra_local_dirs)

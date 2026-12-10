@@ -836,6 +836,93 @@ class TestIOSCrashBridge(unittest.TestCase):
         self.assertEqual(selected[0]["name"], "USB iPhone")
         self.assertEqual(selected[1]["os_version"], "27.3")
 
+    def test_devicectl_prioritizes_process_filter_and_jetsam_over_newer_generic_logs(self) -> None:
+        from device_puller import PullResult, _pull_devicectl
+
+        now = datetime(2026, 12, 10, 11, 30, 0, tzinfo=timezone.utc)
+        crash_payload = _make_crash_309("2026-12-10 09:00:00.00 +0000")
+        jetsam_payload = _make_jetsam_298("2026-12-10 09:30:00.00 +0000")
+        copied_order: List[str] = []
+
+        def fake_run(cmd: Sequence[str], timeout: int = 30, env=None) -> Tuple[int, str, str]:
+            cmd_list = list(cmd)
+            if "list" in cmd_list and "devices" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "devices": [
+                                    {
+                                        "identifier": "CORE-1",
+                                        "connectionProperties": {"pairingState": "paired", "tunnelState": "connected"},
+                                        "hardwareProperties": {"reality": "physical", "udid": "UDID-PHYS-1"},
+                                        "deviceProperties": {"name": "lincoln-phone", "osVersionNumber": "27.3"},
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+            if "info" in cmd_list and "files" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "files": [
+                                    {
+                                        "relativePath": "DiagnosticRequest_spindump-2026-12-10-112500.ips",
+                                        "resources": {"isDirectory": False, "fileSize": 100, "lastModDate": "2026-12-10T11:25:00Z"},
+                                    },
+                                    {
+                                        "relativePath": "JetsamEvent-2026-12-10-093000.ips",
+                                        "resources": {"isDirectory": False, "fileSize": len(jetsam_payload.encode("utf-8")), "lastModDate": "2026-12-10T09:30:00Z"},
+                                    },
+                                    {
+                                        "relativePath": "TypewriterKeyboardExtension-2026-12-10-090000.ips",
+                                        "resources": {"isDirectory": False, "fileSize": len(crash_payload.encode("utf-8")), "lastModDate": "2026-12-10T09:00:00Z"},
+                                    },
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+            if "copy" in cmd_list and "from" in cmd_list:
+                src = cmd_list[cmd_list.index("--source") + 1]
+                dst = Path(cmd_list[cmd_list.index("--destination") + 1])
+                copied_order.append(src)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(jetsam_payload if "JetsamEvent" in src else crash_payload, encoding="utf-8")
+                return 0, "", ""
+            return 1, "", "unexpected"
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_dir = Path(td) / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            res = PullResult()
+            _pull_devicectl(
+                raw_dir,
+                res,
+                since_hours=168,
+                run_cmd=fake_run,
+                xcrun_path="/usr/bin/xcrun",
+                now_utc=now,
+                max_copy_files=2,
+                process_filter="Typewriter|KeyboardSmith|Keysmith",
+            )
+            self.assertEqual(
+                copied_order,
+                [
+                    "TypewriterKeyboardExtension-2026-12-10-090000.ips",
+                    "JetsamEvent-2026-12-10-093000.ips",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
