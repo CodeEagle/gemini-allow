@@ -49,6 +49,8 @@ class JetsamProcess:
     peak_mb: float
     states: List[str] = field(default_factory=list)
     exceeds_extension_limit: bool = False
+    coalition_name: str = ""
+    bundle_id: str = ""
 
 
 @dataclass
@@ -64,6 +66,8 @@ class ParsedIPS:
     timestamp_raw: str
     timestamp_utc: Optional[datetime]
     incident_id: str = ""
+    app_name: str = ""
+    coalition_name: str = ""
     # Crash (309) fields
     exception: Dict[str, Any] = field(default_factory=dict)
     termination: Dict[str, Any] = field(default_factory=dict)
@@ -343,16 +347,56 @@ def _parse_jetsam_298(
                 peak_mb=peak_mb,
                 states=states,
                 exceeds_extension_limit=exceeds_ext,
+                coalition_name=str(proc.get("coalitionName") or proc.get("coalition") or ""),
+                bundle_id=str(proc.get("bundleID") or proc.get("bundleId") or ""),
             )
         )
+
+
+_PROCESS_ALIAS_GROUPS: Tuple[Tuple[str, ...], ...] = (
+    (
+        "typewriter",
+        "typewriterkeyboard",
+        "typewriterkeyboardextension",
+        "typewriterkit",
+        "keyboardsmith",
+        "keysmith",
+        "com.codeeagle",
+    ),
+)
+
+
+def expand_process_filter_tokens(process_filter: Optional[str]) -> List[str]:
+    """Split `|` / `,`-delimited process filter and expand known project aliases."""
+    raw = str(process_filter or "").strip()
+    if not raw:
+        return []
+    tokens: List[str] = []
+    seen: set[str] = set()
+    for part in re.split(r"[|,]", raw):
+        tok = part.strip().lower()
+        if not tok:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+        for group in _PROCESS_ALIAS_GROUPS:
+            if tok in group or any(tok == g or (len(tok) >= 6 and g.startswith(tok)) for g in group):
+                for alias in group:
+                    if alias not in seen:
+                        seen.add(alias)
+                        tokens.append(alias)
+    return tokens
 
 
 def parse_ips_text(text: str, file_path: str = "<memory>") -> ParsedIPS:
     header, body = _load_dual_json(text)
     bug_type = str(header.get("bug_type") or body.get("bug_type") or "").strip()
+    app_name = str(header.get("app_name") or "").strip()
+    coalition_name = str(body.get("coalitionName") or header.get("coalitionName") or "").strip()
     proc_name = str(
         body.get("procName")
-        or header.get("app_name")
+        or app_name
         or body.get("largestProcess")
         or Path(file_path).stem
     ).strip()
@@ -383,6 +427,8 @@ def parse_ips_text(text: str, file_path: str = "<memory>") -> ParsedIPS:
         timestamp_raw=ts_raw,
         timestamp_utc=ts_utc,
         incident_id=str(header.get("incident_id") or body.get("incident") or ""),
+        app_name=app_name,
+        coalition_name=coalition_name,
     )
 
     if bug_type == "298" or "processes" in body and "pageSize" in body:
@@ -405,6 +451,16 @@ def parse_ips_file(path: Path) -> Optional[ParsedIPS]:
         return None
 
 
+def _tokens_match_any(tokens: List[str], fields: List[str]) -> bool:
+    for f in fields:
+        if not f:
+            continue
+        low = f.lower()
+        if any(tok in low for tok in tokens):
+            return True
+    return False
+
+
 def matches_filter(
     parsed: ParsedIPS,
     process_filter: Optional[str] = None,
@@ -418,24 +474,34 @@ def matches_filter(
         if parsed.timestamp_utc is not None and parsed.timestamp_utc < cutoff:
             return False
 
-    flt = str(process_filter or "").strip().lower()
-    if not flt:
+    tokens = expand_process_filter_tokens(process_filter)
+    if not tokens:
         return True
 
-    # Direct match on crash process / bundle / filename
+    # Direct match on crash metadata & body fields
     haystack = [
-        parsed.proc_name.lower(),
-        parsed.bundle_id.lower(),
-        parsed.filename.lower(),
-        parsed.largest_process.lower(),
+        parsed.proc_name,
+        parsed.app_name,
+        parsed.bundle_id,
+        parsed.coalition_name,
+        parsed.filename,
+        parsed.largest_process,
     ]
-    if any(flt in h for h in haystack if h):
+    if _tokens_match_any(tokens, haystack):
         return True
+
+    # For Crash (309), also match main binary / app / extension / embedded framework images
+    if parsed.bug_type != "298" and parsed.used_images:
+        for img in parsed.used_images:
+            path_low = img.path.lower()
+            if img.index == 0 or any(seg in path_low for seg in (".app/", ".appex/", "/frameworks/")):
+                if _tokens_match_any(tokens, [img.name, img.path]):
+                    return True
 
     # For Jetsam (298), match if any killed or tracked process matches filter
     if parsed.bug_type == "298":
         for jp in parsed.jetsam_processes:
-            if flt in jp.name.lower():
+            if _tokens_match_any(tokens, [jp.name, jp.coalition_name, jp.bundle_id]):
                 return True
 
     return False
@@ -445,9 +511,13 @@ def filter_jetsam_processes(
     parsed: ParsedIPS, process_filter: Optional[str] = None
 ) -> List[JetsamProcess]:
     """Return the relevant Jetsam processes (matching filter or killed)."""
-    flt = str(process_filter or "").strip().lower()
-    if flt:
-        matched = [p for p in parsed.jetsam_processes if flt in p.name.lower()]
+    tokens = expand_process_filter_tokens(process_filter)
+    if tokens:
+        matched = [
+            p
+            for p in parsed.jetsam_processes
+            if _tokens_match_any(tokens, [p.name, p.coalition_name, p.bundle_id])
+        ]
         if matched:
             return sorted(matched, key=lambda p: (not bool(p.reason), -p.peak_mb))
     killed = [p for p in parsed.jetsam_processes if p.reason]

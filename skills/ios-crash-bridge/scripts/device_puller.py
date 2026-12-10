@@ -5,12 +5,24 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+XCODE_DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"
+DEFAULT_DEVICECTL_LOOKBACK_HOURS = 168.0
+DEFAULT_DEVICECTL_MAX_COPY_FILES = 100
+DEFAULT_DEVICECTL_COPY_BUDGET_SECONDS = 25.0
+
+RunCmdFn = Callable[..., Tuple[int, str, str]]
+
+_FILENAME_TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2})-(\d{2})(\d{2})(\d{2})")
 
 
 @dataclass
@@ -35,7 +47,23 @@ class PullResult:
         }
 
 
-def _run(cmd: Sequence[str], timeout: int = 45) -> Tuple[int, str, str]:
+def _devicectl_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """Build subprocess env for xcrun devicectl, injecting DEVELOPER_DIR when Xcode.app exists."""
+    env = dict(os.environ if base_env is None else base_env)
+    if not env.get("DEVELOPER_DIR"):
+        try:
+            if Path(XCODE_DEVELOPER_DIR).is_dir():
+                env["DEVELOPER_DIR"] = XCODE_DEVELOPER_DIR
+        except OSError:
+            pass
+    return env
+
+
+def _run(
+    cmd: Sequence[str],
+    timeout: int = 45,
+    env: Optional[Dict[str, str]] = None,
+) -> Tuple[int, str, str]:
     try:
         res = subprocess.run(
             list(cmd),
@@ -43,6 +71,7 @@ def _run(cmd: Sequence[str], timeout: int = 45) -> Tuple[int, str, str]:
             text=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
         return res.returncode, res.stdout, res.stderr
     except (OSError, subprocess.SubprocessError) as exc:
@@ -53,15 +82,47 @@ def _find_tool(name: str) -> Optional[str]:
     found = shutil.which(name)
     if found:
         return found
-    for prefix in ("/opt/homebrew/bin", "/usr/local/bin", os.path.expanduser("~/.local/bin")):
-        cand = Path(prefix) / name
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return str(cand)
+    extra_prefixes = (
+        os.path.expanduser("~/.local/pipx/venvs/pymobiledevice3/bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        os.path.expanduser("~/.local/bin"),
+    )
+    for prefix in extra_prefixes:
+        try:
+            cand = Path(prefix) / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        except OSError:
+            continue
     return None
 
 
+def is_crash_log_filename(filename: str) -> bool:
+    """Return True if filename is an iOS .ips / .ips.ca / .ips.synced / JetsamEvent crash file."""
+    low = filename.lower()
+    if low.endswith((".ips", ".ips.synced", ".ips.ca", ".ips.ca.synced")):
+        return True
+    if low.startswith("jetsamevent") and (".ips" in low or low.endswith(".log")):
+        return True
+    return False
+
+
+def normalize_raw_filename(filename: str) -> str:
+    """Normalize .ips.synced / .ips.ca / .ips.ca.synced into a canonical .ips filename."""
+    name = Path(filename).name
+    low = name.lower()
+    if low.endswith(".ips.ca.synced"):
+        return name[:-10]  # strip ".ca.synced" -> ".ips"
+    if low.endswith(".ips.synced"):
+        return name[:-7]  # strip ".synced" -> ".ips"
+    if low.endswith(".ips.ca"):
+        return name[:-3]  # strip ".ca" -> ".ips"
+    return name
+
+
 def _sync_ips_tree(src_dir: Path, raw_dir: Path) -> List[str]:
-    """Incrementally copy .ips / .ips.synced files from src_dir into raw_dir."""
+    """Incrementally copy .ips / .ips.ca / .ips.synced / JetsamEvent files from src_dir into raw_dir."""
     copied: List[str] = []
     if not src_dir.is_dir():
         return copied
@@ -69,11 +130,10 @@ def _sync_ips_tree(src_dir: Path, raw_dir: Path) -> List[str]:
     try:
         for dirpath, _, filenames in os.walk(src_dir):
             for fn in filenames:
-                low = fn.lower()
-                if not (low.endswith(".ips") or low.endswith(".ips.synced")):
+                if not is_crash_log_filename(fn):
                     continue
                 src = Path(dirpath) / fn
-                dst_name = fn[:-7] if low.endswith(".ips.synced") else fn
+                dst_name = normalize_raw_filename(fn)
                 dst = raw_dir / dst_name
                 try:
                     s_stat = src.stat()
@@ -153,26 +213,161 @@ def _pull_idevicecrashreport(bin_path: str, raw_dir: Path, result: PullResult) -
         return False
 
 
-def _probe_devicectl(raw_dir: Path, result: PullResult) -> bool:
-    """Probe connected devices via `xcrun devicectl` (requires full Xcode)."""
-    xcrun = _find_tool("xcrun")
+def _parse_devicectl_mtime(raw_value: object, filename: str = "") -> Optional[datetime]:
+    """Parse lastModDate from devicectl resources or fall back to YYYY-MM-DD-HHMMSS in filename."""
+    if isinstance(raw_value, (int, float)) and raw_value > 0:
+        try:
+            return datetime.fromtimestamp(float(raw_value), tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            pass
+    if isinstance(raw_value, str) and raw_value.strip():
+        text = raw_value.strip()
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            pass
+    if filename:
+        m = _FILENAME_TS_RE.search(filename)
+        if m:
+            date_s, hh, mm, ss = m.groups()
+            try:
+                return datetime.fromisoformat(f"{date_s}T{hh}:{mm}:{ss}+00:00")
+            except ValueError:
+                pass
+    return None
+
+
+def _parse_devicectl_file_entries(
+    payload: Dict[str, object],
+    subdir_prefix: str = "",
+) -> Tuple[List[Dict[str, object]], List[str]]:
+    """Extract (file_entries, child_subdirs) from `devicectl device info files --json-output`."""
+    res_obj = payload.get("result")
+    raw_files = res_obj.get("files") if isinstance(res_obj, dict) else []
+    if not isinstance(raw_files, list):
+        return [], []
+
+    files: List[Dict[str, object]] = []
+    subdirs: List[str] = []
+    prefix_clean = subdir_prefix.strip("/")
+
+    for item in raw_files:
+        if not isinstance(item, dict):
+            continue
+        rel = str(item.get("relativePath") or item.get("name") or item.get("path") or "").strip()
+        if not rel or rel in {".", "./"}:
+            continue
+        rel_clean = rel.lstrip("/")
+        if prefix_clean and not (rel_clean == prefix_clean or rel_clean.startswith(prefix_clean + "/")):
+            remote_path = f"{prefix_clean}/{rel_clean}"
+        else:
+            remote_path = rel_clean
+
+        resources = item.get("resources") if isinstance(item.get("resources"), dict) else {}
+        is_dir = bool(
+            resources.get("isDirectory")
+            if "isDirectory" in resources
+            else item.get("isDirectory", False)
+        )
+        if is_dir:
+            subdirs.append(remote_path.rstrip("/"))
+            continue
+
+        file_size_raw = resources.get("fileSize", resources.get("size", item.get("fileSize", 0)))
+        try:
+            file_size = int(file_size_raw or 0)
+        except (TypeError, ValueError):
+            file_size = 0
+
+        mtime_raw = (
+            resources.get("lastModDate")
+            or resources.get("modificationDate")
+            or item.get("lastModDate")
+        )
+        name = Path(remote_path).name
+        mtime = _parse_devicectl_mtime(mtime_raw, filename=name)
+        files.append(
+            {
+                "remote_path": remote_path,
+                "name": name,
+                "file_size": file_size,
+                "mtime": mtime,
+            }
+        )
+
+    return files, subdirs
+
+
+def _summarize_devicectl_error(rc: int, stdout: str, stderr: str, json_path: Optional[Path] = None) -> str:
+    parts: List[str] = [f"rc={rc}"]
+    if json_path and json_path.is_file():
+        try:
+            data = json.loads(json_path.read_text(encoding="utf-8", errors="replace"))
+            err_obj = data.get("error") if isinstance(data, dict) else None
+            if isinstance(err_obj, dict):
+                code = err_obj.get("code")
+                domain = err_obj.get("domain")
+                desc = err_obj.get("localizedDescription") or err_obj.get("userInfo", {}).get("NSLocalizedDescription")
+                parts.append(f"error={domain}:{code} {desc or ''}".strip())
+        except Exception:
+            pass
+    if stderr.strip():
+        parts.append(f"stderr={stderr.strip()[:220]}")
+    elif stdout.strip():
+        parts.append(f"stdout={stdout.strip()[:220]}")
+    return " | ".join(parts)
+
+
+def _pull_devicectl(
+    raw_dir: Path,
+    result: PullResult,
+    since_hours: Optional[float] = None,
+    run_cmd: Optional[RunCmdFn] = None,
+    xcrun_path: Optional[str] = None,
+    now_utc: Optional[datetime] = None,
+    copy_budget_seconds: float = DEFAULT_DEVICECTL_COPY_BUDGET_SECONDS,
+    max_copy_files: int = DEFAULT_DEVICECTL_MAX_COPY_FILES,
+) -> bool:
+    """List connected iOS devices and incrementally pull systemCrashLogs via `xcrun devicectl`."""
+    xcrun = xcrun_path or _find_tool("xcrun")
     if not xcrun:
         return False
+
+    runner = run_cmd or _run
+    env = _devicectl_env()
+
+    def _exec(cmd: Sequence[str], timeout: int = 30) -> Tuple[int, str, str]:
+        try:
+            return runner(cmd, timeout=timeout, env=env)
+        except TypeError:
+            # Support simplified test mocks with signature (cmd) -> (rc, out, err)
+            return runner(cmd)
+
     with tempfile.TemporaryDirectory(prefix="ios-crash-devicectl-") as tmp:
-        json_out = Path(tmp) / "devices.json"
-        rc, _, err = _run(
-            [xcrun, "devicectl", "list", "devices", "--json-output", str(json_out)],
+        tmp_root = Path(tmp)
+        devices_json = tmp_root / "devices.json"
+        rc, out, err = _exec(
+            [xcrun, "devicectl", "list", "devices", "--json-output", str(devices_json)],
             timeout=20,
         )
-        if rc != 0 or not json_out.exists():
+        if rc != 0 or not devices_json.exists():
             if err.strip() and "unable to find utility" not in err.lower():
-                result.warnings.append(f"xcrun devicectl: {err.strip()[:160]}")
+                summary = _summarize_devicectl_error(rc, out, err, devices_json)
+                result.warnings.append(f"xcrun devicectl list devices: {summary}")
             return False
-        result.backends_available.append("devicectl")
+
+        if "devicectl" not in result.backends_available:
+            result.backends_available.append("devicectl")
+
+        device_targets: List[Tuple[str, str]] = []
         try:
-            data = json.loads(json_out.read_text(encoding="utf-8"))
+            data = json.loads(devices_json.read_text(encoding="utf-8"))
             devs = data.get("result", {}).get("devices", [])
-            found_any = False
             for d in devs:
                 if not isinstance(d, dict):
                     continue
@@ -180,21 +375,211 @@ def _probe_devicectl(raw_dir: Path, result: PullResult) -> bool:
                 if conn.get("tunnelState") in {"connected", "available"} or conn.get("transportType") == "wired":
                     hw = d.get("hardwareProperties", {}) or {}
                     dp = d.get("deviceProperties", {}) or {}
+                    udid = str(hw.get("udid") or d.get("identifier") or "")
+                    dev_name = str(dp.get("name") or "iOS Device")
                     result.connected_devices.append(
                         {
                             "backend": "devicectl",
-                            "udid": str(hw.get("udid") or d.get("identifier") or ""),
-                            "name": str(dp.get("name") or "iOS Device"),
+                            "udid": udid,
+                            "name": dev_name,
                             "product_type": str(hw.get("productType") or ""),
                             "os_version": str(dp.get("osVersionNumber") or ""),
                         }
                     )
-                    found_any = True
-            if found_any:
-                result.backends_used.append("devicectl")
-            return found_any
-        except Exception:
+                    if udid:
+                        device_targets.append((udid, dev_name))
+        except Exception as exc:
+            result.warnings.append(f"xcrun devicectl list devices JSON 解析失败: {exc}")
             return False
+
+        if not device_targets:
+            return False
+
+        if "devicectl" not in result.backends_used:
+            result.backends_used.append("devicectl")
+
+        ref_now = now_utc or datetime.now(timezone.utc)
+        lookback_hours = max(float(since_hours or 0.0), DEFAULT_DEVICECTL_LOOKBACK_HOURS)
+        cutoff_utc = ref_now - timedelta(hours=lookback_hours)
+
+        copy_stage = tmp_root / "copied"
+        copy_stage.mkdir(parents=True, exist_ok=True)
+        deadline = time.monotonic() + max(5.0, float(copy_budget_seconds))
+
+        for dev_idx, (udid, dev_name) in enumerate(device_targets):
+            files_json = tmp_root / f"files_{dev_idx}.json"
+            rc_ls, out_ls, err_ls = _exec(
+                [
+                    xcrun,
+                    "devicectl",
+                    "device",
+                    "info",
+                    "files",
+                    "--device",
+                    udid,
+                    "--domain-type",
+                    "systemCrashLogs",
+                    "--json-output",
+                    str(files_json),
+                ],
+                timeout=25,
+            )
+            if rc_ls != 0 or not files_json.exists():
+                summary = _summarize_devicectl_error(rc_ls, out_ls, err_ls, files_json)
+                msg = f"devicectl 枚举 {dev_name} ({udid[:12]}) systemCrashLogs 失败: {summary}"
+                result.warnings.append(msg)
+                result.diagnostics.append(msg)
+                continue
+
+            try:
+                root_payload = json.loads(files_json.read_text(encoding="utf-8", errors="replace"))
+            except Exception as exc:
+                msg = f"devicectl systemCrashLogs JSON 解析失败 ({dev_name}): {exc}"
+                result.warnings.append(msg)
+                result.diagnostics.append(msg)
+                continue
+
+            all_entries, top_subdirs = _parse_devicectl_file_entries(root_payload, subdir_prefix="")
+
+            # Also inspect 1st-level subdirectories (e.g. Retired) if present
+            visited_subdirs: set[str] = set()
+            for sub_idx, subdir in enumerate(top_subdirs):
+                if subdir in visited_subdirs:
+                    continue
+                visited_subdirs.add(subdir)
+                sub_json = tmp_root / f"files_{dev_idx}_sub_{sub_idx}.json"
+                rc_sub, _, err_sub = _exec(
+                    [
+                        xcrun,
+                        "devicectl",
+                        "device",
+                        "info",
+                        "files",
+                        "--device",
+                        udid,
+                        "--domain-type",
+                        "systemCrashLogs",
+                        "--subdirectory",
+                        subdir,
+                        "--json-output",
+                        str(sub_json),
+                    ],
+                    timeout=20,
+                )
+                if rc_sub == 0 and sub_json.exists():
+                    try:
+                        sub_payload = json.loads(sub_json.read_text(encoding="utf-8", errors="replace"))
+                        sub_entries, _ = _parse_devicectl_file_entries(sub_payload, subdir_prefix=subdir)
+                        all_entries.extend(sub_entries)
+                    except Exception:
+                        pass
+                elif err_sub.strip():
+                    result.warnings.append(
+                        f"devicectl 子目录 {subdir} 枚举失败 (rc={rc_sub}): {err_sub.strip()[:140]}"
+                    )
+
+            crash_entries = [e for e in all_entries if is_crash_log_filename(str(e["name"]))]
+            if not crash_entries:
+                sample_names = [str(e["name"]) for e in all_entries[:5]]
+                result.diagnostics.append(
+                    f"devicectl 连接 {dev_name} ({udid[:12]}) 成功，但 systemCrashLogs 返回 0 个崩溃文件"
+                    f"（共列出 {len(all_entries)} 个普通文件，子目录 {top_subdirs or []}，样本: {sample_names}）。"
+                )
+                continue
+
+            # Filter by recency (keep files within lookback_hours or with unknown mtime);
+            # if none match recency window, still pull the newest few so diagnostics aren't empty.
+            recent_entries = [
+                e for e in crash_entries if e["mtime"] is None or e["mtime"] >= cutoff_utc
+            ]
+            selected = recent_entries if recent_entries else crash_entries
+            selected.sort(
+                key=lambda e: (
+                    e["mtime"].timestamp() if isinstance(e["mtime"], datetime) else 0.0,
+                    str(e["name"]),
+                ),
+                reverse=True,
+            )
+
+            copied_ok = 0
+            skipped_cached = 0
+            copy_errors: List[str] = []
+            truncated_by_budget = False
+
+            for entry in selected:
+                remote_path = str(entry["remote_path"])
+                dst_name = normalize_raw_filename(str(entry["name"]))
+                existing_raw = raw_dir / dst_name
+                expected_size = int(entry.get("file_size") or 0)
+
+                # Incremental skip: already cached in raw_dir with matching size
+                if existing_raw.is_file():
+                    try:
+                        if expected_size > 0 and existing_raw.stat().st_size == expected_size:
+                            skipped_cached += 1
+                            continue
+                        if expected_size == 0 and existing_raw.stat().st_size > 0:
+                            skipped_cached += 1
+                            continue
+                    except OSError:
+                        pass
+
+                if copied_ok >= max_copy_files or (copied_ok > 0 and time.monotonic() >= deadline):
+                    truncated_by_budget = True
+                    break
+
+                local_dst = copy_stage / dst_name
+                rc_cp, out_cp, err_cp = _exec(
+                    [
+                        xcrun,
+                        "devicectl",
+                        "device",
+                        "copy",
+                        "from",
+                        "--device",
+                        udid,
+                        "--domain-type",
+                        "systemCrashLogs",
+                        "--source",
+                        remote_path,
+                        "--destination",
+                        str(local_dst),
+                    ],
+                    timeout=15,
+                )
+                if rc_cp == 0 and local_dst.exists():
+                    copied_ok += 1
+                else:
+                    summary = _summarize_devicectl_error(rc_cp, out_cp, err_cp)
+                    if len(copy_errors) < 5:
+                        copy_errors.append(f"{remote_path}: {summary}")
+
+            if copy_errors:
+                result.warnings.append(
+                    f"devicectl 拷贝 {dev_name} 崩溃日志出现 {len(copy_errors)} 处失败: "
+                    + "; ".join(copy_errors)
+                )
+
+            if truncated_by_budget:
+                result.warnings.append(
+                    f"devicectl 本次增量拷贝已达单次预算上限（已新拉 {copied_ok} 个，跳过缓存 {skipped_cached} 个，候选 {len(selected)} 个）；"
+                    "再次触发将继续增量拉取剩余文件。"
+                )
+
+            synced = _sync_ips_tree(copy_stage, raw_dir)
+            result.copied_files.extend(synced)
+
+            if copied_ok == 0 and skipped_cached == 0 and copy_errors:
+                result.diagnostics.append(
+                    f"devicectl 在 {dev_name} ({udid[:12]}) 发现 {len(crash_entries)} 个崩溃日志但全部拷贝失败："
+                    + "; ".join(copy_errors[:2])
+                )
+
+        return True
+
+
+# Backwards-compatible alias
+_probe_devicectl = _pull_devicectl
 
 
 def _pull_local_mobiledevice(raw_dir: Path, result: PullResult, extra_local_dirs: Optional[List[Path]] = None) -> None:
@@ -219,6 +604,7 @@ def pull_crash_logs(
     raw_dir: Path,
     extra_local_dirs: Optional[List[Path]] = None,
     skip_usb_backends: bool = False,
+    since_hours: Optional[float] = None,
 ) -> PullResult:
     """Run multi-backend incremental pull into raw_dir and emit clear diagnostics."""
     result = PullResult()
@@ -238,14 +624,14 @@ def pull_crash_logs(
                 usb_pulled = _pull_idevicecrashreport(idevice, raw_dir, result)
 
         if not usb_pulled:
-            _probe_devicectl(raw_dir, result)
+            _pull_devicectl(raw_dir, result, since_hours=since_hours)
 
     # Always also aggregate local synced logs
     _pull_local_mobiledevice(raw_dir, result, extra_local_dirs=extra_local_dirs)
 
     # Count total raw .ips files available
     result.total_raw_files = sum(
-        1 for p in raw_dir.glob("*.ips") if p.is_file()
+        1 for p in raw_dir.iterdir() if p.is_file() and is_crash_log_filename(p.name)
     )
 
     # Clear diagnostics when no USB iPhone was detected or no USB backend is installed
@@ -260,6 +646,16 @@ def pull_crash_logs(
             "未检测到已连接并解锁信任本机的 iPhone 真机（已检查后端："
             + ", ".join(usb_tools)
             + "）。请确认 USB 数据线已连接、iPhone 已解锁并点击「信任此电脑」。"
+        )
+    elif (
+        not skip_usb_backends
+        and result.connected_devices
+        and result.total_raw_files == 0
+        and not result.diagnostics
+    ):
+        result.diagnostics.append(
+            "已检测到在线 iPhone 真机，但拉取后原始崩溃日志总数为 0。"
+            "请检查设备「隐私与安全性 -> 分析与改进 -> 分析数据」是否存在崩溃日志，或查看上方 warnings。"
         )
 
     return result

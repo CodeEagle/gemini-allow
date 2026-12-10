@@ -17,14 +17,26 @@ UUID_LINE_RE = re.compile(r"UUID:\s*([0-9A-Fa-f-]{32,36})\s*\(([^)]+)\)")
 RunCmdFn = Callable[[Sequence[str]], Tuple[int, str, str]]
 
 
+XCODE_DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"
+
+
 def _default_run_cmd(cmd: Sequence[str], timeout: int = 15) -> Tuple[int, str, str]:
     try:
+        env = None
+        if cmd and str(cmd[0]) == "xcrun" and not os.environ.get("DEVELOPER_DIR"):
+            try:
+                if Path(XCODE_DEVELOPER_DIR).is_dir():
+                    env = dict(os.environ)
+                    env["DEVELOPER_DIR"] = XCODE_DEVELOPER_DIR
+            except OSError:
+                pass
         res = subprocess.run(
             list(cmd),
             capture_output=True,
             text=True,
             timeout=timeout,
             check=False,
+            env=env,
         )
         return res.returncode, res.stdout, res.stderr
     except (OSError, subprocess.SubprocessError) as exc:
@@ -121,8 +133,8 @@ def discover_symbol_candidates(
                 if dp.name == "DWARF" and dp.parent.name == "Resources":
                     for fn in filenames:
                         _add_file(dp / fn)
-                # 2) .app / .appex main Mach-O executable
-                elif dp.suffix in {".app", ".appex"}:
+                # 2) .app / .appex / .framework main Mach-O executable
+                elif dp.suffix in {".app", ".appex", ".framework"}:
                     exec_name = dp.stem
                     if exec_name in filenames:
                         _add_file(dp / exec_name)
