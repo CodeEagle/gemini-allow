@@ -18,7 +18,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from device_puller import PullResult, pull_crash_logs
+from device_puller import PullResult, is_crash_log_filename, pull_crash_logs
 from ips_parser import ParsedIPS, matches_filter, parse_ips_file
 from renderer import render_summary_markdown
 from symbolicator import UUIDSymbolicator
@@ -80,11 +80,12 @@ def execute_pull_and_analyze(
         raw_dir=raw_dir,
         extra_local_dirs=extra_local_dirs,
         skip_usb_backends=skip_usb_backends,
+        since_hours=since_hours,
     )
 
     now_utc = datetime.now(timezone.utc)
     matched_entries: List[ParsedIPS] = []
-    for ips_path in sorted(raw_dir.glob("*.ips")):
+    for ips_path in sorted(p for p in raw_dir.iterdir() if p.is_file() and is_crash_log_filename(p.name)):
         parsed = parse_ips_file(ips_path)
         if not parsed:
             continue

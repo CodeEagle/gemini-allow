@@ -266,6 +266,335 @@ class TestIOSCrashBridge(unittest.TestCase):
             self.assertIn("[Crash 309]", summary_text)
             self.assertIn("[Jetsam 298]", summary_text)
 
+    def test_devicectl_pull_enumerates_subdirs_copies_incrementally_and_normalizes(self) -> None:
+        from device_puller import PullResult, _pull_devicectl
+
+        now = datetime(2026, 12, 10, 8, 0, 0, tzinfo=timezone.utc)
+        recent_iso = "2026-12-10T07:30:00Z"
+        crash_payload = _make_crash_309("2026-12-10 07:30:00.00 +0000")
+        jetsam_payload = _make_jetsam_298("2026-12-10 07:35:00.00 +0000")
+
+        copy_calls: List[str] = []
+
+        def fake_run(cmd: Sequence[str], timeout: int = 30, env=None) -> Tuple[int, str, str]:
+            cmd_list = list(cmd)
+            if "list" in cmd_list and "devices" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "devices": [
+                                    {
+                                        "identifier": "CORE-DEV-1",
+                                        "connectionProperties": {
+                                            "tunnelState": "connected",
+                                            "transportType": "wired",
+                                        },
+                                        "hardwareProperties": {
+                                            "udid": "541AA37A-C7E2-4A02-94A1-ECB77BD9A1DE",
+                                            "productType": "iPhone19,3",
+                                        },
+                                        "deviceProperties": {
+                                            "name": "iPhone 18 Pro Max",
+                                            "osVersionNumber": "27.0",
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+
+            if "info" in cmd_list and "files" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                if "--subdirectory" in cmd_list:
+                    subdir = cmd_list[cmd_list.index("--subdirectory") + 1]
+                    if subdir == "Retired":
+                        out_path.write_text(
+                            json.dumps(
+                                {
+                                    "result": {
+                                        "files": [
+                                            {
+                                                "relativePath": "Keysmith-2026-12-10-073000.ips.synced",
+                                                "resources": {
+                                                    "isDirectory": False,
+                                                    "fileSize": len(crash_payload.encode("utf-8")),
+                                                    "lastModDate": recent_iso,
+                                                },
+                                            }
+                                        ]
+                                    }
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        return 0, "", ""
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "files": [
+                                    {
+                                        "relativePath": "Typewriter-2026-12-10-073000.ips.ca",
+                                        "resources": {
+                                            "isDirectory": False,
+                                            "fileSize": len(crash_payload.encode("utf-8")),
+                                            "lastModDate": recent_iso,
+                                        },
+                                    },
+                                    {
+                                        "relativePath": "JetsamEvent-2026-12-10-073500.ips",
+                                        "resources": {
+                                            "isDirectory": False,
+                                            "fileSize": len(jetsam_payload.encode("utf-8")),
+                                            "lastModDate": recent_iso,
+                                        },
+                                    },
+                                    {
+                                        "relativePath": "Retired",
+                                        "resources": {"isDirectory": True},
+                                    },
+                                    {
+                                        "relativePath": "ignore.txt",
+                                        "resources": {"isDirectory": False, "fileSize": 10},
+                                    },
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+
+            if "copy" in cmd_list and "from" in cmd_list:
+                src = cmd_list[cmd_list.index("--source") + 1]
+                dst = Path(cmd_list[cmd_list.index("--destination") + 1])
+                copy_calls.append(src)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if "JetsamEvent" in src:
+                    dst.write_text(jetsam_payload, encoding="utf-8")
+                else:
+                    dst.write_text(crash_payload, encoding="utf-8")
+                return 0, "", ""
+
+            return 1, "", "unexpected cmd"
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_dir = Path(td) / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+
+            # 1st pull: copies all 3 crash logs (root .ips.ca, root JetsamEvent.ips, Retired/*.ips.synced)
+            res1 = PullResult()
+            ok1 = _pull_devicectl(
+                raw_dir, res1, since_hours=168, run_cmd=fake_run, xcrun_path="/usr/bin/xcrun", now_utc=now
+            )
+            self.assertTrue(ok1)
+            self.assertIn("devicectl", res1.backends_used)
+            self.assertEqual(len(copy_calls), 3)
+            self.assertIn("Retired/Keysmith-2026-12-10-073000.ips.synced", copy_calls)
+            raw_names = sorted(p.name for p in raw_dir.iterdir())
+            self.assertEqual(
+                raw_names,
+                [
+                    "JetsamEvent-2026-12-10-073500.ips",
+                    "Keysmith-2026-12-10-073000.ips",
+                    "Typewriter-2026-12-10-073000.ips",
+                ],
+            )
+
+            # 2nd pull: all 3 already cached with matching size -> 0 copy calls
+            copy_calls.clear()
+            res2 = PullResult()
+            ok2 = _pull_devicectl(
+                raw_dir, res2, since_hours=168, run_cmd=fake_run, xcrun_path="/usr/bin/xcrun", now_utc=now
+            )
+            self.assertTrue(ok2)
+            self.assertEqual(len(copy_calls), 0)
+            self.assertEqual(len(res2.copied_files), 0)
+
+    def test_devicectl_reports_diagnostics_on_zero_files_or_error(self) -> None:
+        from device_puller import PullResult, _pull_devicectl
+
+        def fake_run_error(cmd: Sequence[str], timeout: int = 30, env=None) -> Tuple[int, str, str]:
+            cmd_list = list(cmd)
+            if "list" in cmd_list and "devices" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "devices": [
+                                    {
+                                        "identifier": "DEV-ERR",
+                                        "connectionProperties": {"tunnelState": "connected"},
+                                        "hardwareProperties": {"udid": "UDID-ERR", "productType": "iPhone19,3"},
+                                        "deviceProperties": {"name": "TestPhone", "osVersionNumber": "27.0"},
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+            if "info" in cmd_list and "files" in cmd_list:
+                return 1, "", "ERROR: Permission denied reading systemCrashLogs"
+            return 1, "", "unexpected"
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_dir = Path(td) / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            res = PullResult()
+            _pull_devicectl(raw_dir, res, run_cmd=fake_run_error, xcrun_path="/usr/bin/xcrun")
+            self.assertTrue(any("Permission denied" in d for d in res.diagnostics))
+            self.assertTrue(any("Permission denied" in w for w in res.warnings))
+
+    def test_process_alias_and_pipe_filter_matching(self) -> None:
+        now = datetime.now(timezone.utc)
+        now_str = now.strftime("%Y-%m-%d %H:%M:%S.00 +0000")
+
+        # 1) Crash whose procName is Keysmith and bundleID is com.codeeagle.Keysmith
+        header = {
+            "app_name": "KeyboardSmith",
+            "timestamp": now_str,
+            "bug_type": "309",
+            "bundleID": "com.codeeagle.KeyboardSmith",
+        }
+        body = {
+            "procName": "Keysmith",
+            "coalitionName": "com.codeeagle.KeyboardSmith",
+            "captureTime": now_str,
+            "usedImages": [
+                {
+                    "base": 0x100000000,
+                    "size": 0x1000,
+                    "uuid": "AAAA",
+                    "name": "TypewriterKit",
+                    "path": "/private/var/containers/Bundle/Application/X/Keysmith.app/Frameworks/TypewriterKit.framework/TypewriterKit",
+                }
+            ],
+        }
+        parsed = parse_ips_text(json.dumps(header) + "\n" + json.dumps(body), "Keysmith-2026.ips")
+        self.assertTrue(matches_filter(parsed, process_filter="Typewriter", since_hours=24, now_utc=now))
+        self.assertTrue(
+            matches_filter(parsed, process_filter="Typewriter|KeyboardSmith|Keysmith", since_hours=24, now_utc=now)
+        )
+        self.assertFalse(matches_filter(parsed, process_filter="BitDance", since_hours=24, now_utc=now))
+
+        # 2) Jetsam where killed process is KeysmithExtension
+        j_header = {"bug_type": "298", "timestamp": now_str}
+        j_body = {
+            "captureTime": now_str,
+            "pageSize": 16384,
+            "processes": [
+                {"name": "KeysmithExtension", "pid": 999, "rpages": 2000, "reason": "per-process-limit"},
+                {"name": "SpringBoard", "pid": 50, "rpages": 4000},
+            ],
+        }
+        j_parsed = parse_ips_text(json.dumps(j_header) + "\n" + json.dumps(j_body), "JetsamEvent-test.ips")
+        self.assertTrue(matches_filter(j_parsed, process_filter="Typewriter", since_hours=24, now_utc=now))
+        self.assertFalse(matches_filter(j_parsed, process_filter="BitDance", since_hours=24, now_utc=now))
+
+    def test_devicectl_1001_listfiles_fallback_bulk_copy_succeeds(self) -> None:
+        from device_puller import PullResult, _pull_devicectl
+
+        crash_payload = _make_crash_309("2026-12-10 08:00:00.00 +0000")
+        bulk_called = []
+
+        def fake_run(cmd: Sequence[str], timeout: int = 30, env=None) -> Tuple[int, str, str]:
+            cmd_list = list(cmd)
+            if "list" in cmd_list and "devices" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "devices": [
+                                    {
+                                        "identifier": "DEV-1001",
+                                        "connectionProperties": {"tunnelState": "connected"},
+                                        "hardwareProperties": {"udid": "UDID-1001", "productType": "iPhone19,3"},
+                                        "deviceProperties": {"name": "iPhone 18 Pro Max", "osVersionNumber": "27.0"},
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+            if "info" in cmd_list and "files" in cmd_list:
+                return (
+                    1,
+                    "",
+                    'ERROR: The capability “List Files” is not supported by this device. (com.apple.dt.CoreDeviceError error 1001 (0x3E9))',
+                )
+            if "copy" in cmd_list and "from" in cmd_list:
+                src = cmd_list[cmd_list.index("--source") + 1]
+                dst = Path(cmd_list[cmd_list.index("--destination") + 1])
+                bulk_called.append(src)
+                dst.mkdir(parents=True, exist_ok=True)
+                (dst / "TypewriterKeyboard-2026-12-10.ips").write_text(crash_payload, encoding="utf-8")
+                return 0, "", ""
+            return 1, "", "unexpected"
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_dir = Path(td) / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            res = PullResult()
+            _pull_devicectl(raw_dir, res, run_cmd=fake_run, xcrun_path="/usr/bin/xcrun")
+            self.assertEqual(bulk_called, ["."])
+            self.assertEqual(len(res.copied_files), 1)
+            self.assertTrue((raw_dir / "TypewriterKeyboard-2026-12-10.ips").is_file())
+            self.assertEqual(res.diagnostics, [])
+
+    def test_devicectl_1001_listfiles_and_bulk_fail_emits_remediation(self) -> None:
+        from device_puller import PullResult, _pull_devicectl
+
+        def fake_run(cmd: Sequence[str], timeout: int = 30, env=None) -> Tuple[int, str, str]:
+            cmd_list = list(cmd)
+            if "list" in cmd_list and "devices" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "devices": [
+                                    {
+                                        "identifier": "DEV-1001B",
+                                        "connectionProperties": {"tunnelState": "connected"},
+                                        "hardwareProperties": {"udid": "UDID-1001B", "productType": "iPhone19,3"},
+                                        "deviceProperties": {"name": "iPhone 18 Pro Max", "osVersionNumber": "27.0"},
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+            if "info" in cmd_list and "files" in cmd_list:
+                return (
+                    1,
+                    "",
+                    'ERROR: The capability “List Files” is not supported by this device. (com.apple.dt.CoreDeviceError error 1001 (0x3E9))',
+                )
+            if "copy" in cmd_list and "from" in cmd_list:
+                return 1, "", "ERROR: Transfer Files not supported"
+            return 1, "", "unexpected"
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_dir = Path(td) / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            res = PullResult()
+            _pull_devicectl(raw_dir, res, run_cmd=fake_run, xcrun_path="/usr/bin/xcrun")
+            self.assertTrue(any("brew install libimobiledevice" in d for d in res.diagnostics))
+            self.assertTrue(any("pipx install pymobiledevice3" in d for d in res.diagnostics))
+
 
 if __name__ == "__main__":
     unittest.main()
