@@ -1913,6 +1913,94 @@ class ParseTests(unittest.TestCase):
             self.assertEqual(shown["state"], "done")
             self.assertEqual(shown["job"]["result"]["deleted_count"], 2)
 
+    def test_web_gemini_window_filtered_and_native_window_prioritized(self) -> None:
+        """Bug Fix 1: Web Gemini window (New chat + New notebook/Students/Scheduled, no native AXIdentifiers) is rejected."""
+        web_els = [
+            {"role": "AXButton", "label": "New chat", "element_token": "w1"},
+            {"role": "AXButton", "label": "Library", "element_token": "w2"},
+            {"role": "AXButton", "label": "Scheduled", "element_token": "w3"},
+            {"role": "AXButton", "label": "Students", "element_token": "w4"},
+            {"role": "AXButton", "label": "New notebook", "element_token": "w5"},
+        ]
+        self.assertFalse(q._window_has_gemini_ui(web_els))
+        for nav_word in ("New notebook", "Students", "Scheduled"):
+            self.assertIn(nav_word, q._composer_query())
+
+        wins = [
+            {"window_id": 41255, "pid": 777, "layer": 0, "is_on_screen": True},
+            {"window_id": 41001, "pid": 777, "layer": 0, "is_on_screen": True},
+            {"window_id": 41002, "pid": 777, "layer": 0, "is_on_screen": True},
+        ]
+
+        def fake_read(pid, wid, session, **kwargs):
+            if wid == 41255:
+                return True, web_els, "web"
+            if wid == 41001:
+                return True, [{"role": "AXButton", "label": "New chat", "element_token": "n1"}], "weak"
+            if wid == 41002:
+                return True, [
+                    {"role": "AXButton", "label": "New chat", "element_token": "m1"},
+                    {"role": "AXRow", "identifier": "sidebar.conversation.c_main", "label": "[管理] 总控", "element_token": "m2"},
+                    {"role": "AXButton", "identifier": "chat-input-mode-assign", "label": "Task", "element_token": "m3"},
+                ], "native"
+            return False, [], "unknown"
+
+        with mock.patch.object(q, "_read_elements", side_effect=fake_read):
+            sec_wid, _, _ = q._pick_verified_gemini_window(777, [wins[0]], "s-web", require_gemini_ui=True)
+            self.assertIsNone(sec_wid)
+            best_wid, _, _ = q._pick_verified_gemini_window(777, wins, "s-multi", require_gemini_ui=True)
+            self.assertEqual(best_wid, 41002)
+
+    def test_scroll_sidebar_cua_middle_anchor_and_130_360_coord_fallback(self) -> None:
+        """Bug Fix 2: No-coord fallback picks index min(len-1, 6), and token scroll refusal falls back to (x=130, y=360)."""
+        rows_no_coords = [{"identifier": f"sidebar.conversation.c_{i}", "element_token": f"t_{i}"} for i in range(15)]
+        self.assertEqual(q._pick_sidebar_scroll_anchor(rows_no_coords, direction="down"), "t_6")
+
+        scroll_calls: list[dict] = []
+
+        def fake_cua(tool, payload, timeout_s=8.0):
+            if tool == "scroll":
+                scroll_calls.append(dict(payload))
+                if "element_token" in payload:
+                    return False, {"effect": "refused"}, "element_outside_target_window"
+                return True, {"effect": "applied"}, ""
+            return True, {}, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua):
+            ok_sc = q._scroll_sidebar_cua(777, 101, "s-sc", direction="down", amount=10, sb_els=rows_no_coords)
+        self.assertTrue(ok_sc)
+        self.assertEqual(len(scroll_calls), 2)
+        self.assertEqual(scroll_calls[0].get("element_token"), "t_6")
+        self.assertNotIn("element_token", scroll_calls[1])
+        self.assertEqual((scroll_calls[1].get("x"), scroll_calls[1].get("y")), (130, 360))
+
+    def test_delete_wanjie_shanhai_prefix_and_tracker_status_mapping(self) -> None:
+        """Verify [完结] 山海 prefix validation, batch deletion, and '完结' -> '已完结' tracker auto-close."""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            q.ensure_dirs(q.queue_root())
+            rc_short, _ = q.cmd_delete(q.build_parser().parse_args(["delete", "--prefix", "[完结]"]))
+            self.assertEqual(rc_short, 2)
+            ns_sh = q.build_parser().parse_args(["delete", "--prefix", "[完结] 山海", "--priority", "94", "--urgent"])
+            self.assertEqual(ns_sh.max_delete, 50)
+            rc_sh, res_sh = q.cmd_delete(ns_sh)
+            self.assertEqual(rc_sh, 0, res_sh)
+
+            ok_safe, reason_safe = q._check_row_delete_safety(
+                {"identifier": "sidebar.conversation.c_sh1", "label": "[完结] 山海第一期归档"}
+            )
+            self.assertTrue(ok_safe, reason_safe)
+
+            fake_tracker = mock.MagicMock()
+            fake_tracker.cmd_close.return_value = (0, {"ok": True})
+            with mock.patch.object(q, "tracker", fake_tracker):
+                closed_ok, close_err = q._close_in_tracker_if_needed(
+                    {"id": res_sh["id"], "close_tracker": True, "summary": "山海清理"},
+                    "c_sh1",
+                    "[完结] 山海第一期归档",
+                )
+            self.assertTrue(closed_ok, close_err)
+            self.assertEqual(fake_tracker.cmd_close.call_args[0][0].status, "已完结")
+
 
 if __name__ == "__main__":
     unittest.main()

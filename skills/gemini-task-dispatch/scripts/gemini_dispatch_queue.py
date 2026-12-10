@@ -76,16 +76,18 @@ RENAME_TITLE_RE = re.compile(
     r"^(\[(待开始|进行中|已完成|已完结|阻塞|已废弃)\]\[[^\]]+\].+|\[管理\](\s*\S.*|\[[^\]]+\].+))$"
 )
 PROTECTED_MGMT_RE = re.compile(r"^\[管理\]")
-TERMINAL_STATUS_RE = re.compile(r"^\[(已完成|已完结|已废弃|阻塞)\]")
-DELETABLE_TERMINAL_RE = re.compile(r"^\[(已完成|已完结|已废弃)\]")
+TERMINAL_STATUS_RE = re.compile(r"^\[(已完成|已完结|完结|已废弃|阻塞)\]")
+TERMINAL_DELETE_PREFIX_RE = re.compile(r"^\[(已完成|已完结|完结|已废弃)\]")
+DELETABLE_TERMINAL_RE = TERMINAL_DELETE_PREFIX_RE
 ACTIVE_TASK_STATUS_RE = re.compile(r"^\[(进行中|待开始|阻塞)\]")
-DELETE_PREFIX_GATE_RE = re.compile(r"^\[(已完成|已完结|已废弃)\]\s*\S+")
+DELETE_PREFIX_GATE_RE = re.compile(r"^\[(已完成|已完结|完结|已废弃)\]\s*\S+")
 PHASES = ("composer_ready", "folder_attached", "pasted", "submitted", "renamed")
 POST_SEND_PHASES = ("submitted", "renamed")
 GEMINI_BUNDLE_ID = "com.google.GeminiMacOS"
 SETTINGS_TITLE_RE = re.compile(r"^(设置|Settings)\b", re.IGNORECASE)
 SEND_LABEL_RE = re.compile(r"^(提交|发送|Submit|Send)(\s*[（(]Return[)）])?$", re.IGNORECASE)
 NEW_CHAT_RE = re.compile(r"^(New chat|发起新对话|新对话)\b", re.IGNORECASE)
+WEB_GEMINI_NAV_RE = re.compile(r"^(New notebook|Students|Scheduled)$", re.IGNORECASE)
 TASK_MODE_RE = re.compile(r"^(Task|分配任务)$", re.IGNORECASE)
 FOLDERS_BTN_RE = re.compile(r"^(Folders|文件夹)$", re.IGNORECASE)
 CHIP_COUNT_RE = re.compile(r"\+\d+\b")
@@ -1100,6 +1102,9 @@ def _composer_query(*extra: str) -> str:
         "New chat",
         "发起新对话",
         "新对话",
+        "New notebook",
+        "Students",
+        "Scheduled",
         "usage limit",
         "Tasks will be",
         "上限",
@@ -1112,11 +1117,32 @@ def _composer_query(*extra: str) -> str:
     return "|".join(parts)
 
 
+def _window_has_native_gemini_ident(els: list[dict[str, Any]]) -> bool:
+    return any(
+        _el_ident(el).startswith("sidebar.conversation.")
+        or _el_ident(el) in ("chat_input_text_field", "chat-input-mode-assign")
+        for el in els
+    )
+
+
+def _window_has_priority_native_ui(els: list[dict[str, Any]]) -> bool:
+    return any(
+        _el_ident(el).startswith("sidebar.conversation.")
+        or _el_ident(el) == "chat-input-mode-assign"
+        for el in els
+    )
+
+
+def _window_has_web_gemini_nav(els: list[dict[str, Any]]) -> bool:
+    return any(WEB_GEMINI_NAV_RE.match(_el_label(el).strip()) for el in els if _el_label(el))
+
+
 def _window_has_gemini_ui(els: list[dict[str, Any]]) -> bool:
+    if _window_has_native_gemini_ident(els):
+        return True
+    if _window_has_web_gemini_nav(els):
+        return False
     for el in els:
-        ident = _el_ident(el)
-        if ident.startswith("sidebar.conversation.") or ident in ("chat_input_text_field", "chat-input-mode-assign"):
-            return True
         if _el_role(el) in ("button", "axbutton") and NEW_CHAT_RE.search(_el_label(el)):
             return True
     return False
@@ -1125,11 +1151,18 @@ def _window_has_gemini_ui(els: list[dict[str, Any]]) -> bool:
 def _pick_verified_gemini_window(
     pid: int, wins: list[dict[str, Any]], session: str, *, require_gemini_ui: bool = False
 ) -> tuple[Optional[int], list[dict[str, Any]], str]:
-    """Choose an on-screen Gemini.app window whose AX tree is non-empty (preferring one with sidebar/composer)."""
+    """Choose an on-screen Gemini.app window whose AX tree is non-empty (preferring native sidebar/assign UI)."""
+    ui_fallback_wid: Optional[int] = None
+    ui_fallback_els: list[dict[str, Any]] = []
     fallback_wid: Optional[int] = None
     fallback_els: list[dict[str, Any]] = []
     last_err = "empty AX tree"
     for w in wins:
+        try:
+            if int(w.get("layer") or 0) != 0:
+                continue
+        except (TypeError, ValueError):
+            pass
         wid = int(w["window_id"])
         ok, els, md = _read_elements(pid, wid, session, query=_composer_query(), max_elements=800, max_depth=12)
         if not ok or not els:
@@ -1145,11 +1178,31 @@ def _pick_verified_gemini_window(
         if any(_el_ident(e) == "settings_search_field" for e in els):
             last_err = f"win={wid} is Settings window"
             continue
+        if _window_has_gemini_ui(els) and not _window_has_priority_native_ui(els):
+            ok_sb, sb_probe, _ = _read_elements(
+                pid,
+                wid,
+                session,
+                query="sidebar.conversation.|chat-input-mode-assign|New notebook|Students|Scheduled",
+                max_elements=80,
+            )
+            if ok_sb and sb_probe:
+                els = list(els) + [e for e in sb_probe if e not in els]
         if _window_has_gemini_ui(els):
-            return wid, els, ""
+            if _window_has_priority_native_ui(els):
+                return wid, els, ""
+            if ui_fallback_wid is None:
+                ui_fallback_wid = wid
+                ui_fallback_els = els
+            continue
+        if _window_has_web_gemini_nav(els):
+            last_err = f"win={wid} is non-native Web Gemini window"
+            continue
         if not require_gemini_ui and fallback_wid is None:
             fallback_wid = wid
             fallback_els = els
+    if ui_fallback_wid is not None:
+        return ui_fallback_wid, ui_fallback_els, ""
     if fallback_wid is not None:
         return fallback_wid, fallback_els, ""
     return None, [], last_err
@@ -1942,9 +1995,14 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if conv_id.startswith("sidebar.conversation."):
         conv_id = conv_id.replace("sidebar.conversation.", "", 1)
     match_title = (args.match_title or "").strip()
-    prefixes = [str(p).strip() for p in (getattr(args, "prefixes", None) or []) if str(p).strip()]
+    raw_pf = getattr(args, "prefixes", None) or getattr(args, "prefix", None)
+    if isinstance(raw_pf, (list, tuple)):
+        prefixes = [str(p).strip() for p in raw_pf if str(p).strip()]
+    else:
+        s_pf = str(raw_pf or "").strip()
+        prefixes = [s_pf] if s_pf else []
     allow_untagged = bool(getattr(args, "allow_untagged", False))
-    max_delete = max(1, int(getattr(args, "max_delete", 80) or 80))
+    max_delete = max(1, int(getattr(args, "max_delete", 50) or 50))
 
     if not conv_id and not match_title and not prefixes:
         return 2, {
@@ -1978,11 +2036,11 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "action": "delete",
                 "error": f"refused_active_task: prefix {p!r} targets active/blocked conversations",
             }
-        if not DELETE_PREFIX_GATE_RE.match(p):
+        if not TERMINAL_DELETE_PREFIX_RE.match(p) or len(p) < 5 or not DELETE_PREFIX_GATE_RE.match(p):
             return 2, {
                 "ok": False,
                 "action": "delete",
-                "error": f"prefix {p!r} must start with [已完成], [已完结], or [已废弃] followed by a non-empty project/title scope",
+                "error": f"prefix {p!r} must start with [已完成], [已完结], [完结], or [已废弃] (len>=5) followed by a non-empty project/title scope",
             }
 
     if match_title:
@@ -2039,6 +2097,7 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "title": f"delete:{target_desc}",
             "conversation_id": conv_id,
             "match_title": match_title,
+            "prefix": prefixes[0] if len(prefixes) == 1 else (",".join(prefixes) if prefixes else ""),
             "prefixes": prefixes,
             "max_delete": max_delete,
             "allow_untagged": bool(allow_untagged and conv_id),
@@ -4443,8 +4502,8 @@ def _pick_sidebar_scroll_anchor(
         in_band.sort(key=lambda item: item[0])
         return in_band[-1][1] if direction == "down" else in_band[0][1]
 
-    # Safe near-top fallback (index 0..2 are near the top of the rendered sidebar, avoiding off-screen tail rows)
-    idx = min(2, len(rows) - 1) if direction == "down" else 0
+    # Safe middle-upper fallback (index min(6, len-1) avoids both pinned top header and off-viewport tail rows)
+    idx = min(6, len(rows) - 1) if direction == "down" else 0
     return str(rows[idx]["element_token"])
 
 
@@ -4461,7 +4520,7 @@ def _scroll_sidebar_cua(
     anchor_tok = _pick_sidebar_scroll_anchor(sb_els, direction=direction, win_geom=win_geom)
     target = {"kind": "window", "pid": pid, "window_id": win_id}
     if anchor_tok:
-        ok_sc, _, err_sc = cua_call(
+        ok_sc, sc_data, _ = cua_call(
             "scroll",
             {
                 "target": target,
@@ -4472,25 +4531,44 @@ def _scroll_sidebar_cua(
             },
             timeout_s=8.0,
         )
-        if ok_sc:
+        eff_sc = str((sc_data or {}).get("effect") or "").lower() if isinstance(sc_data, dict) else ""
+        if ok_sc and eff_sc not in ("refused", "not_applied", "failed"):
             return True
+    # Immediate fallback: scroll without element_token at safe window-relative sidebar coordinates (130, 360)
+    ok_rel, rel_data, _ = cua_call(
+        "scroll",
+        {
+            "target": target,
+            "x": 130,
+            "y": 360,
+            "direction": direction,
+            "amount": amount,
+            "session": session,
+        },
+        timeout_s=8.0,
+    )
+    eff_rel = str((rel_data or {}).get("effect") or "").lower() if isinstance(rel_data, dict) else ""
+    if ok_rel and eff_rel not in ("refused", "not_applied", "failed"):
+        return True
     if win_geom and win_geom.get("height", 0) > 160:
         sx = int(win_geom.get("x", 0)) + 130
         sy = int(win_geom.get("y", 0)) + min(max(220, int(win_geom["height"]) // 2), 450)
-        ok_xy, _, _ = cua_call(
-            "scroll",
-            {
-                "target": target,
-                "x": sx,
-                "y": sy,
-                "direction": direction,
-                "amount": amount,
-                "session": session,
-            },
-            timeout_s=8.0,
-        )
-        if ok_xy:
-            return True
+        if (sx, sy) != (130, 360):
+            ok_xy, xy_data, _ = cua_call(
+                "scroll",
+                {
+                    "target": target,
+                    "x": sx,
+                    "y": sy,
+                    "direction": direction,
+                    "amount": amount,
+                    "session": session,
+                },
+                timeout_s=8.0,
+            )
+            eff_xy = str((xy_data or {}).get("effect") or "").lower() if isinstance(xy_data, dict) else ""
+            if ok_xy and eff_xy not in ("refused", "not_applied", "failed"):
+                return True
     ok_w, _, _ = cua_call(
         "scroll",
         {"target": target, "direction": direction, "amount": amount, "session": session},
@@ -5126,7 +5204,8 @@ def _close_in_tracker_if_needed(job: dict[str, Any], conv_id: str, final_title: 
     if tracker is None or not conv_id:
         return False, ""
     m = TERMINAL_STATUS_RE.match(final_title)
-    terminal_status = m.group(1) if m else ""
+    raw_terminal = m.group(1) if m else ""
+    terminal_status = "已完结" if raw_terminal == "完结" else raw_terminal
     should_close = bool(job.get("close_tracker"))
     if not should_close and terminal_status:
         with contextlib.suppress(Exception):
@@ -5642,8 +5721,9 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
     session = f"qdel-{jid}-{secrets.token_hex(3)}"
     conv_id = str(job.get("conversation_id") or "").strip()
     match_title = str(job.get("match_title") or "").strip()
-    prefixes = [str(p).strip() for p in (job.get("prefixes") or []) if str(p).strip()]
-    max_delete = max(1, int(job.get("max_delete") or 80))
+    raw_job_pf = job.get("prefixes") or ([job["prefix"]] if job.get("prefix") else [])
+    prefixes = [str(p).strip() for p in raw_job_pf if str(p).strip()]
+    max_delete = max(1, int(job.get("max_delete") or 50))
     allow_untagged = bool(job.get("allow_untagged", False) and conv_id)
 
     pid: Optional[int] = None
@@ -6404,7 +6484,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         help="Batch-delete all sidebar conversations starting with this terminal-tagged prefix (repeatable, e.g. '[已完成][gemini-allow]').",
     )
-    dl.add_argument("--max-delete", type=int, default=80, help="Maximum conversations to delete in batch mode (default 80).")
+    dl.add_argument("--max-delete", type=int, default=50, help="Maximum conversations to delete in batch mode (default 50).")
     dl.add_argument("--allow-untagged", action="store_true", help="Allow deleting an untagged conversation ONLY with explicit --conversation-id (never overrides [管理] or [进行中]/[阻塞]).")
     dl.add_argument("--close-tracker", dest="close_tracker", action="store_true", default=True, help="Close deleted conversations in gemini-task-tracker (default: enabled).")
     dl.add_argument("--no-close-tracker", dest="close_tracker", action="store_false", help="Do not touch gemini-task-tracker.")
