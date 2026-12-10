@@ -457,6 +457,8 @@ def register_task_entry(
     notes: str = "",
 ) -> dict[str, Any]:
     """Register or update a tracked Gemini task in the persistent ledger."""
+    if (title or "").strip().startswith("[管理]"):
+        raise ValueError(f"Protected [管理] conversation cannot be registered in task tracker: {title!r}")
     if status not in ACTIVE_STATUSES:
         raise ValueError(f"Initial task status must be one of {ACTIVE_STATUSES}, got: {status!r}")
     conv_id = conversation_id.strip()
@@ -639,6 +641,7 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         row
         for conv_id, row in rows.items()
         if conv_id not in tracked_conv_ids
+        and not str(row.get("title") or "").strip().startswith("[管理]")
         and (row.get("title_status") in ACTIVE_STATUSES or row.get("ui_state") in {"in_progress", "needs_attention"})
     ]
 
