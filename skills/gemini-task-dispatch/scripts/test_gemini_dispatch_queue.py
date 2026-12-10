@@ -1084,7 +1084,7 @@ class ParseTests(unittest.TestCase):
             repo.mkdir(parents=True)
             state_dir = base / "state"
             parser = q.build_parser()
-            with mock.patch.dict(os.environ, {"GEMINI_STATE_DIR": str(state_dir)}), \
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}), \
                  mock.patch.object(q.Path, "home", return_value=fake_home):
                 args_default = parser.parse_args(["add", "--title", "[进行中][Demo]默认主目录", "--dir", str(repo), "--prompt", "check status"])
                 rc1, res1 = q.cmd_add(args_default)
@@ -1112,7 +1112,7 @@ class ParseTests(unittest.TestCase):
             ext_repo.mkdir(parents=True)
             state_dir = base / "state"
 
-            with mock.patch.dict(os.environ, {"GEMINI_STATE_DIR": str(state_dir)}), \
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}), \
                  mock.patch.object(q.Path, "home", return_value=fake_home):
                 # 1) External existing dir + non-existent child worktree auto-inferred into extra_dirs
                 prompt_ext = f"请同步 {ext_repo} 并在 {ext_root}/new-wt-x 创建 worktree"
@@ -1573,6 +1573,164 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(state["goto_modes"], ["background", "foreground"])
         self.assertEqual(state["typed_path"], home_path)
         self.assertEqual(state["chip"], Path(home_path).name)
+
+    def test_nsopenpanel_sequential_tokens_and_preexisting_empty_textfield(self):
+        """Regression test: sequential per-snapshot tokens (e1..eN) + pre-existing empty AXTextField in NSOpenPanel."""
+        target_dir = str(Path.home())
+        state = {"open_panel": False, "goto_open": False, "path_val": "", "chip": "Folders"}
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if state["open_panel"]:
+                    wins.append({"window_id": 99, "pid": 123, "layer": 0, "title": "Open", "identifier": "open-panel", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "e2":
+                    state["open_panel"] = True
+                elif tok == "e5" and state["path_val"] == target_dir and not state["goto_open"]:
+                    state["open_panel"] = False
+                    state["chip"] = Path(target_dir).name
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                state["goto_open"] = True
+                return True, {"effect": "applied"}, ""
+            if tool == "set_value" and state["goto_open"]:
+                # e4 is the newly inserted GoToFolder field (even though e4 existed in pre_op_els as OKButton!)
+                if payload.get("element_token") == "e4":
+                    state["path_val"] = str(payload.get("value") or "")
+                return True, {"effect": "applied"}, ""
+            if tool == "press_key" and payload.get("key") == "return":
+                if state["goto_open"] and state["path_val"] == target_dir:
+                    state["goto_open"] = False
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 99:
+                if not state["goto_open"]:
+                    # Pre-Cmd+Shift+G (and post-Return): sequential e1..e4/e5, WITH a pre-existing empty AXTextField (e1)!
+                    return True, [
+                        {"role": "AXTextField", "value": "", "label": "", "element_token": "e1"},
+                        {"role": "AXTextField", "value": "Applications", "element_token": "e2"},
+                        {"role": "AXTextField", "identifier": "NSSearchField", "placeholder": "Search", "element_token": "e3"},
+                        {"role": "AXButton", "identifier": "OKButton", "label": "Open", "enabled": True, "element_token": "e5" if state["path_val"] else "e4"},
+                    ], "OpenPanel"
+                # Post-Cmd+Shift+G: anonymous empty GoToFolder AXTextField gets sequential token 'e4' (which collided with pre_op_els!)
+                return True, [
+                    {"role": "AXTextField", "value": "", "label": "", "element_token": "e1"},
+                    {"role": "AXTextField", "value": "Applications", "element_token": "e2"},
+                    {"role": "AXTextField", "identifier": "NSSearchField", "placeholder": "Search", "element_token": "e3"},
+                    {"role": "AXTextField", "value": state["path_val"], "label": "", "element_token": "e4"},
+                    {"role": "AXButton", "identifier": "OKButton", "label": "Open", "enabled": True, "element_token": "e5"},
+                ], "OpenPanel+GoTo"
+            if "Add new folder" in query:
+                return True, [
+                    {"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "e2"},
+                ], "Add new folder..."
+            return True, [
+                {"role": "AXButton", "label": state["chip"], "enabled": True, "element_token": "e1"},
+            ], state["chip"]
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            q._reset_active_trace()
+            ok, reason = q._attach_one_folder_cua(123, 1, target_dir, "s-seq-tok")
+
+        self.assertTrue(ok, reason)
+        self.assertEqual(state["path_val"], target_dir)
+        self.assertEqual(state["chip"], Path(target_dir).name)
+
+    def test_nsopenpanel_spaced_service_popover_and_home_shortcut_fallback(self):
+        """Verify floating GoToFolder window owned by 'Open and Save Panel Service' (with spaces, title='') and Cmd+Shift+H ~ fallback."""
+        ext_dir = "/Volumes/WorkSSD/repo"
+        st_a = {"open_panel": False, "popover": False, "path_val": "", "chip": "Folders"}
+
+        def fake_cua_a(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                if payload.get("pid") == 123:
+                    wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                    if st_a["open_panel"]:
+                        wins.append({"window_id": 99, "pid": 123, "layer": 0, "title": "Open", "identifier": "open-panel", "is_on_screen": True})
+                    return True, {"windows": wins}, ""
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if st_a["open_panel"]:
+                    wins.append({"window_id": 99, "pid": 123, "layer": 0, "title": "Open", "identifier": "open-panel", "is_on_screen": True})
+                if st_a["popover"]:
+                    wins.append({"window_id": 555, "pid": 888, "app_name": "Open and Save Panel Service", "title": "", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "e_add":
+                    st_a["open_panel"] = True
+                elif tok == "e_ok" and st_a["path_val"] == ext_dir and not st_a["popover"]:
+                    st_a["open_panel"] = False
+                    st_a["chip"] = "repo"
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                st_a["popover"] = True
+                return True, {"effect": "applied"}, ""
+            if tool == "set_value" and payload.get("pid") == 888 and payload.get("element_token") == "p1":
+                st_a["path_val"] = str(payload.get("value") or "")
+                return True, {"effect": "applied"}, ""
+            if tool == "press_key" and payload.get("key") == "return" and st_a["popover"]:
+                st_a["popover"] = False
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read_a(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 555:
+                return True, [{"role": "AXTextField", "value": st_a["path_val"] or "/", "element_token": "p1"}], "popover"
+            if wid == 99:
+                return True, [{"role": "AXButton", "identifier": "OKButton", "label": "Select Folder", "enabled": True, "element_token": "e_ok"}], "Open"
+            if "Add new folder" in query:
+                return True, [{"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "e_add"}], "menu"
+            return True, [{"role": "AXButton", "label": st_a["chip"], "enabled": True, "element_token": "e_f"}], st_a["chip"]
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_a), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_a), \
+             mock.patch.object(q.time, "sleep"):
+            ok_a, reason_a = q._attach_one_folder_cua(123, 1, ext_dir, "s-spaced-svc")
+        self.assertTrue(ok_a, reason_a)
+        self.assertEqual(st_a["path_val"], ext_dir)
+
+        home_dir = str(Path.home())
+        st_b = {"open_panel": False, "at_home": False, "chip": "Folders"}
+
+        def fake_cua_b(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if st_b["open_panel"]:
+                    wins.append({"window_id": 99, "pid": 123, "layer": 0, "title": "Open", "identifier": "open-panel", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "e_add":
+                    st_b["open_panel"] = True
+                elif tok == "e_ok" and st_b["at_home"]:
+                    st_b["open_panel"] = False
+                    st_b["chip"] = Path(home_dir).name
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "h"]:
+                st_b["at_home"] = True
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read_b(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 99:
+                return True, [{"role": "AXButton", "label": "Select Folder", "enabled": True, "element_token": "e_ok"}], "Open"
+            if "Add new folder" in query:
+                return True, [{"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "e_add"}], "menu"
+            return True, [{"role": "AXButton", "label": st_b["chip"], "enabled": True, "element_token": "e_f"}], st_b["chip"]
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_b), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_b), \
+             mock.patch.object(q.time, "sleep"):
+            ok_b, reason_b = q._attach_one_folder_cua(123, 1, home_dir, "s-home-shortcut")
+        self.assertTrue(ok_b, reason_b)
+        self.assertTrue(st_b["at_home"])
 
 
 if __name__ == "__main__":
