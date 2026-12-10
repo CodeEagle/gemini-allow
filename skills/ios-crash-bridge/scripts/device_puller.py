@@ -428,6 +428,50 @@ def _pull_devicectl(
                 summary = _summarize_devicectl_error(rc_ls, out_ls, err_ls, files_json)
                 msg = f"devicectl 枚举 {dev_name} ({udid[:12]}) systemCrashLogs 失败: {summary}"
                 result.warnings.append(msg)
+
+                low_summary = summary.lower()
+                is_listfiles_unsupported = (
+                    "coredeviceerror:1001" in low_summary
+                    or "error 1001" in low_summary
+                    or "listfiles" in low_summary
+                    or "list files" in low_summary
+                )
+                if is_listfiles_unsupported:
+                    bulk_stage = tmp_root / f"bulk_{dev_idx}"
+                    bulk_stage.mkdir(parents=True, exist_ok=True)
+                    rc_bk, out_bk, err_bk = _exec(
+                        [
+                            xcrun,
+                            "devicectl",
+                            "device",
+                            "copy",
+                            "from",
+                            "--device",
+                            udid,
+                            "--domain-type",
+                            "systemCrashLogs",
+                            "--source",
+                            ".",
+                            "--destination",
+                            str(bulk_stage),
+                        ],
+                        timeout=35,
+                    )
+                    synced_bk = _sync_ips_tree(bulk_stage, raw_dir) if rc_bk == 0 else []
+                    if synced_bk:
+                        result.copied_files.extend(synced_bk)
+                        result.warnings.append(
+                            f"devicectl listFiles 不受支持（CoreDeviceError 1001），已自动通过整目录兜底拷贝拉取 {len(synced_bk)} 个崩溃日志。"
+                        )
+                        continue
+                    bk_summary = _summarize_devicectl_error(rc_bk, out_bk, err_bk)
+                    result.diagnostics.append(
+                        f"{msg}；整目录兜底拷贝（--source .）同样未拉到文件（{bk_summary}）。"
+                        "建议在宿主机安装 `brew install libimobiledevice`（提供 `idevicecrashreport -k`）或 `pipx install pymobiledevice3` "
+                        "以绕过 CoreDevice `listFiles` 限制直拉崩溃日志；或检查 iPhone「开发者模式」、解锁信任状态及 Xcode Devices & Simulators 的 DDI 配对。"
+                    )
+                    continue
+
                 result.diagnostics.append(msg)
                 continue
 

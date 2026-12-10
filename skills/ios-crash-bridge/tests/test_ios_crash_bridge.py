@@ -499,6 +499,102 @@ class TestIOSCrashBridge(unittest.TestCase):
         self.assertTrue(matches_filter(j_parsed, process_filter="Typewriter", since_hours=24, now_utc=now))
         self.assertFalse(matches_filter(j_parsed, process_filter="BitDance", since_hours=24, now_utc=now))
 
+    def test_devicectl_1001_listfiles_fallback_bulk_copy_succeeds(self) -> None:
+        from device_puller import PullResult, _pull_devicectl
+
+        crash_payload = _make_crash_309("2026-12-10 08:00:00.00 +0000")
+        bulk_called = []
+
+        def fake_run(cmd: Sequence[str], timeout: int = 30, env=None) -> Tuple[int, str, str]:
+            cmd_list = list(cmd)
+            if "list" in cmd_list and "devices" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "devices": [
+                                    {
+                                        "identifier": "DEV-1001",
+                                        "connectionProperties": {"tunnelState": "connected"},
+                                        "hardwareProperties": {"udid": "UDID-1001", "productType": "iPhone19,3"},
+                                        "deviceProperties": {"name": "iPhone 18 Pro Max", "osVersionNumber": "27.0"},
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+            if "info" in cmd_list and "files" in cmd_list:
+                return (
+                    1,
+                    "",
+                    'ERROR: The capability “List Files” is not supported by this device. (com.apple.dt.CoreDeviceError error 1001 (0x3E9))',
+                )
+            if "copy" in cmd_list and "from" in cmd_list:
+                src = cmd_list[cmd_list.index("--source") + 1]
+                dst = Path(cmd_list[cmd_list.index("--destination") + 1])
+                bulk_called.append(src)
+                dst.mkdir(parents=True, exist_ok=True)
+                (dst / "TypewriterKeyboard-2026-12-10.ips").write_text(crash_payload, encoding="utf-8")
+                return 0, "", ""
+            return 1, "", "unexpected"
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_dir = Path(td) / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            res = PullResult()
+            _pull_devicectl(raw_dir, res, run_cmd=fake_run, xcrun_path="/usr/bin/xcrun")
+            self.assertEqual(bulk_called, ["."])
+            self.assertEqual(len(res.copied_files), 1)
+            self.assertTrue((raw_dir / "TypewriterKeyboard-2026-12-10.ips").is_file())
+            self.assertEqual(res.diagnostics, [])
+
+    def test_devicectl_1001_listfiles_and_bulk_fail_emits_remediation(self) -> None:
+        from device_puller import PullResult, _pull_devicectl
+
+        def fake_run(cmd: Sequence[str], timeout: int = 30, env=None) -> Tuple[int, str, str]:
+            cmd_list = list(cmd)
+            if "list" in cmd_list and "devices" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "devices": [
+                                    {
+                                        "identifier": "DEV-1001B",
+                                        "connectionProperties": {"tunnelState": "connected"},
+                                        "hardwareProperties": {"udid": "UDID-1001B", "productType": "iPhone19,3"},
+                                        "deviceProperties": {"name": "iPhone 18 Pro Max", "osVersionNumber": "27.0"},
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+            if "info" in cmd_list and "files" in cmd_list:
+                return (
+                    1,
+                    "",
+                    'ERROR: The capability “List Files” is not supported by this device. (com.apple.dt.CoreDeviceError error 1001 (0x3E9))',
+                )
+            if "copy" in cmd_list and "from" in cmd_list:
+                return 1, "", "ERROR: Transfer Files not supported"
+            return 1, "", "unexpected"
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_dir = Path(td) / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            res = PullResult()
+            _pull_devicectl(raw_dir, res, run_cmd=fake_run, xcrun_path="/usr/bin/xcrun")
+            self.assertTrue(any("brew install libimobiledevice" in d for d in res.diagnostics))
+            self.assertTrue(any("pipx install pymobiledevice3" in d for d in res.diagnostics))
+
 
 if __name__ == "__main__":
     unittest.main()
