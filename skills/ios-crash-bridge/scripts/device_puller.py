@@ -323,6 +323,177 @@ def _summarize_devicectl_error(rc: int, stdout: str, stderr: str, json_path: Opt
     return " | ".join(parts)
 
 
+def _is_devicectl_simulator(device: Dict[str, object]) -> bool:
+    """Return True if a `devicectl list devices` entry represents an Xcode Simulator."""
+    props = device.get("properties") if isinstance(device.get("properties"), dict) else {}
+    hw = device.get("hardwareProperties") if isinstance(device.get("hardwareProperties"), dict) else {}
+    props_hw = props.get("hardware") if isinstance(props.get("hardware"), dict) else {}
+    dp = device.get("deviceProperties") if isinstance(device.get("deviceProperties"), dict) else {}
+    props_state = props.get("state") if isinstance(props.get("state"), dict) else {}
+
+    realities = (
+        str(hw.get("reality") or "").strip().lower(),
+        str(props_hw.get("reality") or "").strip().lower(),
+    )
+    if "simulated" in realities:
+        return True
+
+    visibilities = (
+        str(device.get("visibilityClass") or "").strip().lower(),
+        str(props_state.get("visibilityClass") or "").strip().lower(),
+    )
+    if "simulators" in visibilities:
+        return True
+
+    providers = (
+        str(dp.get("provider") or ""),
+        str(props_state.get("provider") or ""),
+        str(props.get("provider") or ""),
+        str(device.get("provider") or ""),
+    )
+    if any("coresimulator" in p.lower() for p in providers if p):
+        return True
+
+    return False
+
+
+def _extract_devicectl_os_version(dp: Dict[str, object], props_sw: Dict[str, object]) -> str:
+    ver = dp.get("osVersionNumber")
+    if isinstance(ver, str) and ver.strip():
+        return ver.strip()
+    sw_ver = props_sw.get("osVersionNumber")
+    if isinstance(sw_ver, dict):
+        sv = sw_ver.get("stringValue")
+        if isinstance(sv, str) and sv.strip():
+            return sv.strip()
+    elif isinstance(sw_ver, str) and sw_ver.strip():
+        return sw_ver.strip()
+    return ""
+
+
+def _select_devicectl_physical_devices(
+    devices: Sequence[object],
+) -> List[Dict[str, str]]:
+    """Filter out Xcode Simulators and return prioritized physical iOS device targets."""
+    ranked: List[Tuple[Tuple[int, str, str], Dict[str, str]]] = []
+    seen_ids: set[str] = set()
+
+    for d in devices:
+        if not isinstance(d, dict):
+            continue
+        if _is_devicectl_simulator(d):
+            continue
+
+        props = d.get("properties") if isinstance(d.get("properties"), dict) else {}
+        conn = d.get("connectionProperties") if isinstance(d.get("connectionProperties"), dict) else {}
+        props_conn = props.get("connection") if isinstance(props.get("connection"), dict) else {}
+        hw = d.get("hardwareProperties") if isinstance(d.get("hardwareProperties"), dict) else {}
+        props_hw = props.get("hardware") if isinstance(props.get("hardware"), dict) else {}
+        dp = d.get("deviceProperties") if isinstance(d.get("deviceProperties"), dict) else {}
+        props_state = props.get("state") if isinstance(props.get("state"), dict) else {}
+        props_sw = props.get("software") if isinstance(props.get("software"), dict) else {}
+
+        reality = str(hw.get("reality") or props_hw.get("reality") or "").strip().lower()
+        if reality and reality != "physical":
+            continue
+
+        pairing_state = str(
+            conn.get("pairingState") or props_conn.get("pairingState") or ""
+        ).strip().lower()
+        tunnel_state = str(
+            conn.get("tunnelState") or props_conn.get("state") or ""
+        ).strip().lower()
+        transport_type = str(
+            conn.get("transportType") or props_conn.get("transportType") or ""
+        ).strip().lower()
+
+        if pairing_state:
+            if pairing_state != "paired":
+                continue
+        else:
+            # Backwards compatibility for minimal device dicts without pairingState
+            if not (
+                tunnel_state in {"connected", "available"}
+                or transport_type == "wired"
+                or reality == "physical"
+            ):
+                continue
+
+        udid = str(hw.get("udid") or props_hw.get("udid") or "").strip()
+        core_id = str(d.get("identifier") or "").strip()
+        target_id = udid or core_id
+        if not target_id or target_id in seen_ids:
+            continue
+        seen_ids.add(target_id)
+
+        dev_name = str(
+            dp.get("name")
+            or props_state.get("name")
+            or hw.get("marketingName")
+            or props_hw.get("marketingName")
+            or "iOS Device"
+        ).strip()
+        product_type = str(hw.get("productType") or props_hw.get("productType") or "").strip()
+        os_version = _extract_devicectl_os_version(dp, props_sw)
+
+        is_wired = transport_type == "wired"
+        is_active = tunnel_state in {"connected", "available"}
+        if is_wired and is_active:
+            tier = 0
+        elif is_wired:
+            tier = 1
+        elif is_active:
+            tier = 2
+        else:
+            tier = 3
+
+        info = {
+            "backend": "devicectl",
+            "udid": target_id,
+            "core_identifier": core_id,
+            "name": dev_name,
+            "product_type": product_type,
+            "os_version": os_version,
+            "transport_type": transport_type,
+            "tunnel_state": tunnel_state,
+        }
+        ranked.append(((tier, dev_name.lower(), target_id), info))
+
+    ranked.sort(key=lambda item: item[0])
+    return [info for _, info in ranked]
+
+
+def _extract_process_filter_tokens(process_filter: Optional[str]) -> List[str]:
+    """Split a process_filter string (e.g. 'Typewriter|KeyboardSmith|Keysmith') into lowercase tokens."""
+    if not process_filter:
+        return []
+    raw = str(process_filter).strip()
+    if not raw or raw == "*":
+        return []
+    tokens: List[str] = []
+    for part in re.split(r"[|,\s]+", raw):
+        tok = part.strip().lower()
+        if tok and tok != "*" and tok not in tokens:
+            tokens.append(tok)
+    # Expand known Typewriter/KeyboardSmith/Keysmith aliases if any one is requested
+    alias_group = ("typewriter", "keyboardsmith", "keysmith")
+    if any(t in alias_group for t in tokens):
+        for alias in alias_group:
+            if alias not in tokens:
+                tokens.append(alias)
+    return tokens
+
+
+def _devicectl_entry_priority(entry: Dict[str, object], process_tokens: Sequence[str]) -> int:
+    """Priority tier for copying: 0=matches process_filter, 1=JetsamEvent, 2=other crash/diagnostic."""
+    low_name = str(entry.get("name") or "").lower()
+    if process_tokens and any(tok in low_name for tok in process_tokens):
+        return 0
+    if low_name.startswith("jetsamevent"):
+        return 1
+    return 2
+
+
 def _pull_devicectl(
     raw_dir: Path,
     result: PullResult,
@@ -332,8 +503,9 @@ def _pull_devicectl(
     now_utc: Optional[datetime] = None,
     copy_budget_seconds: float = DEFAULT_DEVICECTL_COPY_BUDGET_SECONDS,
     max_copy_files: int = DEFAULT_DEVICECTL_MAX_COPY_FILES,
+    process_filter: Optional[str] = None,
 ) -> bool:
-    """List connected iOS devices and incrementally pull systemCrashLogs via `xcrun devicectl`."""
+    """List connected physical iOS devices and incrementally pull systemCrashLogs via `xcrun devicectl`."""
     xcrun = xcrun_path or _find_tool("xcrun")
     if not xcrun:
         return False
@@ -364,30 +536,22 @@ def _pull_devicectl(
         if "devicectl" not in result.backends_available:
             result.backends_available.append("devicectl")
 
-        device_targets: List[Tuple[str, str]] = []
+        device_targets: List[Dict[str, str]] = []
         try:
             data = json.loads(devices_json.read_text(encoding="utf-8"))
             devs = data.get("result", {}).get("devices", [])
-            for d in devs:
-                if not isinstance(d, dict):
-                    continue
-                conn = d.get("connectionProperties", {}) or {}
-                if conn.get("tunnelState") in {"connected", "available"} or conn.get("transportType") == "wired":
-                    hw = d.get("hardwareProperties", {}) or {}
-                    dp = d.get("deviceProperties", {}) or {}
-                    udid = str(hw.get("udid") or d.get("identifier") or "")
-                    dev_name = str(dp.get("name") or "iOS Device")
-                    result.connected_devices.append(
-                        {
-                            "backend": "devicectl",
-                            "udid": udid,
-                            "name": dev_name,
-                            "product_type": str(hw.get("productType") or ""),
-                            "os_version": str(dp.get("osVersionNumber") or ""),
-                        }
-                    )
-                    if udid:
-                        device_targets.append((udid, dev_name))
+            if isinstance(devs, list):
+                device_targets = _select_devicectl_physical_devices(devs)
+            for info in device_targets:
+                result.connected_devices.append(
+                    {
+                        "backend": info["backend"],
+                        "udid": info["udid"],
+                        "name": info["name"],
+                        "product_type": info["product_type"],
+                        "os_version": info["os_version"],
+                    }
+                )
         except Exception as exc:
             result.warnings.append(f"xcrun devicectl list devices JSON 解析失败: {exc}")
             return False
@@ -404,9 +568,32 @@ def _pull_devicectl(
 
         copy_stage = tmp_root / "copied"
         copy_stage.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + max(5.0, float(copy_budget_seconds))
+        process_tokens = _extract_process_filter_tokens(process_filter)
 
-        for dev_idx, (udid, dev_name) in enumerate(device_targets):
+        for dev_idx, dev_info in enumerate(device_targets):
+            udid = dev_info["udid"]
+            dev_name = dev_info["name"]
+            tunnel_state = dev_info.get("tunnel_state", "")
+
+            # For paired physical devices currently idle/disconnected (e.g. localNetwork),
+            # warm up CoreDevice on-demand TCP tunnel before listing crash logs.
+            if tunnel_state == "disconnected":
+                details_json = tmp_root / f"details_{dev_idx}.json"
+                _exec(
+                    [
+                        xcrun,
+                        "devicectl",
+                        "device",
+                        "info",
+                        "details",
+                        "--device",
+                        udid,
+                        "--json-output",
+                        str(details_json),
+                    ],
+                    timeout=15,
+                )
+
             files_json = tmp_root / f"files_{dev_idx}.json"
             rc_ls, out_ls, err_ls = _exec(
                 [
@@ -436,34 +623,37 @@ def _pull_devicectl(
                     or "listfiles" in low_summary
                     or "list files" in low_summary
                 )
-                if is_listfiles_unsupported:
-                    bulk_stage = tmp_root / f"bulk_{dev_idx}"
-                    bulk_stage.mkdir(parents=True, exist_ok=True)
-                    rc_bk, out_bk, err_bk = _exec(
-                        [
-                            xcrun,
-                            "devicectl",
-                            "device",
-                            "copy",
-                            "from",
-                            "--device",
-                            udid,
-                            "--domain-type",
-                            "systemCrashLogs",
-                            "--source",
-                            ".",
-                            "--destination",
-                            str(bulk_stage),
-                        ],
-                        timeout=35,
+
+                # Fallback: attempt whole-directory copy when `info files` fails or is restricted
+                bulk_stage = tmp_root / f"bulk_{dev_idx}"
+                bulk_stage.mkdir(parents=True, exist_ok=True)
+                rc_bk, out_bk, err_bk = _exec(
+                    [
+                        xcrun,
+                        "devicectl",
+                        "device",
+                        "copy",
+                        "from",
+                        "--device",
+                        udid,
+                        "--domain-type",
+                        "systemCrashLogs",
+                        "--source",
+                        ".",
+                        "--destination",
+                        str(bulk_stage),
+                    ],
+                    timeout=35,
+                )
+                synced_bk = _sync_ips_tree(bulk_stage, raw_dir) if rc_bk == 0 else []
+                if synced_bk:
+                    result.copied_files.extend(synced_bk)
+                    result.warnings.append(
+                        f"devicectl 枚举 systemCrashLogs 失败，已自动通过整目录兜底拷贝拉取 {len(synced_bk)} 个崩溃日志。"
                     )
-                    synced_bk = _sync_ips_tree(bulk_stage, raw_dir) if rc_bk == 0 else []
-                    if synced_bk:
-                        result.copied_files.extend(synced_bk)
-                        result.warnings.append(
-                            f"devicectl listFiles 不受支持（CoreDeviceError 1001），已自动通过整目录兜底拷贝拉取 {len(synced_bk)} 个崩溃日志。"
-                        )
-                        continue
+                    continue
+
+                if is_listfiles_unsupported:
                     bk_summary = _summarize_devicectl_error(rc_bk, out_bk, err_bk)
                     result.diagnostics.append(
                         f"{msg}；整目录兜底拷贝（--source .）同样未拉到文件（{bk_summary}）。"
@@ -539,12 +729,15 @@ def _pull_devicectl(
             selected = recent_entries if recent_entries else crash_entries
             selected.sort(
                 key=lambda e: (
-                    e["mtime"].timestamp() if isinstance(e["mtime"], datetime) else 0.0,
+                    _devicectl_entry_priority(e, process_tokens),
+                    -(e["mtime"].timestamp() if isinstance(e["mtime"], datetime) else 0.0),
                     str(e["name"]),
-                ),
-                reverse=True,
+                )
             )
 
+            # Start copy budget timer AFTER directory enumeration completes so slow listing
+            # over localNetwork does not starve per-file crash log copying.
+            deadline = time.monotonic() + max(5.0, float(copy_budget_seconds))
             copied_ok = 0
             skipped_cached = 0
             copy_errors: List[str] = []
@@ -649,6 +842,7 @@ def pull_crash_logs(
     extra_local_dirs: Optional[List[Path]] = None,
     skip_usb_backends: bool = False,
     since_hours: Optional[float] = None,
+    process_filter: Optional[str] = None,
 ) -> PullResult:
     """Run multi-backend incremental pull into raw_dir and emit clear diagnostics."""
     result = PullResult()
@@ -668,7 +862,12 @@ def pull_crash_logs(
                 usb_pulled = _pull_idevicecrashreport(idevice, raw_dir, result)
 
         if not usb_pulled:
-            _pull_devicectl(raw_dir, result, since_hours=since_hours)
+            _pull_devicectl(
+                raw_dir,
+                result,
+                since_hours=since_hours,
+                process_filter=process_filter,
+            )
 
     # Always also aggregate local synced logs
     _pull_local_mobiledevice(raw_dir, result, extra_local_dirs=extra_local_dirs)

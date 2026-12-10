@@ -81,6 +81,7 @@ def execute_pull_and_analyze(
         extra_local_dirs=extra_local_dirs,
         skip_usb_backends=skip_usb_backends,
         since_hours=since_hours,
+        process_filter=process_filter,
     )
 
     now_utc = datetime.now(timezone.utc)

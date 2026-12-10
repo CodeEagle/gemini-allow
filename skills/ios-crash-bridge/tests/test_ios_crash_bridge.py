@@ -595,6 +595,334 @@ class TestIOSCrashBridge(unittest.TestCase):
             self.assertTrue(any("brew install libimobiledevice" in d for d in res.diagnostics))
             self.assertTrue(any("pipx install pymobiledevice3" in d for d in res.diagnostics))
 
+    def test_devicectl_skips_simulators_and_pulls_paired_disconnected_physical_device(self) -> None:
+        """Fixture isomorphic to /tmp/twk_devices.json: skip simulated, select physical paired localNetwork/disconnected."""
+        from device_puller import PullResult, _pull_devicectl
+
+        now = datetime(2026, 12, 10, 11, 0, 0, tzinfo=timezone.utc)
+        crash_payload = _make_crash_309("2026-12-10 10:30:00.00 +0000")
+        seen_device_args: List[Tuple[str, str]] = []
+
+        devices_fixture = {
+            "result": {
+                "devices": [
+                    {
+                        "identifier": "E173FA7D-EE70-4C4C-8A4F-37F5813FF726",
+                        "visibilityClass": "simulators",
+                        "connectionProperties": {
+                            "pairingState": "paired",
+                            "transportType": "sameMachine",
+                            "tunnelState": "disconnected",
+                        },
+                        "deviceProperties": {
+                            "name": "iPhone 18 Pro",
+                            "osVersionNumber": "27.0",
+                            "provider": "com.apple.CoreSimulator.SimulatorCoreDevicePlugin",
+                        },
+                        "hardwareProperties": {
+                            "productType": "iPhone19,2",
+                            "reality": "simulated",
+                            "udid": "E173FA7D-EE70-4C4C-8A4F-37F5813FF726",
+                        },
+                        "properties": {
+                            "connection": {
+                                "pairingState": "paired",
+                                "state": "disconnected",
+                                "transportType": "sameMachine",
+                            },
+                            "hardware": {
+                                "productType": "iPhone19,2",
+                                "reality": "simulated",
+                                "udid": "E173FA7D-EE70-4C4C-8A4F-37F5813FF726",
+                            },
+                            "state": {
+                                "name": "iPhone 18 Pro",
+                                "visibilityClass": "simulators",
+                            },
+                        },
+                    },
+                    {
+                        "identifier": "541AA37A-C7E2-4A02-94A1-ECB77BD9A1DE",
+                        "visibilityClass": "simulators",
+                        "connectionProperties": {
+                            "pairingState": "paired",
+                            "transportType": "sameMachine",
+                            "tunnelState": "connected",
+                        },
+                        "deviceProperties": {
+                            "name": "iPhone 18 Pro Max",
+                            "osVersionNumber": "27.0",
+                            "provider": "com.apple.CoreSimulator.SimulatorCoreDevicePlugin",
+                        },
+                        "hardwareProperties": {
+                            "productType": "iPhone19,3",
+                            "reality": "simulated",
+                            "udid": "541AA37A-C7E2-4A02-94A1-ECB77BD9A1DE",
+                        },
+                        "properties": {
+                            "connection": {
+                                "pairingState": "paired",
+                                "state": "connected",
+                                "transportType": "sameMachine",
+                            },
+                            "hardware": {
+                                "productType": "iPhone19,3",
+                                "reality": "simulated",
+                                "udid": "541AA37A-C7E2-4A02-94A1-ECB77BD9A1DE",
+                            },
+                            "state": {
+                                "name": "iPhone 18 Pro Max",
+                                "visibilityClass": "simulators",
+                            },
+                        },
+                    },
+                    {
+                        "identifier": "962506AB-9D4C-5FA9-A80D-B8E1B2BB463F",
+                        "visibilityClass": "default",
+                        "connectionProperties": {
+                            "pairingState": "paired",
+                            "transportType": "localNetwork",
+                            "tunnelState": "disconnected",
+                        },
+                        "deviceProperties": {
+                            "name": "lincoln-phone",
+                            "osVersionNumber": "27.3",
+                        },
+                        "hardwareProperties": {
+                            "marketingName": "iPhone 15 Pro Max",
+                            "productType": "iPhone16,2",
+                            "reality": "physical",
+                            "udid": "00008130-000E7959262B803A",
+                        },
+                        "properties": {
+                            "connection": {
+                                "pairingState": "paired",
+                                "state": "disconnected",
+                                "transportType": "localNetwork",
+                            },
+                            "hardware": {
+                                "marketingName": "iPhone 15 Pro Max",
+                                "productType": "iPhone16,2",
+                                "reality": "physical",
+                                "udid": "00008130-000E7959262B803A",
+                            },
+                            "software": {
+                                "osVersionNumber": {"stringValue": "27.3"},
+                            },
+                            "state": {
+                                "name": "lincoln-phone",
+                            },
+                        },
+                    },
+                ]
+            }
+        }
+
+        def fake_run(cmd: Sequence[str], timeout: int = 30, env=None) -> Tuple[int, str, str]:
+            cmd_list = list(cmd)
+            if "list" in cmd_list and "devices" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(json.dumps(devices_fixture), encoding="utf-8")
+                return 0, "", ""
+
+            dev_arg = cmd_list[cmd_list.index("--device") + 1] if "--device" in cmd_list else ""
+            if "info" in cmd_list and "details" in cmd_list:
+                seen_device_args.append(("details", dev_arg))
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(json.dumps({"result": {}}), encoding="utf-8")
+                return 0, "", ""
+
+            if "info" in cmd_list and "files" in cmd_list:
+                seen_device_args.append(("files", dev_arg))
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "files": [
+                                    {
+                                        "relativePath": "TypewriterKeyboardExtension-2026-12-10-103000.ips",
+                                        "resources": {
+                                            "isDirectory": False,
+                                            "fileSize": len(crash_payload.encode("utf-8")),
+                                            "lastModDate": "2026-12-10T10:30:00Z",
+                                        },
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+
+            if "copy" in cmd_list and "from" in cmd_list:
+                seen_device_args.append(("copy", dev_arg))
+                dst = Path(cmd_list[cmd_list.index("--destination") + 1])
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(crash_payload, encoding="utf-8")
+                return 0, "", ""
+
+            return 1, "", "unexpected cmd"
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_dir = Path(td) / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            res = PullResult()
+            ok = _pull_devicectl(
+                raw_dir, res, since_hours=168, run_cmd=fake_run, xcrun_path="/usr/bin/xcrun", now_utc=now
+            )
+            self.assertTrue(ok)
+            self.assertEqual(len(res.connected_devices), 1)
+            self.assertEqual(res.connected_devices[0]["udid"], "00008130-000E7959262B803A")
+            self.assertEqual(res.connected_devices[0]["name"], "lincoln-phone")
+            # Ensure simulator UDIDs were never passed to any devicectl device command
+            self.assertEqual(
+                seen_device_args,
+                [
+                    ("details", "00008130-000E7959262B803A"),
+                    ("files", "00008130-000E7959262B803A"),
+                    ("copy", "00008130-000E7959262B803A"),
+                ],
+            )
+            self.assertTrue((raw_dir / "TypewriterKeyboardExtension-2026-12-10-103000.ips").is_file())
+
+    def test_select_devicectl_physical_devices_priority_and_properties_only_schema(self) -> None:
+        from device_puller import _select_devicectl_physical_devices
+
+        devices = [
+            # Simulated via properties.hardware.reality only
+            {
+                "identifier": "SIM-ONLY-PROPS",
+                "properties": {
+                    "connection": {"pairingState": "paired", "state": "connected", "transportType": "sameMachine"},
+                    "hardware": {"reality": "simulated", "udid": "SIM-ONLY-PROPS"},
+                    "state": {"name": "Sim Only", "visibilityClass": "default"},
+                },
+            },
+            # Unpaired physical device -> must be excluded
+            {
+                "identifier": "UNPAIRED-PHYS",
+                "properties": {
+                    "connection": {"pairingState": "unpaired", "state": "disconnected", "transportType": "localNetwork"},
+                    "hardware": {"reality": "physical", "udid": "UNPAIRED-UDID"},
+                    "state": {"name": "Unpaired iPhone"},
+                },
+            },
+            # Paired localNetwork disconnected physical device (properties-only schema)
+            {
+                "identifier": "962506AB-9D4C-5FA9-A80D-B8E1B2BB463F",
+                "properties": {
+                    "connection": {"pairingState": "paired", "state": "disconnected", "transportType": "localNetwork"},
+                    "hardware": {"reality": "physical", "productType": "iPhone16,2", "udid": "00008130-000E7959262B803A"},
+                    "software": {"osVersionNumber": {"stringValue": "27.3"}},
+                    "state": {"name": "lincoln-phone"},
+                },
+            },
+            # Paired wired connected physical device (higher priority)
+            {
+                "identifier": "CORE-WIRED-1",
+                "properties": {
+                    "connection": {"pairingState": "paired", "state": "connected", "transportType": "wired"},
+                    "hardware": {"reality": "physical", "productType": "iPhone17,1"},
+                    "software": {"osVersionNumber": {"stringValue": "27.1"}},
+                    "state": {"name": "USB iPhone"},
+                },
+            },
+        ]
+
+        selected = _select_devicectl_physical_devices(devices)
+        self.assertEqual([d["udid"] for d in selected], ["CORE-WIRED-1", "00008130-000E7959262B803A"])
+        self.assertEqual(selected[0]["name"], "USB iPhone")
+        self.assertEqual(selected[1]["os_version"], "27.3")
+
+    def test_devicectl_prioritizes_process_filter_and_jetsam_over_newer_generic_logs(self) -> None:
+        from device_puller import PullResult, _pull_devicectl
+
+        now = datetime(2026, 12, 10, 11, 30, 0, tzinfo=timezone.utc)
+        crash_payload = _make_crash_309("2026-12-10 09:00:00.00 +0000")
+        jetsam_payload = _make_jetsam_298("2026-12-10 09:30:00.00 +0000")
+        copied_order: List[str] = []
+
+        def fake_run(cmd: Sequence[str], timeout: int = 30, env=None) -> Tuple[int, str, str]:
+            cmd_list = list(cmd)
+            if "list" in cmd_list and "devices" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "devices": [
+                                    {
+                                        "identifier": "CORE-1",
+                                        "connectionProperties": {"pairingState": "paired", "tunnelState": "connected"},
+                                        "hardwareProperties": {"reality": "physical", "udid": "UDID-PHYS-1"},
+                                        "deviceProperties": {"name": "lincoln-phone", "osVersionNumber": "27.3"},
+                                    }
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+            if "info" in cmd_list and "files" in cmd_list:
+                out_path = Path(cmd_list[cmd_list.index("--json-output") + 1])
+                out_path.write_text(
+                    json.dumps(
+                        {
+                            "result": {
+                                "files": [
+                                    {
+                                        "relativePath": "DiagnosticRequest_spindump-2026-12-10-112500.ips",
+                                        "resources": {"isDirectory": False, "fileSize": 100, "lastModDate": "2026-12-10T11:25:00Z"},
+                                    },
+                                    {
+                                        "relativePath": "JetsamEvent-2026-12-10-093000.ips",
+                                        "resources": {"isDirectory": False, "fileSize": len(jetsam_payload.encode("utf-8")), "lastModDate": "2026-12-10T09:30:00Z"},
+                                    },
+                                    {
+                                        "relativePath": "TypewriterKeyboardExtension-2026-12-10-090000.ips",
+                                        "resources": {"isDirectory": False, "fileSize": len(crash_payload.encode("utf-8")), "lastModDate": "2026-12-10T09:00:00Z"},
+                                    },
+                                ]
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return 0, "", ""
+            if "copy" in cmd_list and "from" in cmd_list:
+                src = cmd_list[cmd_list.index("--source") + 1]
+                dst = Path(cmd_list[cmd_list.index("--destination") + 1])
+                copied_order.append(src)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_text(jetsam_payload if "JetsamEvent" in src else crash_payload, encoding="utf-8")
+                return 0, "", ""
+            return 1, "", "unexpected"
+
+        with tempfile.TemporaryDirectory() as td:
+            raw_dir = Path(td) / "raw"
+            raw_dir.mkdir(parents=True, exist_ok=True)
+            res = PullResult()
+            _pull_devicectl(
+                raw_dir,
+                res,
+                since_hours=168,
+                run_cmd=fake_run,
+                xcrun_path="/usr/bin/xcrun",
+                now_utc=now,
+                max_copy_files=2,
+                process_filter="Typewriter|KeyboardSmith|Keysmith",
+            )
+            self.assertEqual(
+                copied_order,
+                [
+                    "TypewriterKeyboardExtension-2026-12-10-090000.ips",
+                    "JetsamEvent-2026-12-10-093000.ips",
+                ],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
