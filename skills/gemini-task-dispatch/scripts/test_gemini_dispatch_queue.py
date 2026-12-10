@@ -2097,5 +2097,30 @@ class ParseTests(unittest.TestCase):
             self.assertEqual([j["id"] for j in ready], [res_a["id"], res_r["id"], res_d["id"]])
 
 
+    def test_delete_allow_global_prefix_and_empty_sidebar_guard(self) -> None:
+        """Bare '[已完成]'/'[已废弃]' requires --allow-global-prefix, and 0-row sidebar fails instead of false deleted=0."""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            q.ensure_dirs(q.queue_root())
+            rc_no_flag, _ = q.cmd_delete(q.build_parser().parse_args(["delete", "--prefix", "[已完成]", "--force"]))
+            self.assertEqual(rc_no_flag, 2)
+
+            rc_global, res_global = q.cmd_delete(
+                q.build_parser().parse_args(
+                    ["delete", "--allow-global-prefix", "--prefix", "[已完成]", "--prefix", "[已废弃]", "--max-delete", "200", "--force"]
+                )
+            )
+            self.assertEqual(rc_global, 0, res_global)
+            _, shown = q.cmd_show(argparse.Namespace(id=res_global["id"]))
+            job = shown["job"]
+            self.assertEqual(job["prefixes"], ["[已完成]", "[已废弃]"])
+            self.assertTrue(job["allow_global_prefix"])
+
+            # Verify empty sidebar fails instead of falsely marking done with deleted_count=0
+            with mock.patch.object(q, "_resolve_gemini_windows", return_value=(123, [{"window_id": 1, "pid": 123, "layer": 0, "is_on_screen": True}], "")),                  mock.patch.object(q, "_pick_verified_gemini_window", return_value=(1, [{"role": "AXButton", "label": "New chat", "element_token": "n1"}], "")),                  mock.patch.object(q, "_read_elements", return_value=(True, [], "")),                  mock.patch.object(q, "cua_call", return_value=(True, {}, "")),                  mock.patch.object(q.time, "sleep"):
+                rc_ex, out_ex = q.cua_delete_executor(job, q.Options(use_guard=False))
+            self.assertEqual(rc_ex, 1)
+            self.assertIn("0 conversation rows", out_ex)
+
+
 if __name__ == "__main__":
     unittest.main()

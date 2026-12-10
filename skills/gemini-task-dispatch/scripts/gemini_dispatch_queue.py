@@ -78,6 +78,7 @@ RENAME_TITLE_RE = re.compile(
 PROTECTED_MGMT_RE = re.compile(r"^\[管理\]")
 TERMINAL_STATUS_RE = re.compile(r"^\[(已完成|已完结|完结|已废弃|阻塞)\]")
 TERMINAL_DELETE_PREFIX_RE = re.compile(r"^\[(已完成|已完结|完结|已废弃)\]")
+GLOBAL_TERMINAL_EXACT_PREFIXES = {"[已完成]", "[已废弃]", "[已完结]", "[完结]"}
 DELETABLE_TERMINAL_RE = TERMINAL_DELETE_PREFIX_RE
 ACTIVE_TASK_STATUS_RE = re.compile(r"^\[(进行中|待开始|阻塞)\]")
 DELETE_PREFIX_GATE_RE = re.compile(r"^\[(已完成|已完结|完结|已废弃)\]\s*\S+")
@@ -2016,6 +2017,7 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         s_pf = str(raw_pf or "").strip()
         prefixes = [s_pf] if s_pf else []
     allow_untagged = bool(getattr(args, "allow_untagged", False))
+    allow_global_prefix = bool(getattr(args, "allow_global_prefix", False))
     max_delete = max(1, int(getattr(args, "max_delete", 50) or 50))
 
     if not conv_id and not match_title and not prefixes:
@@ -2050,11 +2052,12 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "action": "delete",
                 "error": f"refused_active_task: prefix {p!r} targets active/blocked conversations",
             }
-        if not TERMINAL_DELETE_PREFIX_RE.match(p) or len(p) < 5 or not DELETE_PREFIX_GATE_RE.match(p):
+        is_valid_global = allow_global_prefix and (p in GLOBAL_TERMINAL_EXACT_PREFIXES)
+        if not is_valid_global and (not TERMINAL_DELETE_PREFIX_RE.match(p) or len(p) < 5 or not DELETE_PREFIX_GATE_RE.match(p)):
             return 2, {
                 "ok": False,
                 "action": "delete",
-                "error": f"prefix {p!r} must start with [已完成], [已完结], [完结], or [已废弃] (len>=5) followed by a non-empty project/title scope",
+                "error": f"prefix {p!r} must start with [已完成], [已完结], [完结], or [已废弃] followed by a project scope (or pass --allow-global-prefix)",
             }
 
     if match_title:
@@ -2114,6 +2117,7 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "prefix": prefixes[0] if len(prefixes) == 1 else (",".join(prefixes) if prefixes else ""),
             "prefixes": prefixes,
             "max_delete": max_delete,
+            "allow_global_prefix": allow_global_prefix,
             "allow_untagged": bool(allow_untagged and conv_id),
             "close_tracker": bool(args.close_tracker),
             "summary": (args.summary or "").strip(),
@@ -5914,7 +5918,7 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
             if verified_wid is not None:
                 is_secondary_win = True
         if verified_wid is None:
-            verified_wid, _, err_v = _pick_verified_gemini_window(pid, wins, session)
+            verified_wid, _, err_v = _pick_verified_gemini_window(pid, wins, session, require_gemini_ui=True)
         if verified_wid is None:
             return 1, json.dumps({"status": "failed", "detail": f"no readable Gemini.app window: {err_v}"}, ensure_ascii=False)
         win_id = verified_wid
@@ -5929,9 +5933,26 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
         )
         time.sleep(0.1)
 
-        ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+        ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500, timeout_ms=3500)
         if not ok_sb:
             return 1, json.dumps({"status": "failed", "detail": f"sidebar read failed: {sb_md}"}, ensure_ascii=False)
+        if not any(_el_ident(e).startswith("sidebar.conversation.") for e in sb_els):
+            # Sidebar may be collapsed; try clicking Toggle Sidebar once
+            ok_ts, ts_els, _ = _read_elements(pid, win_id, session, query="Toggle Sidebar|切换侧边栏|侧边栏", max_elements=60, timeout_ms=1500)
+            ts_btn = next(
+                (e for e in (ts_els if ok_ts else []) if _el_role(e) in ("button", "axbutton") and e.get("element_token")),
+                None,
+            )
+            if ts_btn is not None:
+                cua_call(
+                    "click",
+                    {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": str(ts_btn["element_token"]), "session": session},
+                    timeout_s=8.0,
+                )
+                time.sleep(0.35)
+                ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500, timeout_ms=3500)
+        if not any(_el_ident(e).startswith("sidebar.conversation.") for e in sb_els):
+            return 1, json.dumps({"status": "failed", "detail": "sidebar has 0 conversation rows (collapsed or non-native window)"}, ensure_ascii=False)
         for el in sb_els:
             ident = _el_ident(el)
             if ident.startswith("sidebar.conversation.") and el.get("selected") is True:
@@ -6672,6 +6693,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Batch-delete all sidebar conversations starting with this terminal-tagged prefix (repeatable, e.g. '[已完成][gemini-allow]').",
     )
     dl.add_argument("--max-delete", type=int, default=50, help="Maximum conversations to delete in batch mode (default 50).")
+    dl.add_argument("--allow-global-prefix", action="store_true", help="Allow cross-project bare terminal prefixes like '[已完成]' or '[已废弃]' ([管理] and [进行中] remain 100% immune).")
     dl.add_argument("--allow-untagged", action="store_true", help="Allow deleting an untagged conversation ONLY with explicit --conversation-id (never overrides [管理] or [进行中]/[阻塞]).")
     dl.add_argument("--close-tracker", dest="close_tracker", action="store_true", default=True, help="Close deleted conversations in gemini-task-tracker (default: enabled).")
     dl.add_argument("--no-close-tracker", dest="close_tracker", action="store_false", help="Do not touch gemini-task-tracker.")
