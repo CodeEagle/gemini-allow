@@ -140,6 +140,13 @@ DEFAULT_BACKEND = os.environ.get("GEMINI_QUEUE_BACKEND", "auto")
 DEFAULT_AGY_MODEL = os.environ.get("GEMINI_QUEUE_AGY_MODEL", "gemini-4-carbon-low")
 DEDUPE_DONE_WINDOW_SEC = 24 * 3600
 LAUNCHD_LABEL = "local.gemini-dispatch-queue"
+DEFAULT_DELETE_PRIORITY = -100
+# Global scheduling priority: P1 dispatch (0) > P2 rename (1) > P3 delete (2, lowest)
+JOB_KIND_PRIORITY_TIER: dict[str, int] = {"dispatch": 0, "rename": 1, "delete": 2}
+RECONNECT_PREEMPT_RE = re.compile(
+    r"(重新连接上线|重连上线|重新上线|重新连接|客户端重连|客户端上线|恢复本机连接|恢复本地连接|连上本机|连接本机|桌面端重连|reconnect client)",
+    re.IGNORECASE,
+)
 
 RESULT_SCHEMA = {
     "type": "object",
@@ -1663,7 +1670,14 @@ def eligible_jobs(
     busy = running_dirs | open_dirs
     ready: list[dict[str, Any]] = []
     skipped: dict[str, str] = {}
-    pending = sorted(list_jobs(root, "pending"), key=lambda j: (-int(j.get("priority", 0)), float(j.get("created_at", 0))))
+    pending = sorted(
+        list_jobs(root, "pending"),
+        key=lambda j: (
+            JOB_KIND_PRIORITY_TIER.get(job_kind(j), 1),
+            -int(j.get("priority", 0)),
+            float(j.get("created_at", 0)),
+        ),
+    )
     for job in pending:
         jid = job["id"]
         kind = job_kind(job)
@@ -4319,7 +4333,7 @@ def parse_executor_output(stdout: str) -> Optional[dict[str, Any]]:
     top = _first_json_object(text)
     if top is None:
         return None
-    valid = ("dispatched", "renamed", "deleted", "quota_exhausted", "failed")
+    valid = ("dispatched", "renamed", "deleted", "yielded", "quota_exhausted", "failed")
     if "status" in top and top.get("status") in valid:
         return top
     structured = top.get("structured_output")
@@ -5681,6 +5695,18 @@ def _perform_sidebar_row_delete_cua(
         if btn is not None:
             return btn, c_wid, has_cancel
 
+        # Shallow top-level AXWindow scan (max_depth=5) catches AXSheet/AXDialog Delete button in ~30ms,
+        # bypassing thousands of deep (depth 6-14) chat transcript and sidebar nodes.
+        _, c_shallow, _ = _read_elements(pid, win_id, session, max_elements=180, timeout_ms=1100, max_depth=5)
+        btn = _find_confirm_delete_button(c_shallow)
+        if any(
+            _el_role(e) in ("button", "axbutton") and (_el_ident(e) == "action-button-2" or CANCEL_BTN_RE.match(_el_label(e).strip()))
+            for e in c_shallow
+        ):
+            has_cancel = True
+        if btn is not None:
+            return btn, c_wid, has_cancel
+
         _, c_since, _ = _read_elements(pid, win_id, session, max_elements=250, timeout_ms=1400, since="latest")
         btn = _find_confirm_delete_button(c_since)
         if any(
@@ -5794,6 +5820,72 @@ def _perform_sidebar_row_delete_cua(
     return False, f"row {current_clean!r} ({found_conv_id}) still present in sidebar after delete confirmation"
 
 
+
+def _should_yield_delete_batch(root: Path, opts: Options, started_at: float) -> str:
+    """Return non-empty reason if delete batch must yield immediately to P0 (重新上线/重新连接) or P1/P2 (dispatch/rename)."""
+    # 1) Check if any eligible P1 dispatch or P2 rename job is waiting in pending/
+    with contextlib.suppress(Exception):
+        gates = evaluate_global_gates(opts)
+        if not (gates.get("hard_blocked_by") or []):
+            allow_disp = not bool(gates.get("dispatch_blocked_by"))
+            ready, _ = eligible_jobs(root, opts, gates["open_dirs"], allow_dispatch=allow_disp)
+            for cand in ready:
+                ck = job_kind(cand)
+                if ck in ("dispatch", "rename"):
+                    return f"higher_priority_{ck}_ready:{cand['id']}"
+
+    # 2) Check if gemini-allow has a fresh short user turn in ChatInfo2.store (P0 重新上线/重新连接 signal)
+    caches_root = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS"
+    with contextlib.suppress(Exception):
+        if caches_root.is_dir():
+            # CoreData epoch is 2001-01-01 00:00:00 UTC (+978307200s from Unix epoch)
+            coredata_cutoff = (started_at - 4.0) - 978307200.0
+            stores = sorted(caches_root.glob("**/ChatInfo2.store"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for db_path in stores[:2]:
+                if db_path.stat().st_mtime < started_at - 2.0:
+                    continue
+                conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.3)
+                try:
+                    cur = conn.cursor()
+                    rows = cur.execute(
+                        "SELECT ZISUSERTURN, ZBYTESIZE, ZLASTUPDATEDTIME FROM ZCHATMESSAGE "
+                        "WHERE ZISUSERTURN = 1 AND ZBYTESIZE > 0 AND ZBYTESIZE <= 512 AND ZLASTUPDATEDTIME >= ? "
+                        "ORDER BY ZLASTUPDATEDTIME DESC LIMIT 1",
+                        (coredata_cutoff,),
+                    ).fetchall()
+                    if rows:
+                        return "p0_remote_reconnect_short_turn_detected"
+                finally:
+                    conn.close()
+    return ""
+
+
+@contextlib.contextmanager
+def _short_delete_row_guard(jid: str, title: str, *, enabled: bool):
+    """Acquire dispatch-guard ONLY for a single ~2s row delete so ~/.gemini-allow.STOP is never held across batches."""
+    begun = False
+    if enabled and guard is not None:
+        with contextlib.suppress(Exception):
+            guard.cmd_begin(
+                argparse.Namespace(
+                    id=f"queue-{jid}",
+                    title=title,
+                    owner="dispatch-queue-delete",
+                    ttl=20.0,
+                    watch_pid=os.getpid(),
+                    wait_pause=0.4,
+                    ignore_quota=True,
+                )
+            )
+            begun = True
+    try:
+        yield
+    finally:
+        if begun and guard is not None:
+            with contextlib.suppress(Exception):
+                guard.cmd_end(argparse.Namespace(id=f"queue-{jid}"))
+
+
 def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
     """Pure-background Gemini.app sidebar conversation deletion executor (single-target & terminal-prefix batch modes)."""
     jid = job["id"]
@@ -5848,6 +5940,8 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
 
         deleted_items: list[dict[str, str]] = []
         deleted_idents: set[str] = set()
+        batch_started_at = time.time()
+        root_dir = queue_root()
 
         if prefixes:
             # Scroll to top of sidebar first so batch sweep covers top -> bottom deterministically
@@ -5911,12 +6005,28 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
 
                 match_row = in_view_match or any_match
                 if match_row is not None:
+                    if deleted_items:
+                        yield_reason = _should_yield_delete_batch(root_dir, opts, batch_started_at)
+                        if yield_reason:
+                            _trace_step("batch_delete_yielded", reason=yield_reason, deleted_so_far=len(deleted_items))
+                            if not is_secondary_win and parent_conv_ident and parent_conv_ident not in deleted_idents:
+                                _restore_selected_conversation(pid, win_id, parent_conv_ident, session)
+                            return 0, json.dumps(
+                                {
+                                    "status": "yielded",
+                                    "deleted_count": len(deleted_items),
+                                    "deleted": deleted_items,
+                                    "detail": yield_reason,
+                                },
+                                ensure_ascii=False,
+                            )
                     row_ident = _el_ident(match_row)
                     row_cid = row_ident.replace("sidebar.conversation.", "", 1)
                     row_title = _clean_sidebar_label(_el_label(match_row))
-                    ok_del, del_detail = _perform_sidebar_row_delete_cua(
-                        pid, win_id, match_row, session, win_geom=win_geom, allow_untagged=False
-                    )
+                    with _short_delete_row_guard(jid, str(job.get("title") or "delete"), enabled=opts.use_guard):
+                        ok_del, del_detail = _perform_sidebar_row_delete_cua(
+                            pid, win_id, match_row, session, win_geom=win_geom, allow_untagged=False
+                        )
                     if not ok_del:
                         failed_idents.add(row_ident)
                         failed_rows.append(f"{row_title!r} ({row_cid}): {del_detail}")
@@ -6034,9 +6144,10 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
         found_ident = _el_ident(target_row)
         found_cid = found_ident.replace("sidebar.conversation.", "", 1)
         found_title = _clean_sidebar_label(_el_label(target_row))
-        ok_del, detail = _perform_sidebar_row_delete_cua(
-            pid, win_id, target_row, session, win_geom=win_geom, allow_untagged=allow_untagged
-        )
+        with _short_delete_row_guard(jid, str(job.get("title") or "delete"), enabled=opts.use_guard):
+            ok_del, detail = _perform_sidebar_row_delete_cua(
+                pid, win_id, target_row, session, win_geom=win_geom, allow_untagged=allow_untagged
+            )
         if not is_secondary_win and parent_conv_ident and parent_conv_ident != found_ident:
             _restore_selected_conversation(pid, win_id, parent_conv_ident, session)
         if not ok_del:
@@ -6068,38 +6179,36 @@ def run_delete_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
     target_desc = ",".join(job.get("prefixes") or []) or job.get("conversation_id") or job.get("match_title")
     log(f"QUEUE delete-claim {jid} target={target_desc!r}")
 
-    begun = False
+    started = time.time()
     try:
-        if opts.use_guard and guard is not None:
-            guard.cmd_begin(
-                argparse.Namespace(
-                    id=f"queue-{jid}",
-                    title=job["title"],
-                    owner="dispatch-queue",
-                    ttl=180.0,
-                    watch_pid=os.getpid(),
-                    wait_pause=5.0,
-                    ignore_quota=True,
-                )
-            )
-            begun = True
-        started = time.time()
-        try:
-            if opts.executor is not None:
-                rc, out = opts.executor(job, prompt_file(root, jid), opts)
-            else:
-                rc, out = cua_delete_executor(job, opts)
-        except Exception as exc:
-            rc, out = 1, f"delete executor exception: {exc}"
-        elapsed = round(time.time() - started, 1)
-    finally:
-        if begun and guard is not None:
-            with contextlib.suppress(Exception):
-                guard.cmd_end(argparse.Namespace(id=f"queue-{jid}"))
+        if opts.executor is not None:
+            rc, out = opts.executor(job, prompt_file(root, jid), opts)
+        else:
+            rc, out = cua_delete_executor(job, opts)
+    except Exception as exc:
+        rc, out = 1, f"delete executor exception: {exc}"
+    elapsed = round(time.time() - started, 1)
 
     result = parse_executor_output(out)
     status = (result or {}).get("status")
     log(f"QUEUE delete-executor {jid} rc={rc} status={status} elapsed={elapsed}s")
+
+    if status == "yielded":
+        deleted_list = list((result or {}).get("deleted") or [])
+        if job.get("close_tracker", True):
+            for item in deleted_list:
+                cid = str(item.get("conversation_id") or "").strip()
+                ctitle = str(item.get("title") or "").strip()
+                if cid:
+                    _close_in_tracker_if_needed(job, cid, ctitle or "[已完成]")
+        yield_detail = str((result or {}).get("detail") or "yielded_to_higher_priority")
+        with queue_lock(root):
+            job["not_before"] = time.time() + 3.0
+            add_history(job, "yielded", f"deleted={len(deleted_list)} reason={yield_detail}")
+            move_job(root, job, "running", "pending")
+            cleanup_sidecars(root, jid)
+        log(f"QUEUE delete-yield {jid} partial_deleted={len(deleted_list)} reason={yield_detail}")
+        return {"id": jid, "kind": "delete", "outcome": "yielded", "deleted_count": len(deleted_list), "detail": yield_detail}
 
     if status == "deleted":
         deleted_list = list((result or {}).get("deleted") or [])
@@ -6568,7 +6677,7 @@ def build_parser() -> argparse.ArgumentParser:
     dl.add_argument("--no-close-tracker", dest="close_tracker", action="store_false", help="Do not touch gemini-task-tracker.")
     dl.add_argument("--summary", default="", help="Optional close summary for gemini-task-tracker.")
     dl.add_argument("--owner", default="")
-    dl.add_argument("--priority", type=int, default=60, help="Higher runs first (default 60).")
+    dl.add_argument("--priority", type=int, default=DEFAULT_DELETE_PRIORITY, help="Lowest scheduling tier (default -100; always yields to reconnect & dispatch).")
     dl.add_argument("--urgent", action="store_true", help="Bypass user-idle gate (delete already bypasses idle).")
     dl.add_argument("--depends-on", action="append", help="Job id that must be done first (repeatable).")
     dl.add_argument("--dedupe-key", default="")

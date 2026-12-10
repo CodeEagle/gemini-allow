@@ -102,7 +102,7 @@ var autoTagMaxRetries = 0
 // 手机远程指令触发任意对话客户端重新连接上线（默认 * 支持全部对话）
 var remoteReconnectEnabled = true
 var remoteReconnectTitlePrefixRaw = "*"
-var remoteReconnectNeedleRaw = "重新连接上线|重连上线|重新上线|客户端重新连接|客户端重连|客户端上线|重新连接客户端|连接上线|恢复本机连接|恢复本地连接|连上本机|连接本机|桌面端上线|桌面端重连|本机上线|Mac上线|reconnect client|client reconnect"
+var remoteReconnectNeedleRaw = "重新连接上线|重连上线|重新上线|重新连接|重连客户端|客户端重新连接|客户端重连|客户端上线|重新连接客户端|连接上线|恢复本机连接|恢复本地连接|连上本机|连接本机|桌面端上线|桌面端重连|本机上线|Mac上线|reconnect client|client reconnect"
 var remoteReconnectText = "连接上了"
 var remoteReconnectMaxMsgLen = 120
 var remoteReconnectCooldownSec = 30
@@ -2958,6 +2958,7 @@ func runQuotaSelfTest() -> Bool {
         let metaMsg = "如果我发一个消息要求客户端重新连接上线，这个需要Gemini allow检测到这个关键字"
         check(matchRemoteReconnectTrigger(latestUserText: metaMsg, latestUserIdent: "userMessage.7") == nil, "H12 元讨论文本不触发")
         check(matchRemoteReconnectTrigger(latestUserText: "重新上线", latestUserIdent: "userMessage.8") != nil, "H13 四字简写 重新上线 命中")
+        check(matchRemoteReconnectTrigger(latestUserText: "重新连接", latestUserIdent: "userMessage.8b") != nil, "H13b 四字简写 重新连接 命中")
         check(matchRemoteReconnectTrigger(latestUserText: "如果我发重新上线，检测到这个关键字", latestUserIdent: "userMessage.9") == nil, "H14 重新上线 元讨论文本不触发")
     }
     do {  // I. [Auto] 独立暂停开关判定
@@ -3584,13 +3585,34 @@ var scanTimeSum: TimeInterval = 0
 var scanNodesSum = 0
 var scanCount = 0
 
+var guardReconnectPreemptActive = false
 while true {
+    guardReconnectPreemptActive = false
     if FileManager.default.fileExists(atPath: stopPath) {
-        if !paused { log("PAUSED：STOP 文件存在（删除后自动恢复）"); paused = true }
-        Thread.sleep(forTimeInterval: 2)
-        continue
+        let stopBody = (try? String(contentsOfFile: stopPath, encoding: .utf8)) ?? ""
+        let isGuardPause = stopBody.contains("paused_by=gemini-dispatch-guard")
+        if isGuardPause && (remoteReconnectEnabled || remoteRestartEnabled) {
+            let nowPre = Date()
+            _ = metaObserver.refreshIfNeeded(now: nowPre)
+            let shortIds = metaObserver.takeRemoteUserShortTurnConvIds()
+            for cid in shortIds {
+                pendingRemoteReconnectConvIds.insert(cid)
+                inspectedReconnectWatermark.removeValue(forKey: cid)
+                lastRemoteReconnectInspect.removeValue(forKey: cid)
+                remoteReconnectUnloadedRetry.removeValue(forKey: cid)
+            }
+            if !pendingRemoteReconnectConvIds.isEmpty || remoteRestartState.pendingReply != nil {
+                guardReconnectPreemptActive = true
+                log("RECONNECT_PREEMPT：检测到 P0 最高优先级远程重连/重启信号，抢占 dispatch-guard 锁立即执行")
+            }
+        }
+        if !guardReconnectPreemptActive {
+            if !paused { log("PAUSED：STOP 文件存在（删除后自动恢复）"); paused = true }
+            Thread.sleep(forTimeInterval: 2)
+            continue
+        }
     }
-    if paused { log("RESUME：STOP 文件已删除"); paused = false }
+    if paused && !guardReconnectPreemptActive { log("RESUME：STOP 文件已删除"); paused = false }
     let nowAutoPaused = FileManager.default.fileExists(atPath: autoStopPath)
     if nowAutoPaused && !autoPaused {
         log("AUTO_PAUSED：[Auto] 自动续命开关已关闭（检测到 ~/.gemini-allow.NOAUTO，普通允许按钮点击照常运行）")
@@ -3745,8 +3767,8 @@ while true {
 
                 if checkCurrentErrorText { noteLimitStall(scan, key: curKey) }
 
-                // 1) 当前会话先找允许按钮。
-                if pressButtons(scan.allowButtons, pid: pid, tag: "当前") {
+                // 1) 当前会话先找允许按钮（P0 重连抢占锁期间不执行其他自动点击）。
+                if !guardReconnectPreemptActive && pressButtons(scan.allowButtons, pid: pid, tag: "当前") {
                     continueAttempts.removeValue(forKey: curKey)
                     autoTagIdleSince.removeValue(forKey: curKey)
                     continue
@@ -3781,11 +3803,11 @@ while true {
                         if let att = continueAttempts[curKey], Date().timeIntervalSince(att.lastTime) > 120 {
                             continueAttempts.removeValue(forKey: curKey)
                         }
-                    } else if checkCurrentErrorText, !isQuotaPaused(now: now), tryAutoContinue(window: w, scan: scan, pid: pid, sessionKey: curKey, tag: "当前") {
+                    } else if !guardReconnectPreemptActive, checkCurrentErrorText, !isQuotaPaused(now: now), tryAutoContinue(window: w, scan: scan, pid: pid, sessionKey: curKey, tag: "当前") {
                         autoTagIdleSince.removeValue(forKey: curKey)
                         continue
                     }
-                    if checkCurrentErrorText, isAutoTagRuntimeEnabled(), !scan.hasDenyError, !isQuotaPaused(now: now),
+                    if !guardReconnectPreemptActive, checkCurrentErrorText, isAutoTagRuntimeEnabled(), !scan.hasDenyError, !isQuotaPaused(now: now),
                        !hasUserDraft(scan), isAutoTagAllowedTitle(curKey) {
                         if autoTagIdleSince[curKey] == nil { autoTagIdleSince[curKey] = now }
                         if now.timeIntervalSince(autoTagIdleSince[curKey]!) >= TimeInterval(autoTagSettleSec),
@@ -3927,6 +3949,8 @@ while true {
                     logQuotaPauseThrottled(now: now)
                     continue
                 }
+
+                if guardReconnectPreemptActive { continue }
 
                 // 2) 当前没有 → 先检查带红旗/失败会话（需要注意/Needs attention/失败/Failed），挑最久未尝试的一个跳进去。
                 for (_, cid, _, _) in scan.flaggedSessions {

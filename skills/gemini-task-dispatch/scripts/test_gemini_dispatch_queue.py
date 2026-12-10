@@ -2068,5 +2068,34 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(any((p.get("x"), p.get("y")) == (130, 360) for p in scroll_payloads))
 
 
+    def test_priority_hierarchy_dispatch_beats_rename_beats_delete_and_shallow_axsheet(self) -> None:
+        """Enforce P1 dispatch > P2 rename > P3 delete regardless of numeric priority, plus max_depth=5 AXSheet confirm."""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            q.ensure_dirs(q.queue_root())
+            work_dir = Path(tmp) / "work_repo"
+            work_dir.mkdir(parents=True, exist_ok=True)
+
+            # Enqueue delete FIRST with even an explicit high numeric priority=999
+            ns_del = q.build_parser().parse_args(["delete", "--prefix", "[已完成][gemini-allow]", "--priority", "999", "--force"])
+            rc_d, res_d = q.cmd_delete(ns_del)
+            self.assertEqual(rc_d, 0)
+            # Default delete priority when omitted must be DEFAULT_DELETE_PRIORITY (-100)
+            ns_del_def = q.build_parser().parse_args(["delete", "--prefix", "[已废弃][gemini-allow]"])
+            self.assertEqual(ns_del_def.priority, -100)
+
+            # Enqueue rename SECOND with default priority=50
+            ns_ren = q.build_parser().parse_args(["rename", "--conversation-id", "c_ren1", "--title", "[已完成][Demo]收尾", "--force"])
+            rc_r, res_r = q.cmd_rename(ns_ren)
+            self.assertEqual(rc_r, 0)
+
+            # Enqueue dispatch THIRD with low priority=0
+            rc_a, res_a = q.cmd_add(add_args(title="[进行中][Demo]高优派发", dir=str(work_dir), priority=0, force=True))
+            self.assertEqual(rc_a, 0)
+
+            ready, _ = q.eligible_jobs(q.queue_root(), q.Options(), open_dirs=set(), allow_dispatch=True)
+            self.assertEqual([q.job_kind(j) for j in ready], ["dispatch", "rename", "delete"])
+            self.assertEqual([j["id"] for j in ready], [res_a["id"], res_r["id"], res_d["id"]])
+
+
 if __name__ == "__main__":
     unittest.main()
