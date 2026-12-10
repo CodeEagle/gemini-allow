@@ -118,7 +118,7 @@ fi
 
 echo "==> [5/6] Python 语法校验与安装 LaunchAgent (--backend cua)"
 /usr/bin/python3 -m py_compile "$NEW_SKILL_DIR/scripts/"*.py
-"$LOCAL_BIN/gemini-dispatch-queue" install-launchd --interval 30 --max-open 3 --min-idle 3 --backend cua
+"$LOCAL_BIN/gemini-dispatch-queue" install-launchd --interval 30 --max-open 7 --min-idle 3 --backend cua
 
 echo "==> [6/6] 验收 dispatch 队列状态"
 "$LOCAL_BIN/gemini-dispatch-queue" status

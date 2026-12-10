@@ -153,7 +153,8 @@ PLACEHOLDER_HINTS = {
     "接下来做什么？",
     "接下来做什么?",
 }
-DEFAULT_MAX_OPEN = 3
+DEFAULT_MAX_OPEN = 7
+QUEUE_CONFIG_FILENAME = "queue-config.json"
 DEFAULT_MIN_IDLE_SEC = float(os.environ.get("GEMINI_QUEUE_MIN_IDLE_SEC", "3.0"))
 DEFAULT_MAX_JOBS_PER_RUN = 5
 DEFAULT_MAX_ATTEMPTS = 3
@@ -239,6 +240,10 @@ def mirror_log_path() -> Path:
 
 def failures_dir_path() -> Path:
     return _diag_base_dir() / "failures"
+
+
+def queue_config_path() -> Path:
+    return _diag_base_dir() / QUEUE_CONFIG_FILENAME
 
 
 def ensure_dirs(root: Path) -> None:
@@ -421,6 +426,57 @@ def read_json(path: Path) -> Optional[dict[str, Any]]:
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def load_runtime_config() -> dict[str, Any]:
+    """Load <state_dir>/queue-config.json, sanitizing max_open if present."""
+    raw = read_json(queue_config_path())
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = dict(raw)
+    if "max_open" in out:
+        val = out.get("max_open")
+        if isinstance(val, bool) or val is None:
+            out.pop("max_open", None)
+        else:
+            try:
+                ival = int(val)
+            except (TypeError, ValueError):
+                out.pop("max_open", None)
+            else:
+                if ival >= 1:
+                    out["max_open"] = ival
+                else:
+                    out.pop("max_open", None)
+    return out
+
+
+def resolve_effective_max_open(
+    cli_max_open: int,
+    *,
+    ignore_runtime_config: bool = False,
+) -> tuple[int, str, Optional[int]]:
+    """Resolve effective max_open, preferring <state_dir>/queue-config.json unless ignored."""
+    cfg = load_runtime_config()
+    raw_rt = cfg.get("max_open")
+    runtime_val = raw_rt if (isinstance(raw_rt, int) and not isinstance(raw_rt, bool) and raw_rt >= 1) else None
+    if not ignore_runtime_config and runtime_val is not None:
+        return runtime_val, "queue_config", runtime_val
+    return int(cli_max_open), "cli_or_default", runtime_val
+
+
+def wake_pending_dir(root: Optional[Path] = None) -> str:
+    """Trigger directory-write WatchPaths wakeup and update mtime on <queue_root>/pending."""
+    qroot = root if root is not None else queue_root()
+    ensure_dirs(qroot)
+    pdir = qroot / "pending"
+    wake_marker = pdir / f".wake.{os.getpid()}.{secrets.token_hex(2)}"
+    with contextlib.suppress(OSError):
+        wake_marker.write_text("", encoding="utf-8")
+        wake_marker.unlink()
+    with contextlib.suppress(OSError):
+        os.utime(pdir, None)
+    return str(pdir)
 
 
 @contextlib.contextmanager
@@ -1779,6 +1835,7 @@ class Options:
         model: str = DEFAULT_AGY_MODEL,
         backend: str = DEFAULT_BACKEND,
         use_agent_display: Optional[bool] = None,
+        ignore_runtime_config: bool = False,
     ) -> None:
         self.max_open = max_open
         self.min_idle = min_idle
@@ -1791,6 +1848,7 @@ class Options:
         self.model = model
         self.backend = backend
         self.use_agent_display = (executor is None) if use_agent_display is None else bool(use_agent_display)
+        self.ignore_runtime_config = bool(ignore_runtime_config)
 
 
 def evaluate_global_gates(opts: Options) -> dict[str, Any]:
@@ -1799,6 +1857,10 @@ def evaluate_global_gates(opts: Options) -> dict[str, Any]:
     hard_blocked: list[str] = []
     dispatch_blocked: list[str] = []
     details: dict[str, Any] = {}
+    eff_max_open, max_open_source, runtime_max_open = resolve_effective_max_open(
+        opts.max_open,
+        ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False)),
+    )
     quota = probe_quota_available()
     details["quota"] = {"available": bool(quota.get("available")), "source": quota.get("source")}
     if not quota.get("available"):
@@ -1812,9 +1874,13 @@ def evaluate_global_gates(opts: Options) -> dict[str, Any]:
         hard_blocked.append("screen_locked")
     open_count, open_dirs = open_task_worktrees()
     details["open_tasks"] = open_count
+    details["max_open"] = eff_max_open
+    details["max_open_source"] = max_open_source
+    if runtime_max_open is not None:
+        details["runtime_max_open"] = runtime_max_open
     details["open_dirs"] = sorted(open_dirs)
-    if open_count >= opts.max_open:
-        cap = f"open_cap({open_count}/{opts.max_open})"
+    if open_count >= eff_max_open:
+        cap = f"open_cap({open_count}/{eff_max_open})"
         blocked.append(cap)
         dispatch_blocked.append(cap)
     return {
@@ -2945,7 +3011,9 @@ def cmd_inject_prompt(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 
 def cmd_gates(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    opts = Options(max_open=args.max_open, min_idle=args.min_idle)
+    ignore_rc = bool(getattr(args, "ignore_runtime_config", False))
+    eff_max_open, _, _ = resolve_effective_max_open(args.max_open, ignore_runtime_config=ignore_rc)
+    opts = Options(max_open=eff_max_open, min_idle=args.min_idle, ignore_runtime_config=ignore_rc)
     gates = evaluate_global_gates(opts)
     idle = probe_idle_seconds()
     gates["idle_seconds"] = round(idle, 1)
@@ -2957,8 +3025,16 @@ def cmd_gates(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     root = queue_root()
     ensure_dirs(root)
+    ignore_rc = bool(getattr(args, "ignore_runtime_config", False))
+    eff_max_open, max_open_src, _ = resolve_effective_max_open(args.max_open, ignore_runtime_config=ignore_rc)
     _, listing = cmd_list(argparse.Namespace(all=False))
-    _, gates = cmd_gates(argparse.Namespace(max_open=args.max_open, min_idle=args.min_idle))
+    _, gates = cmd_gates(
+        argparse.Namespace(
+            max_open=eff_max_open,
+            min_idle=args.min_idle,
+            ignore_runtime_config=ignore_rc,
+        )
+    )
     plist = Path.home() / "Library" / "LaunchAgents" / f"{LAUNCHD_LABEL}.plist"
     try:
         launchd_installed: Optional[bool] = plist.exists()
@@ -2979,6 +3055,10 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return 0, {
         "ok": True,
         "action": "status",
+        "max_open": eff_max_open,
+        "max_open_source": max_open_src,
+        "runtime_config": load_runtime_config(),
+        "config_file": str(queue_config_path()),
         "counts": listing["counts"],
         "counts_by_kind": listing["counts_by_kind"],
         "rename_queue": rename_queue,
@@ -2991,6 +3071,72 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "launchd_installed": launchd_installed,
         "state_dir": str(state_dir_path()),
         "root": str(root),
+    }
+
+
+def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    set_max_open = getattr(args, "max_open", None)
+    clear_max_open = bool(getattr(args, "clear_max_open", False))
+    show_flag = bool(getattr(args, "show", False))
+    if set_max_open is not None and clear_max_open:
+        return 2, {"ok": False, "action": "config", "error": "cannot combine --max-open and --clear-max-open"}
+    if set_max_open is not None:
+        if isinstance(set_max_open, bool) or int(set_max_open) < 1:
+            return 2, {"ok": False, "action": "config", "error": "--max-open must be >= 1"}
+
+    cfg_path = queue_config_path()
+    root = queue_root()
+    updated = False
+    woke_pending = False
+    pending_dir_str = str(root / "pending")
+
+    if set_max_open is not None:
+        with queue_lock(root):
+            raw = read_json(cfg_path)
+            data = dict(raw) if isinstance(raw, dict) else {}
+            data["max_open"] = int(set_max_open)
+            cfg_path.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(cfg_path, data)
+        pending_dir_str = wake_pending_dir(root)
+        updated = True
+        woke_pending = True
+        log(f"QUEUE config set max_open={int(set_max_open)} file={cfg_path}")
+    elif clear_max_open:
+        with queue_lock(root):
+            raw = read_json(cfg_path)
+            if isinstance(raw, dict):
+                data = dict(raw)
+                data.pop("max_open", None)
+                if data:
+                    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                    write_json_atomic(cfg_path, data)
+                else:
+                    with contextlib.suppress(OSError):
+                        cfg_path.unlink()
+            elif cfg_path.exists():
+                with contextlib.suppress(OSError):
+                    cfg_path.unlink()
+        pending_dir_str = wake_pending_dir(root)
+        updated = True
+        woke_pending = True
+        log(f"QUEUE config clear max_open file={cfg_path}")
+
+    cfg = load_runtime_config()
+    eff_max_open, max_open_src, _ = resolve_effective_max_open(DEFAULT_MAX_OPEN, ignore_runtime_config=False)
+    return 0, {
+        "ok": True,
+        "action": "config",
+        "show": bool(show_flag or not updated),
+        "updated": updated,
+        "woke_pending": woke_pending,
+        "pending_dir": pending_dir_str,
+        "config_file": str(cfg_path),
+        "exists": cfg_path.exists(),
+        "config": cfg,
+        "max_open": cfg.get("max_open"),
+        "effective_max_open": eff_max_open,
+        "max_open_source": max_open_src,
+        "default_max_open": DEFAULT_MAX_OPEN,
     }
 
 
@@ -7068,7 +7214,19 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
 def drain(opts: Options) -> dict[str, Any]:
     root = queue_root()
     ensure_dirs(root)
-    summary: dict[str, Any] = {"ok": True, "action": "drain", "processed": [], "recovered": [], "blocked_by": []}
+    eff_max_open, max_open_src, _ = resolve_effective_max_open(
+        opts.max_open,
+        ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False)),
+    )
+    summary: dict[str, Any] = {
+        "ok": True,
+        "action": "drain",
+        "max_open": eff_max_open,
+        "max_open_source": max_open_src,
+        "processed": [],
+        "recovered": [],
+        "blocked_by": [],
+    }
     with worker_lock(root) as acquired:
         if not acquired:
             summary["skipped"] = "worker_busy"
@@ -7078,6 +7236,8 @@ def drain(opts: Options) -> dict[str, Any]:
             if not list_jobs(root, "pending"):
                 break
             gates = evaluate_global_gates(opts)
+            summary["max_open"] = int(gates.get("details", {}).get("max_open", eff_max_open))
+            summary["max_open_source"] = str(gates.get("details", {}).get("max_open_source", max_open_src))
             hard_blocked = gates.get("hard_blocked_by") or []
             if hard_blocked:
                 summary["blocked_by"] = gates["blocked_by"]
@@ -7112,8 +7272,10 @@ def drain(opts: Options) -> dict[str, Any]:
 
 
 def cmd_drain(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    ignore_rc = bool(getattr(args, "ignore_runtime_config", False))
+    eff_max_open, _, _ = resolve_effective_max_open(args.max_open, ignore_runtime_config=ignore_rc)
     opts = Options(
-        max_open=args.max_open,
+        max_open=eff_max_open,
         min_idle=args.min_idle,
         max_jobs=1 if args.once else args.max_jobs,
         dry_run=args.dry_run,
@@ -7121,6 +7283,7 @@ def cmd_drain(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         effort=args.effort,
         model=args.model,
         backend=args.backend,
+        ignore_runtime_config=ignore_rc,
     )
     summary = drain(opts)
     if summary["processed"] or summary["recovered"]:
@@ -7299,7 +7462,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Batch-delete all sidebar conversations starting with this terminal-tagged prefix (repeatable, e.g. '[已完成][gemini-allow]').",
     )
     dl.add_argument("--max-delete", type=int, default=50, help="Maximum conversations to delete in batch mode (default 50).")
-    dl.add_argument("--allow-global-prefix", action="store_true", help="Allow cross-project bare terminal prefixes like '[已完成]' or '[已废弃]' ([管理] and [进行中] remain 100% immune).")
+    dl.add_argument("--allow-global-prefix", action="store_true", help="Allow cross-project bare terminal prefixes like '[已完成]' or '[已废弃]' ([管理] and [进行中] remain 100%% immune).")
     dl.add_argument("--allow-untagged", action="store_true", help="Allow deleting an untagged conversation ONLY with explicit --conversation-id (never overrides [管理] or [进行中]/[阻塞]).")
     dl.add_argument("--close-tracker", dest="close_tracker", action="store_true", default=True, help="Close deleted conversations in gemini-task-tracker (default: enabled).")
     dl.add_argument("--no-close-tracker", dest="close_tracker", action="store_false", help="Do not touch gemini-task-tracker.")
@@ -7368,12 +7531,44 @@ def build_parser() -> argparse.ArgumentParser:
         g = sub.add_parser(name, help=f"Show {name}.")
         g.add_argument("--max-open", type=int, default=DEFAULT_MAX_OPEN)
         g.add_argument("--min-idle", type=float, default=DEFAULT_MIN_IDLE_SEC)
+        g.add_argument(
+            "--ignore-runtime-config",
+            action="store_true",
+            help="Ignore <state_dir>/queue-config.json max_open override.",
+        )
+
+    cfg_p = sub.add_parser(
+        "config",
+        help="Read or update dynamic runtime parameters in <state_dir>/queue-config.json and wake pending/.",
+    )
+    cfg_grp = cfg_p.add_mutually_exclusive_group(required=False)
+    cfg_grp.add_argument(
+        "--max-open",
+        type=int,
+        default=None,
+        help="Dynamically override max_open (>= 1) in <state_dir>/queue-config.json.",
+    )
+    cfg_grp.add_argument(
+        "--clear-max-open",
+        action="store_true",
+        help="Clear dynamic max_open override from <state_dir>/queue-config.json.",
+    )
+    cfg_p.add_argument(
+        "--show",
+        action="store_true",
+        help="Show current runtime config and effective max_open.",
+    )
 
     d = sub.add_parser("drain", help="Worker: dispatch eligible jobs one at a time, then exit.")
     d.add_argument("--once", action="store_true", help="Dispatch at most one job.")
     d.add_argument("--max-jobs", type=int, default=DEFAULT_MAX_JOBS_PER_RUN)
     d.add_argument("--max-open", type=int, default=DEFAULT_MAX_OPEN)
     d.add_argument("--min-idle", type=float, default=DEFAULT_MIN_IDLE_SEC)
+    d.add_argument(
+        "--ignore-runtime-config",
+        action="store_true",
+        help="Ignore <state_dir>/queue-config.json max_open override.",
+    )
     d.add_argument("--dry-run", action="store_true", help="Evaluate gates/eligibility only.")
     d.add_argument("--exec-timeout", type=int, default=DEFAULT_EXEC_TIMEOUT_SEC)
     d.add_argument("--effort", default="low", choices=["low", "medium", "high", "xhigh", "max"])
@@ -7445,6 +7640,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[int, dict[str, Any]]]] 
     "inject-prompt": cmd_inject_prompt,
     "gates": cmd_gates,
     "status": cmd_status,
+    "config": cmd_config,
     "drain": cmd_drain,
     "failures": cmd_failures,
     "selftest-agy": cmd_selftest_agy,

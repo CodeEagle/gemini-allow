@@ -2710,5 +2710,229 @@ class CuaDaemonAutowakeTests(unittest.TestCase):
             self.assertEqual(open_calls["n"], 0)
 
 
+def assert_all_parser_actions_expand_help(test_case: unittest.TestCase) -> int:
+    """Walk build_parser() root + subparsers across queue/guard/tracker and expand every action help string."""
+    import gemini_dispatch_guard as guard_mod
+    import gemini_task_tracker as tracker_mod
+
+    expanded_count = 0
+    for mod_name, mod in (
+        ("gemini_dispatch_queue", q),
+        ("gemini_dispatch_guard", guard_mod),
+        ("gemini_task_tracker", tracker_mod),
+    ):
+        root_parser = mod.build_parser()
+        seen_ids: set[int] = set()
+        queue_stack: list[tuple[str, argparse.ArgumentParser]] = [(mod_name, root_parser)]
+        visited_names: set[str] = set()
+        while queue_stack:
+            parser_path, parser = queue_stack.pop(0)
+            if id(parser) in seen_ids:
+                continue
+            seen_ids.add(id(parser))
+            visited_names.add(parser_path)
+            formatter = parser._get_formatter()
+            for action in parser._actions:
+                if action.help and action.help is not argparse.SUPPRESS:
+                    expanded = formatter._expand_help(action)
+                    test_case.assertIsInstance(expanded, str, f"{parser_path}:{action.option_strings or action.dest}")
+                    expanded_count += 1
+                if isinstance(action, argparse._SubParsersAction):
+                    for choice_action in getattr(action, "_choices_actions", ()):
+                        if choice_action.help and choice_action.help is not argparse.SUPPRESS:
+                            expanded_choice = formatter._expand_help(choice_action)
+                            test_case.assertIsInstance(expanded_choice, str, f"{parser_path}:{choice_action.dest}")
+                            expanded_count += 1
+                    for sub_name, sub_parser in action.choices.items():
+                        queue_stack.append((f"{parser_path}.{sub_name}", sub_parser))
+            rendered_help = parser.format_help()
+            test_case.assertIsInstance(rendered_help, str)
+            if parser_path == "gemini_dispatch_queue.delete":
+                test_case.assertIn("100% immune", " ".join(rendered_help.split()))
+        if mod_name == "gemini_dispatch_queue":
+            for expected_sub in ("add", "rename", "delete", "relay", "status", "gates", "config", "drain", "install-launchd"):
+                test_case.assertIn(f"gemini_dispatch_queue.{expected_sub}", visited_names)
+    test_case.assertGreater(expanded_count, 50)
+    return expanded_count
+
+
+class ArgparsePy314HelpRegressionTests(unittest.TestCase):
+    def test_all_parsers_and_subparsers_expand_help_without_unescaped_percent_crash(self) -> None:
+        assert_all_parser_actions_expand_help(self)
+
+
+class DynamicRuntimeConfigTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="gemini-queue-dyn-cfg-")
+        self.base = Path(self.tmp.name)
+        self.state_dir = self.base / "state"
+        self.workdir = self.base / "repo"
+        self.workdir.mkdir(parents=True)
+        self.env = mock.patch.dict(
+            os.environ,
+            {
+                "GEMINI_DISPATCH_STATE_DIR": str(self.state_dir),
+                "GEMINI_DISPATCH_QUEUE_LOG": str(self.base / "queue.log"),
+                "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+                "GEMINI_ALLOW_STOP_FILE": str(self.base / "STOP"),
+                "GEMINI_ALLOW_LOG_FILE": str(self.base / "allow.log"),
+                "GEMINI_ALLOW_CHECK_PROC": "0",
+            },
+        )
+        self.env.start()
+        self.root = q.queue_root()
+        q.ensure_dirs(self.root)
+        self.patches = [
+            mock.patch.object(q, "probe_gemini_running", return_value=True),
+            mock.patch.object(q, "probe_screen_locked", return_value=False),
+            mock.patch.object(q, "probe_idle_seconds", return_value=999.0),
+            mock.patch.object(q, "probe_quota_available", return_value={"available": True, "source": "clear"}),
+            mock.patch.object(q, "register_in_tracker", return_value={}),
+            mock.patch.object(q, "mark_quota"),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self) -> None:
+        for p in self.patches:
+            p.stop()
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def test_default_max_open_is_7_across_cli_and_install_script(self) -> None:
+        self.assertEqual(q.DEFAULT_MAX_OPEN, 7)
+        parser = q.build_parser()
+        for subcmd in ("drain", "status", "gates", "install-launchd"):
+            ns = parser.parse_args([subcmd])
+            self.assertEqual(ns.max_open, 7, subcmd)
+        install_sh = SCRIPT_DIR.parent.parent.parent / "scripts" / "install-dispatch.sh"
+        if install_sh.is_file():
+            content = install_sh.read_text(encoding="utf-8")
+            self.assertIn("install-launchd --interval 30 --max-open 7", content)
+
+    def test_queue_config_json_overrides_cli_max_open_in_drain_and_status_unless_ignored(self) -> None:
+        rc_add, added = q.cmd_add(
+            add_args(
+                dir=str(self.workdir),
+                title="[进行中][Demo]动态并发覆盖测试",
+                prompt="verify dynamic max_open override",
+            )
+        )
+        self.assertEqual(rc_add, 0, added)
+        parser = q.build_parser()
+
+        def fake_exec(job, pfile, opts, workspace_ctx=None):
+            return 0, json.dumps({"status": "dispatched", "conversation_id": "c_dyn_cfg_1", "title": job["title"]})
+
+        with mock.patch.object(q, "open_task_worktrees", return_value=(5, set())), \
+             mock.patch.object(q, "dispatch_executor", side_effect=fake_exec), \
+             mock.patch.object(q, "resolve_cua_bin", return_value=None):
+            # 1) Without queue-config.json, CLI --max-open 3 blocks when 5 tasks are open
+            rc_st0, st0 = q.cmd_status(parser.parse_args(["status", "--max-open", "3"]))
+            self.assertEqual(rc_st0, 0)
+            self.assertEqual(st0["max_open"], 3)
+            self.assertEqual(st0["max_open_source"], "cli_or_default")
+            self.assertIn("open_cap(5/3)", st0["gates"]["blocked_by"])
+
+            rc_d0, d0 = q.cmd_drain(parser.parse_args(["drain", "--max-open", "3"]))
+            self.assertEqual(rc_d0, 0)
+            self.assertEqual(d0["processed"], [])
+            self.assertIn("open_cap(5/3)", d0["blocked_by"])
+
+            # 2) Write <state_dir>/queue-config.json with {"max_open": 10} -> overrides CLI --max-open 3
+            cfg_file = self.state_dir / "queue-config.json"
+            cfg_file.parent.mkdir(parents=True, exist_ok=True)
+            cfg_file.write_text(json.dumps({"max_open": 10}), encoding="utf-8")
+
+            rc_st1, st1 = q.cmd_status(parser.parse_args(["status", "--max-open", "3"]))
+            self.assertEqual(rc_st1, 0)
+            self.assertEqual(st1["max_open"], 10)
+            self.assertEqual(st1["max_open_source"], "queue_config")
+            self.assertEqual(st1["gates"]["details"]["max_open"], 10)
+            self.assertEqual(st1["gates"]["blocked_by"], [])
+
+            # 3) Passing --ignore-runtime-config honors CLI --max-open 3 again
+            rc_st_ign, st_ign = q.cmd_status(parser.parse_args(["status", "--max-open", "3", "--ignore-runtime-config"]))
+            self.assertEqual(rc_st_ign, 0)
+            self.assertEqual(st_ign["max_open"], 3)
+            self.assertEqual(st_ign["max_open_source"], "cli_or_default")
+            self.assertIn("open_cap(5/3)", st_ign["gates"]["blocked_by"])
+
+            rc_d_ign, d_ign = q.cmd_drain(parser.parse_args(["drain", "--max-open", "3", "--ignore-runtime-config"]))
+            self.assertEqual(rc_d_ign, 0)
+            self.assertEqual(d_ign["max_open"], 3)
+            self.assertEqual(d_ign["processed"], [])
+            self.assertIn("open_cap(5/3)", d_ign["blocked_by"])
+
+            # 4) Standard drain --max-open 3 uses queue-config.json (10) and dispatches the pending job!
+            rc_d1, d1 = q.cmd_drain(parser.parse_args(["drain", "--max-open", "3"]))
+            self.assertEqual(rc_d1, 0)
+            self.assertEqual(d1["max_open"], 10)
+            self.assertEqual(d1["max_open_source"], "queue_config")
+            self.assertEqual(len(d1["processed"]), 1)
+            self.assertEqual(d1["processed"][0]["id"], added["id"])
+            self.assertEqual(d1["processed"][0]["outcome"], "dispatched")
+
+    def test_config_subcommand_read_write_clear_validation_and_pending_wakeup(self) -> None:
+        parser = q.build_parser()
+        pending_dir = self.root / "pending"
+        cfg_file = self.state_dir / "queue-config.json"
+
+        # Initial --show: absent config -> defaults to 7, does not wake pending
+        old_ts = time.time() - 300.0
+        os.utime(pending_dir, (old_ts, old_ts))
+        before_mtime = pending_dir.stat().st_mtime
+
+        rc_show0, out_show0 = q.cmd_config(parser.parse_args(["config", "--show"]))
+        self.assertEqual(rc_show0, 0)
+        self.assertFalse(out_show0["exists"])
+        self.assertFalse(out_show0["updated"])
+        self.assertFalse(out_show0["woke_pending"])
+        self.assertEqual(out_show0["effective_max_open"], 7)
+        self.assertEqual(out_show0["max_open_source"], "cli_or_default")
+        self.assertAlmostEqual(pending_dir.stat().st_mtime, before_mtime, places=1)
+
+        # Validation: --max-open < 1 rejected with exit code 2
+        rc_bad, out_bad = q.cmd_config(parser.parse_args(["config", "--max-open", "0"]))
+        self.assertEqual(rc_bad, 2)
+        self.assertFalse(out_bad["ok"])
+        self.assertFalse(cfg_file.exists())
+
+        # Set --max-open 11 -> writes queue-config.json & wakes pending/ without leaving stray dotfiles
+        rc_set, out_set = q.cmd_config(parser.parse_args(["config", "--max-open", "11"]))
+        self.assertEqual(rc_set, 0, out_set)
+        self.assertTrue(out_set["updated"])
+        self.assertTrue(out_set["woke_pending"])
+        self.assertTrue(cfg_file.exists())
+        self.assertEqual(json.loads(cfg_file.read_text(encoding="utf-8")), {"max_open": 11})
+        self.assertEqual(out_set["effective_max_open"], 11)
+        self.assertEqual(out_set["max_open_source"], "queue_config")
+        self.assertGreater(pending_dir.stat().st_mtime, before_mtime + 100.0)
+        self.assertEqual(list(pending_dir.iterdir()), [])
+
+        # Clear --clear-max-open -> removes override, restores default 7, and wakes pending/
+        os.utime(pending_dir, (old_ts, old_ts))
+        rc_clr, out_clr = q.cmd_config(parser.parse_args(["config", "--clear-max-open"]))
+        self.assertEqual(rc_clr, 0, out_clr)
+        self.assertTrue(out_clr["updated"])
+        self.assertTrue(out_clr["woke_pending"])
+        self.assertEqual(out_clr["effective_max_open"], 7)
+        self.assertEqual(out_clr["max_open_source"], "cli_or_default")
+        self.assertIsNone(out_clr["max_open"])
+        self.assertFalse(cfg_file.exists())
+        self.assertGreater(pending_dir.stat().st_mtime, before_mtime + 100.0)
+
+    def test_malformed_runtime_config_falls_back_cleanly(self) -> None:
+        cfg_file = self.state_dir / "queue-config.json"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        parser = q.build_parser()
+        for bad_content in ("{not valid json", json.dumps({"max_open": 0}), json.dumps({"max_open": "abc"}), json.dumps({"max_open": True})):
+            cfg_file.write_text(bad_content, encoding="utf-8")
+            rc_st, st = q.cmd_status(parser.parse_args(["status", "--max-open", "4"]))
+            self.assertEqual(rc_st, 0)
+            self.assertEqual(st["max_open"], 4)
+            self.assertEqual(st["max_open_source"], "cli_or_default")
+
+
 if __name__ == "__main__":
     unittest.main()

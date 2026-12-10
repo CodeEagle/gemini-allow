@@ -209,7 +209,8 @@ When driving `cua-driver` directly: wrap with `gemini-dispatch-guard begin --ign
 
 ### Workflow D: Local FIFO Dispatch Queue (Batch / Multi-Task Fan-Out)
 
-When fanning out multiple tasks from either Gemini Desktop or `agy` (or when open tasks hit `--max-open 3` / worktree is busy), enqueue via `~/.local/bin/gemini-dispatch-queue add`.
+When fanning out multiple tasks from either Gemini Desktop or `agy` (or when open tasks hit `--max-open 7` / worktree is busy), enqueue via `~/.local/bin/gemini-dispatch-queue add`.
+- **动态运行态并发调参（免重装 LaunchAgent）**：通过 `~/.local/bin/gemini-dispatch-queue config --max-open <N>`（或 `--clear-max-open` / `--show`）可即时写入 `<state_dir>/queue-config.json` 并唤醒 `pending/` 目录覆盖 `drain`/`status` 的 `--max-open`。
 
 - **默认挂载 `~` 主目录**：所有派发任务默认 `needs_home=True`（自动挂载 `~`，无需再记 `--needs-home`，该参数仅保留向后兼容；仅在极少数明确不需要主目录的场景下传 `--no-home`）。
 - **沙盒 / 单仓会话 / `agy` 免拦截入队首选 `--prompt-b64`**（零写文件、不碰 `/tmp`、绕开 `POLICY_DECISION_DENY` 命令行关键字误拦，兼容标准与无 `=` 的 URL-safe Base64）：
