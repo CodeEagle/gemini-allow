@@ -3066,9 +3066,16 @@ def _perform_sidebar_row_rename_cua(
                 return True, r_data, r_err
         return False, r_data, r_err
 
+    def _has_off_viewport_or_stale(trace_items: list[dict[str, Any]]) -> bool:
+        return any(
+            "element_outside_target_window" in str(t.get("err") or "")
+            or "stale_element_token" in str(t.get("err") or "")
+            for t in trace_items
+        )
+
     rc_trace: list[dict[str, Any]] = []
     ok_rc, rc_data, err_rc = _try_right_click(tok)
-    if not ok_rc and ("element_outside_target_window" in err_rc or "stale_element_token" in err_rc):
+    if not ok_rc and _has_off_viewport_or_stale(rc_trace):
         for direction, steps, amount in (("down", 6, 8), ("up", 10, 8)):
             for _ in range(steps):
                 ok_sb_s, sb_s_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=200)
@@ -3100,10 +3107,11 @@ def _perform_sidebar_row_rename_cua(
                             refreshed_tok = str(hit_ref["element_token"])
                 if refreshed_tok:
                     tok = refreshed_tok
+                    prev_len = len(rc_trace)
                     ok_rc, rc_data, err_rc = _try_right_click(tok)
                     if ok_rc:
                         break
-                    if "element_outside_target_window" not in err_rc and "stale_element_token" not in err_rc:
+                    if not _has_off_viewport_or_stale(rc_trace[prev_len:]):
                         break
             if ok_rc:
                 break

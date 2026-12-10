@@ -973,8 +973,10 @@ class ParseTests(unittest.TestCase):
 
         def fake_cua(tool: str, payload: dict, timeout_s: float = 10.0):
             called_tools.append(tool)
-            if tool in ("click", "right_click") and payload.get("element_token") == "tok_old":
+            if tool == "click" and payload.get("element_token") == "tok_old":
                 return False, {}, "element_outside_target_window"
+            if tool == "right_click" and payload.get("element_token") == "tok_old":
+                return False, {}, "invalid_action_target"
             if tool == "scroll":
                 return True, {}, ""
             if tool == "click" and payload.get("element_token") == "tok_new" and payload.get("button") == "right":
