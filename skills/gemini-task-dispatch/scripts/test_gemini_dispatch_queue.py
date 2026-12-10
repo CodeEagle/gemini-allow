@@ -2407,5 +2407,308 @@ class ParseTests(unittest.TestCase):
                 self.assertEqual(cur_del["depends_on"], [res26["rename_job_id"]])
 
 
+class CuaDaemonAutowakeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._orig_use_call = q._CUA_USE_CALL_SUBCMD
+        q._CUA_USE_CALL_SUBCMD = True
+        q._reset_cua_autowake_state()
+
+    def tearDown(self) -> None:
+        q._CUA_USE_CALL_SUBCMD = self._orig_use_call
+        q._reset_cua_autowake_state()
+
+    @staticmethod
+    def _proc(rc: int = 0, stdout: str = "", stderr: str = "") -> mock.MagicMock:
+        res = mock.MagicMock()
+        res.returncode = rc
+        res.stdout = stdout
+        res.stderr = stderr
+        return res
+
+    def test_cua_call_autowakes_daemon_and_retries_transparently_with_zero_job_attempts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_home = base / "fake_home"
+            state_dir = base / "state"
+            fake_home.mkdir(parents=True)
+            sock_path = fake_home / "Library" / "Caches" / "cua-driver" / "cua-driver.sock"
+            daemon_err = f"Cua Driver daemon is not running on {sock_path}."
+
+            calls: list[list[str]] = []
+            sleeps: list[float] = []
+            daemon_online = {"up": False}
+
+            def fake_sleep(sec: float) -> None:
+                sleeps.append(sec)
+                if len(sleeps) >= 2 and not sock_path.exists():
+                    sock_path.parent.mkdir(parents=True, exist_ok=True)
+                    sock_path.write_text("", encoding="utf-8")
+                    daemon_online["up"] = True
+
+            def fake_run(argv, **kwargs):
+                cmd = [str(x) for x in argv]
+                calls.append(cmd)
+                if cmd[:1] == ["/usr/bin/open"]:
+                    return self._proc(0)
+                tool = cmd[2] if len(cmd) >= 4 and cmd[1] == "call" else cmd[1]
+                if not daemon_online["up"]:
+                    return self._proc(1, stderr=daemon_err)
+                if tool == "check_permissions":
+                    return self._proc(0, stdout=json.dumps({"accessibility": True, "screen_recording": True}))
+                if tool == "list_windows":
+                    return self._proc(
+                        0,
+                        stdout=json.dumps(
+                            {"windows": [{"window_id": 101, "pid": 4321, "title": "Gemini", "layer": 0, "is_on_screen": True}]}
+                        ),
+                    )
+                if tool == "get_window_state":
+                    return self._proc(
+                        0,
+                        stdout=json.dumps(
+                            {
+                                "snapshot_id": "s1",
+                                "elements": [
+                                    {
+                                        "role": "AXRow",
+                                        "identifier": "sidebar.conversation.c_autowake1",
+                                        "label": "[已完成][Demo]自动唤醒零感知",
+                                        "element_token": "s1:1",
+                                        "selected": True,
+                                    }
+                                ],
+                            }
+                        ),
+                    )
+                return self._proc(0, stdout="{}")
+
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir), "GEMINI_DISPATCH_QUEUE_QUIET": "1"}), \
+                 mock.patch.object(q.Path, "home", return_value=fake_home), \
+                 mock.patch.object(q, "resolve_cua_bin", return_value="/fake/bin/cua-driver"), \
+                 mock.patch.object(q, "probe_gemini_pids", return_value={4321}), \
+                 mock.patch.object(q.time, "sleep", side_effect=fake_sleep), \
+                 mock.patch.object(q.subprocess, "run", side_effect=fake_run):
+                # 1) Direct cua_call wakes CuaDriver via open -g -j -a and transparently retries once
+                ok, data, err = q.cua_call("list_windows", {"pid": 4321, "session": "s_test"})
+                self.assertTrue(ok, err)
+                self.assertEqual(err, "")
+                self.assertEqual(len(data.get("windows") or []), 1)
+                self.assertIn(["/usr/bin/open", "-g", "-j", "-a", "CuaDriver"], calls)
+                self.assertEqual(sleeps[:2], [0.25, 0.25])
+
+                # 2) Queue rename job hitting offline daemon recovers transparently with attempts == 0
+                q._reset_cua_autowake_state()
+                daemon_online["up"] = False
+                sock_path.unlink()
+                sleeps.clear()
+                calls.clear()
+
+                rc_add, res_add = q.cmd_rename(
+                    rename_args(conversation_id="c_autowake1", title="[已完成][Demo]自动唤醒零感知")
+                )
+                self.assertEqual(rc_add, 0, res_add)
+                job_id = res_add["id"]
+                job_obj = q.read_json(q.job_file(q.queue_root(), "pending", job_id))
+                assert job_obj is not None
+                outcome = q.run_rename_job(q.queue_root(), job_obj, q.Options(use_guard=False))
+                self.assertEqual(outcome["outcome"], "renamed", outcome)
+                done_job = q.read_json(q.job_file(q.queue_root(), "done", job_id))
+                self.assertIsNotNone(done_job)
+                self.assertEqual(done_job["attempts"], 0)
+                self.assertEqual(calls.count(["/usr/bin/open", "-g", "-j", "-a", "CuaDriver"]), 1)
+
+    def test_autowake_falls_back_to_open_without_j_when_hidden_flag_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td).resolve() / "fake_home"
+            sock_path = fake_home / "Library" / "Caches" / "cua-driver" / "cua-driver.sock"
+            calls: list[list[str]] = []
+            woke = {"up": False}
+
+            def fake_run(argv, **kwargs):
+                cmd = [str(x) for x in argv]
+                calls.append(cmd)
+                if cmd == ["/usr/bin/open", "-g", "-j", "-a", "CuaDriver"]:
+                    return self._proc(1, stderr="open: unrecognized option -j")
+                if cmd == ["/usr/bin/open", "-g", "-a", "CuaDriver"]:
+                    sock_path.parent.mkdir(parents=True, exist_ok=True)
+                    sock_path.write_text("", encoding="utf-8")
+                    woke["up"] = True
+                    return self._proc(0)
+                tool = cmd[2] if len(cmd) >= 4 and cmd[1] == "call" else cmd[1]
+                if not woke["up"]:
+                    return self._proc(1, stderr=f"connect {sock_path}: No such file or directory")
+                if tool == "check_permissions":
+                    return self._proc(0, stdout=json.dumps({"accessibility": True}))
+                return self._proc(0, stdout=json.dumps({"apps": [{"bundle_id": q.GEMINI_BUNDLE_ID, "pid": 99}]}))
+
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(fake_home / "state"), "GEMINI_DISPATCH_QUEUE_QUIET": "1"}), \
+                 mock.patch.object(q.Path, "home", return_value=fake_home), \
+                 mock.patch.object(q, "resolve_cua_bin", return_value="/fake/bin/cua-driver"), \
+                 mock.patch.object(q.time, "sleep"), \
+                 mock.patch.object(q.subprocess, "run", side_effect=fake_run):
+                ok, data, err = q.cua_call("list_apps", {"session": "s_fb"})
+                self.assertTrue(ok, err)
+                self.assertEqual(data["apps"][0]["pid"], 99)
+                self.assertIn(["/usr/bin/open", "-g", "-j", "-a", "CuaDriver"], calls)
+                self.assertIn(["/usr/bin/open", "-g", "-a", "CuaDriver"], calls)
+
+    def test_autowake_failure_does_not_infinite_loop_and_preserves_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_home = base / "fake_home"
+            state_dir = base / "state"
+            log_file = base / "queue.log"
+            sock_path = fake_home / "Library" / "Caches" / "cua-driver" / "cua-driver.sock"
+            # Even with a stale socket file on disk, failed lightweight probes must time out cleanly without looping
+            sock_path.parent.mkdir(parents=True, exist_ok=True)
+            sock_path.write_text("", encoding="utf-8")
+            orig_err = f"Cua Driver daemon is not running on {sock_path}."
+
+            sleeps: list[float] = []
+            list_windows_calls = {"n": 0}
+            open_calls = {"n": 0}
+
+            def fake_run_timeout(argv, **kwargs):
+                cmd = [str(x) for x in argv]
+                if cmd[:1] == ["/usr/bin/open"]:
+                    open_calls["n"] += 1
+                    return self._proc(0)
+                tool = cmd[2] if len(cmd) >= 4 and cmd[1] == "call" else cmd[1]
+                if tool == "list_windows":
+                    list_windows_calls["n"] += 1
+                return self._proc(1, stderr=orig_err)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_DISPATCH_QUEUE_LOG": str(log_file),
+                    "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+                },
+            ), \
+                 mock.patch.object(q.Path, "home", return_value=fake_home), \
+                 mock.patch.object(q, "resolve_cua_bin", return_value="/fake/bin/cua-driver"), \
+                 mock.patch.object(q.time, "sleep", side_effect=lambda s: sleeps.append(s)), \
+                 mock.patch.object(q.subprocess, "run", side_effect=fake_run_timeout):
+                ok, data, err = q.cua_call("list_windows", {"pid": 1})
+                self.assertFalse(ok)
+                self.assertEqual(data, {})
+                self.assertEqual(err, orig_err)
+                self.assertEqual(open_calls["n"], 1)
+                # Wake failed -> original list_windows was invoked once and NOT retried in a loop
+                self.assertEqual(list_windows_calls["n"], 1)
+                self.assertEqual(len(sleeps), 20)
+                self.assertTrue(all(s == 0.25 for s in sleeps))
+                self.assertIn("cua-autowake timed out", log_file.read_text(encoding="utf-8"))
+
+                # Subcase B: wake probe succeeds, but the 1x transparent retry itself still fails -> retries at most once
+                q._reset_cua_autowake_state()
+                retry_calls = {"list_windows": 0, "open": 0}
+
+                def fake_run_retry_still_down(argv, **kwargs):
+                    cmd = [str(x) for x in argv]
+                    if cmd[:1] == ["/usr/bin/open"]:
+                        retry_calls["open"] += 1
+                        return self._proc(0)
+                    tool = cmd[2] if len(cmd) >= 4 and cmd[1] == "call" else cmd[1]
+                    if tool == "check_permissions":
+                        return self._proc(0, stdout=json.dumps({"accessibility": True}))
+                    if tool == "list_windows":
+                        retry_calls["list_windows"] += 1
+                        return self._proc(1, stderr=f"connect {sock_path}: Connection refused")
+                    return self._proc(1, stderr=orig_err)
+
+                with mock.patch.object(q.subprocess, "run", side_effect=fake_run_retry_still_down):
+                    ok2, _, err2 = q.cua_call("list_windows", {"pid": 1})
+                    self.assertFalse(ok2)
+                    self.assertIn("cua-driver.sock: Connection refused", err2)
+                    self.assertEqual(retry_calls["open"], 1)
+                    self.assertEqual(retry_calls["list_windows"], 2)  # initial + 1 transparent retry only
+
+    def test_autowake_cooldown_throttles_repeated_launches_within_15s_and_allows_after_expiry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td).resolve() / "fake_home"
+            sock_path = fake_home / "Library" / "Caches" / "cua-driver" / "cua-driver.sock"
+            clock = {"t": 100.0}
+            open_calls = {"n": 0}
+            allow_wake = {"ok": False}
+
+            def fake_monotonic() -> float:
+                return clock["t"]
+
+            def fake_sleep(sec: float) -> None:
+                clock["t"] += sec
+
+            def fake_run(argv, **kwargs):
+                cmd = [str(x) for x in argv]
+                if cmd[:1] == ["/usr/bin/open"]:
+                    open_calls["n"] += 1
+                    if allow_wake["ok"]:
+                        sock_path.parent.mkdir(parents=True, exist_ok=True)
+                        sock_path.write_text("", encoding="utf-8")
+                    return self._proc(0)
+                tool = cmd[2] if len(cmd) >= 4 and cmd[1] == "call" else cmd[1]
+                if allow_wake["ok"] and sock_path.exists():
+                    if tool == "check_permissions":
+                        return self._proc(0, stdout=json.dumps({"accessibility": True}))
+                    return self._proc(0, stdout=json.dumps({"apps": []}))
+                return self._proc(1, stderr=f"Cua Driver daemon is not running on {sock_path}.")
+
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(fake_home / "state"), "GEMINI_DISPATCH_QUEUE_QUIET": "1"}), \
+                 mock.patch.object(q.Path, "home", return_value=fake_home), \
+                 mock.patch.object(q, "resolve_cua_bin", return_value="/fake/bin/cua-driver"), \
+                 mock.patch.object(q.time, "monotonic", side_effect=fake_monotonic), \
+                 mock.patch.object(q.time, "sleep", side_effect=fake_sleep), \
+                 mock.patch.object(q.subprocess, "run", side_effect=fake_run):
+                # 1st attempt at t=100.0 -> triggers open (#1) and times out at t=105.0
+                ok1, _, _ = q.cua_call("list_apps", {})
+                self.assertFalse(ok1)
+                self.assertEqual(open_calls["n"], 1)
+
+                # Subsequent calls at t=106.0 and t=114.9 (< 100.0 + 15.0) MUST be throttled (0 extra open calls, 0 sleep)
+                clock["t"] = 106.0
+                t_before = clock["t"]
+                ok2, _, _ = q.cua_call("list_apps", {})
+                self.assertFalse(ok2)
+                self.assertEqual(open_calls["n"], 1)
+                self.assertEqual(clock["t"], t_before)
+
+                clock["t"] = 114.9
+                ok3, _, _ = q.cua_call("list_apps", {})
+                self.assertFalse(ok3)
+                self.assertEqual(open_calls["n"], 1)
+
+                # At t=115.1 (> 15s since t=100.0), cooldown expires -> triggers open (#2) and recovers!
+                clock["t"] = 115.1
+                allow_wake["ok"] = True
+                ok4, data4, err4 = q.cua_call("list_apps", {})
+                self.assertTrue(ok4, err4)
+                self.assertEqual(data4, {"apps": []})
+                self.assertEqual(open_calls["n"], 2)
+
+    def test_non_daemon_refusal_error_never_triggers_autowake(self) -> None:
+        open_calls = {"n": 0}
+
+        def fake_run(argv, **kwargs):
+            cmd = [str(x) for x in argv]
+            if cmd[:1] == ["/usr/bin/open"]:
+                open_calls["n"] += 1
+                return self._proc(0)
+            return self._proc(
+                0,
+                stdout=json.dumps(
+                    {"refusal": {"code": "stale_element_token", "message": "element expired (cua-driver.sock active)"}}
+                ),
+            )
+
+        with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_QUEUE_QUIET": "1"}), \
+             mock.patch.object(q, "resolve_cua_bin", return_value="/fake/bin/cua-driver"), \
+             mock.patch.object(q.subprocess, "run", side_effect=fake_run):
+            ok, _, err = q.cua_call("click", {"element_token": "s1:9"})
+            self.assertFalse(ok)
+            self.assertIn("stale_element_token", err)
+            self.assertEqual(open_calls["n"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

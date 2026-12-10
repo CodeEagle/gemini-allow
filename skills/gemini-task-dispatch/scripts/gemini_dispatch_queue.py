@@ -568,6 +568,7 @@ def resolve_cua_bin() -> Optional[str]:
         os.environ.get("CUA_DRIVER_PATH") or "",
         shutil.which("cua-driver") or "",
         str(Path.home() / ".local" / "bin" / "cua-driver"),
+        str(_real_user_home() / ".local" / "bin" / "cua-driver"),
         "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
     ]
     for cand in candidates:
@@ -619,23 +620,60 @@ def _unwrap_cua_json(raw: str) -> dict[str, Any]:
 
 
 _CUA_USE_CALL_SUBCMD: bool = True
+CUA_AUTOWAKE_COOLDOWN_SEC: float = 15.0
+CUA_AUTOWAKE_WAIT_SEC: float = 5.0
+CUA_AUTOWAKE_POLL_INTERVAL_SEC: float = 0.25
+_CUA_LAST_AUTOWAKE_TS: Optional[float] = None
 
 
-def cua_call(tool: str, payload: dict[str, Any], timeout_s: float = 20.0) -> tuple[bool, dict[str, Any], str]:
+def _reset_cua_autowake_state() -> None:
+    global _CUA_LAST_AUTOWAKE_TS
+    _CUA_LAST_AUTOWAKE_TS = None
+
+
+def _cua_daemon_socket_path() -> Path:
+    env_sock = (os.environ.get("CUA_DRIVER_SOCKET") or "").strip()
+    if env_sock:
+        return _expand_user_path(env_sock)
+    return _real_user_home() / "Library" / "Caches" / "cua-driver" / "cua-driver.sock"
+
+
+def _is_cua_daemon_down_error(err_msg: str, stderr: str = "", stdout: str = "") -> bool:
+    blob = f"{err_msg or ''}\n{stderr or ''}\n{stdout or ''}".lower()
+    if "cua driver daemon is not running" in blob or "cua-driver daemon is not running" in blob:
+        return True
+    if "cua-driver.sock" in blob:
+        return True
+    return False
+
+
+def _invoke_cua_once(
+    cua_bin: str,
+    tool: str,
+    payload: dict[str, Any],
+    timeout_s: float = 20.0,
+) -> tuple[bool, dict[str, Any], str, bool]:
     global _CUA_USE_CALL_SUBCMD
-    cua_bin = resolve_cua_bin()
-    if not cua_bin:
-        return False, {}, "cua-driver binary not found"
     arg_json = json.dumps(payload, ensure_ascii=False)
-    argvs = ([[cua_bin, "call", tool, arg_json], [cua_bin, tool, arg_json]] if _CUA_USE_CALL_SUBCMD else [[cua_bin, tool, arg_json]])
+    argvs = (
+        [[cua_bin, "call", tool, arg_json], [cua_bin, tool, arg_json]]
+        if _CUA_USE_CALL_SUBCMD
+        else [[cua_bin, tool, arg_json]]
+    )
     for argv in argvs:
         try:
             res = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s)
         except (OSError, subprocess.SubprocessError) as exc:
-            return False, {}, str(exc)
+            err_s = str(exc)
+            return False, {}, err_s, _is_cua_daemon_down_error(err_s)
         stderr = (res.stderr or "").strip()
         stdout_trim = (res.stdout or "").strip()
-        if res.returncode != 0 and "unrecognized subcommand" in stderr.lower() and len(argv) == 4 and argv[1] == "call":
+        if (
+            res.returncode != 0
+            and "unrecognized subcommand" in stderr.lower()
+            and len(argv) == 4
+            and argv[1] == "call"
+        ):
             _CUA_USE_CALL_SUBCMD = False
             continue
         data = _unwrap_cua_json(stdout_trim)
@@ -654,8 +692,104 @@ def cua_call(tool: str, payload: dict[str, Any], timeout_s: float = 20.0) -> tup
             or (stdout_trim[:200] if is_err and stdout_trim else "")
             or f"rc={res.returncode}"
         ).strip()
-        return (not is_err), data, ("" if not is_err else err_msg)
-    return False, {}, "cua-driver tool invocation failed"
+        daemon_down = bool(
+            is_err and not refusal and _is_cua_daemon_down_error(err_msg, stderr, stdout_trim)
+        )
+        return (not is_err), data, ("" if not is_err else err_msg), daemon_down
+    return False, {}, "cua-driver tool invocation failed", False
+
+
+def _probe_cua_daemon_ready(cua_bin: str, sock_path: Path) -> bool:
+    try:
+        if not sock_path.exists():
+            return False
+    except OSError:
+        return False
+    ok_probe, _, _, daemon_down = _invoke_cua_once(cua_bin, "check_permissions", {}, timeout_s=1.5)
+    return bool(ok_probe and not daemon_down)
+
+
+def _ensure_cua_daemon_running(cua_bin: str) -> bool:
+    """Silently wake CuaDriver in background (throttled by cooldown) and poll cua-driver.sock up to 5s."""
+    global _CUA_LAST_AUTOWAKE_TS
+    now = time.monotonic()
+    if _CUA_LAST_AUTOWAKE_TS is not None:
+        elapsed_since_last = now - _CUA_LAST_AUTOWAKE_TS
+        if 0.0 <= elapsed_since_last < CUA_AUTOWAKE_COOLDOWN_SEC:
+            rem = round(CUA_AUTOWAKE_COOLDOWN_SEC - elapsed_since_last, 1)
+            log(f"QUEUE cua-autowake throttled (last attempt {round(elapsed_since_last, 1)}s ago, cooldown {rem}s left)")
+            return False
+    _CUA_LAST_AUTOWAKE_TS = now
+
+    open_cmds = (
+        ["/usr/bin/open", "-g", "-j", "-a", "CuaDriver"],
+        ["/usr/bin/open", "-g", "-a", "CuaDriver"],
+    )
+    launched = False
+    used_cmd: list[str] = []
+    open_errors: list[str] = []
+    for cmd in open_cmds:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5.0)
+        except (OSError, subprocess.SubprocessError) as exc:
+            open_errors.append(f"{' '.join(cmd)}: {exc}")
+            continue
+        if res.returncode == 0:
+            launched = True
+            used_cmd = cmd
+            break
+        err_detail = (res.stderr or res.stdout or f"rc={res.returncode}").strip()
+        open_errors.append(f"{' '.join(cmd)}: {err_detail}")
+
+    if not launched:
+        log(f"QUEUE cua-autowake failed to launch CuaDriver in background ({'; '.join(open_errors)})")
+        return False
+
+    sock_path = _cua_daemon_socket_path()
+    wait_s = max(0.0, float(CUA_AUTOWAKE_WAIT_SEC))
+    poll_s = max(0.01, float(CUA_AUTOWAKE_POLL_INTERVAL_SEC))
+    max_polls = max(1, int(round(wait_s / poll_s))) if wait_s > 0 else 0
+    start_ts = time.monotonic()
+    deadline = start_ts + wait_s
+
+    log(f"QUEUE cua-autowake launched {' '.join(used_cmd)}; waiting up to {wait_s}s for {sock_path}")
+    for step in range(max_polls + 1):
+        if _probe_cua_daemon_ready(cua_bin, sock_path):
+            waited = round(max(0.0, time.monotonic() - start_ts), 2)
+            log(f"QUEUE cua-autowake daemon ready on {sock_path} after {waited}s (polls={step + 1})")
+            return True
+        if step >= max_polls or time.monotonic() >= deadline:
+            break
+        time.sleep(poll_s)
+
+    sock_exists = False
+    with contextlib.suppress(OSError):
+        sock_exists = sock_path.exists()
+    log(
+        f"QUEUE cua-autowake timed out after {wait_s}s waiting for CuaDriver daemon "
+        f"(socket={sock_path}, exists={sock_exists})"
+    )
+    return False
+
+
+def cua_call(tool: str, payload: dict[str, Any], timeout_s: float = 20.0) -> tuple[bool, dict[str, Any], str]:
+    cua_bin = resolve_cua_bin()
+    if not cua_bin:
+        return False, {}, "cua-driver binary not found"
+    ok, data, err_msg, daemon_down = _invoke_cua_once(cua_bin, tool, payload, timeout_s=timeout_s)
+    if ok or not daemon_down:
+        return ok, data, err_msg
+    log(f"QUEUE cua-autowake detected offline daemon on tool={tool}: {err_msg}")
+    if _ensure_cua_daemon_running(cua_bin):
+        ok_retry, data_retry, err_retry, _ = _invoke_cua_once(cua_bin, tool, payload, timeout_s=timeout_s)
+        if ok_retry:
+            log(f"QUEUE cua-autowake recovered tool={tool} on transparent retry")
+            return True, data_retry, ""
+        final_err = err_retry or err_msg
+        log(f"QUEUE cua-autowake retry still failed on tool={tool}: {final_err}")
+        return False, data_retry, final_err
+    return False, data, err_msg
+
 
 
 def _cua_call_with_optional_fg(tool: str, payload: dict[str, Any], *, prefer_fg: bool = False, timeout_s: float = 8.0) -> tuple[bool, dict[str, Any], str]:
