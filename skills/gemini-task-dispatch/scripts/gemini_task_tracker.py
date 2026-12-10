@@ -1,0 +1,857 @@
+#!/usr/bin/env python3
+"""Persistent lifecycle tracker and read-only patrol for dispatched Gemini.app tasks."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+ACTIVE_STATUSES = ("待开始", "进行中")
+TERMINAL_STATUSES = ("已完成", "已完结", "已废弃", "阻塞")
+ALL_STATUSES = ACTIVE_STATUSES + TERMINAL_STATUSES
+
+DEFAULT_QUOTA_COOLDOWN_SEC = 4 * 3600
+DEFAULT_LEDGER_LOOKBACK_SEC = 4 * 3600
+EXIT_QUOTA_EXHAUSTED = 40
+QUOTA_EXHAUSTED_RE = re.compile(
+    r"额度耗尽|额度已用完|无额度|没有额度|达到.*上限|usage limit|quota.*exhausted|Tasks will be available again|任务将于.*恢复",
+    re.IGNORECASE,
+)
+
+TITLE_RE = re.compile(r"^\[(待开始|进行中|已完成|已完结|已废弃|阻塞)\]\[([^\]]+)\](.+)$")
+SIDEBAR_ROW_RE = re.compile(
+    r"AXButton \((?P<label>.+?)\)\s+\[id=sidebar\.conversation\.(?P<conv_id>c_[A-Za-z0-9_]+)\b"
+)
+
+UI_SUFFIXES: list[tuple[str, str]] = [
+    (", In progress", "in_progress"),
+    ("，进行中", "in_progress"),
+    (", Needs attention", "needs_attention"),
+    ("，需要注意", "needs_attention"),
+    (", Ready", "ready"),
+    ("，就绪", "ready"),
+]
+
+EXIT_ALL_TERMINAL = 0
+EXIT_STILL_RUNNING = 10
+EXIT_ACTIONABLE = 20
+EXIT_UNAVAILABLE = 30
+EXIT_REJECTED = 2
+
+
+def get_paths() -> dict[str, Path]:
+    """Resolve ledger, lock, and optional fixture paths from environment or defaults."""
+    home = Path.home()
+    state_dir = Path(os.environ.get("GEMINI_DISPATCH_STATE_DIR") or (home / ".gemini" / "state")).expanduser()
+    return {
+        "state_dir": state_dir,
+        "ledger_file": state_dir / "gemini-dispatched-tasks.json",
+        "lock_file": state_dir / "gemini-dispatched-tasks.lock",
+        "quota_file": state_dir / "gemini-quota-state.json",
+    }
+
+
+def parse_iso_timestamp(value: str | None) -> float | None:
+    """Parse an ISO-8601 timestamp string into epoch seconds, or return None."""
+    if not value or not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.astimezone()
+    return dt.timestamp()
+
+
+def load_quota_state(quota_file: Path) -> dict[str, Any]:
+    """Load persisted quota state JSON, returning a clean default when absent."""
+    if not quota_file.exists():
+        return {"version": 1, "exhausted": False}
+    try:
+        raw = json.loads(quota_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {"version": 1, "exhausted": False}
+        return raw
+    except (OSError, ValueError, TypeError):
+        return {"version": 1, "exhausted": False}
+
+
+def save_quota_state(quota_file: Path, state: dict[str, Any]) -> None:
+    """Atomically write quota state JSON with fsync + os.replace."""
+    quota_file.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".gemini-quota-state.", suffix=".tmp", dir=str(quota_file.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, quota_file)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def mark_quota_exhausted(
+    *,
+    reason: str = "",
+    source: str = "manual",
+    reset_at: str = "",
+    cooldown_minutes: float = 240.0,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Persist Gemini.app Task quota exhaustion state."""
+    paths = get_paths()
+    ts = time.time() if now is None else now
+    parsed_reset = parse_iso_timestamp(reset_at)
+    if parsed_reset is not None and parsed_reset > ts:
+        expires_at = parsed_reset
+    else:
+        expires_at = ts + max(60.0, float(cooldown_minutes) * 60.0)
+    state: dict[str, Any] = {
+        "version": 1,
+        "exhausted": True,
+        "marked_at": ts,
+        "expires_at": expires_at,
+        "reset_at": reset_at or None,
+        "reason": reason,
+        "source": source,
+    }
+    with ledger_lock(paths["lock_file"]):
+        save_quota_state(paths["quota_file"], state)
+    return state
+
+
+def clear_quota_state(*, now: float | None = None) -> dict[str, Any]:
+    """Reset quota exhaustion state and record cleared_at to ignore older ledger closures."""
+    paths = get_paths()
+    ts = time.time() if now is None else now
+    state = {
+        "version": 1,
+        "exhausted": False,
+        "cleared_at": ts,
+    }
+    with ledger_lock(paths["lock_file"]):
+        save_quota_state(paths["quota_file"], state)
+    return state
+
+
+def check_quota_availability(
+    *,
+    ledger_lookback_sec: float = DEFAULT_LEDGER_LOOKBACK_SEC,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Check whether Gemini.app Task quota is believed available without touching UI."""
+    paths = get_paths()
+    ts = time.time() if now is None else now
+    with ledger_lock(paths["lock_file"]):
+        qstate = load_quota_state(paths["quota_file"])
+        cleared_at = float(qstate.get("cleared_at") or 0.0)
+        if qstate.get("exhausted"):
+            expires_at = qstate.get("expires_at")
+            parsed_reset = parse_iso_timestamp(qstate.get("reset_at"))
+            effective_expiry = None
+            if isinstance(expires_at, (int, float)):
+                effective_expiry = float(expires_at)
+            if parsed_reset is not None:
+                effective_expiry = parsed_reset
+            if effective_expiry is not None and ts < effective_expiry:
+                return {
+                    "ok": True,
+                    "action": "quota-check",
+                    "available": False,
+                    "source": "quota_state",
+                    "reason": qstate.get("reason") or "Gemini.app Task quota marked exhausted",
+                    "reset_at": qstate.get("reset_at"),
+                    "expires_at": effective_expiry,
+                    "remaining_sec": round(effective_expiry - ts, 1),
+                    "marked_at": qstate.get("marked_at"),
+                }
+            # Expired: auto-clear persisted exhausted flag
+            save_quota_state(paths["quota_file"], {"version": 1, "exhausted": False, "cleared_at": ts})
+            cleared_at = ts
+
+        ledger = load_ledger(paths["ledger_file"])
+        cutoff = ts - max(0.0, float(ledger_lookback_sec))
+        for task in reversed(ledger.get("tasks", [])):
+            if not task.get("closed"):
+                continue
+            closed_at = float(task.get("closed_at") or task.get("updated_at") or 0.0)
+            if closed_at <= cleared_at or closed_at < cutoff:
+                continue
+            summary = str(task.get("close_summary") or "")
+            notes = str(task.get("notes") or "")
+            if QUOTA_EXHAUSTED_RE.search(summary) or QUOTA_EXHAUSTED_RE.search(notes):
+                return {
+                    "ok": True,
+                    "action": "quota-check",
+                    "available": False,
+                    "source": "recent_ledger_closure",
+                    "reason": summary or notes,
+                    "task_id": task.get("id"),
+                    "closed_at": closed_at,
+                    "expires_at": closed_at + float(ledger_lookback_sec),
+                    "remaining_sec": round((closed_at + float(ledger_lookback_sec)) - ts, 1),
+                }
+
+    return {
+        "ok": True,
+        "action": "quota-check",
+        "available": True,
+        "source": "clear",
+    }
+
+
+def default_ledger() -> dict[str, Any]:
+    """Return an empty task ledger structure."""
+    return {
+        "version": 1,
+        "updated_at": time.time(),
+        "tasks": [],
+    }
+
+
+@contextlib.contextmanager
+def ledger_lock(lock_file: Path):
+    """Acquire an exclusive flock around ledger mutations."""
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_file, "a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def load_ledger(ledger_file: Path) -> dict[str, Any]:
+    """Load task ledger from disk, resetting cleanly if missing or malformed."""
+    if not ledger_file.exists():
+        return default_ledger()
+    try:
+        raw = json.loads(ledger_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return default_ledger()
+        tasks = raw.get("tasks")
+        if not isinstance(tasks, list):
+            tasks = []
+        return {
+            "version": int(raw.get("version", 1)),
+            "updated_at": float(raw.get("updated_at", time.time())),
+            "tasks": [t for t in tasks if isinstance(t, dict) and isinstance(t.get("id"), str)],
+        }
+    except (OSError, ValueError, TypeError):
+        return default_ledger()
+
+
+def save_ledger(ledger_file: Path, ledger: dict[str, Any]) -> None:
+    """Atomically write task ledger JSON with fsync + os.replace."""
+    ledger_file.parent.mkdir(parents=True, exist_ok=True)
+    ledger["updated_at"] = time.time()
+    payload = json.dumps(ledger, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".gemini-dispatched-tasks.", suffix=".tmp", dir=str(ledger_file.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, ledger_file)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def parse_title_status(title: str) -> str | None:
+    """Extract canonical [状态] tag from a conversation title, if present."""
+    match = TITLE_RE.match(title.strip())
+    return match.group(1) if match else None
+
+
+def parse_sidebar_label(raw_label: str) -> tuple[str, str, str | None]:
+    """Split a sidebar AXButton label into (clean_title, ui_state, title_status)."""
+    cleaned = raw_label.strip()
+    ui_state = "idle"
+    for suffix, state in UI_SUFFIXES:
+        if cleaned.endswith(suffix):
+            cleaned = cleaned[: -len(suffix)].strip()
+            ui_state = state
+            break
+    return cleaned, ui_state, parse_title_status(cleaned)
+
+
+def parse_sidebar_tree(tree_markdown: str) -> dict[str, dict[str, Any]]:
+    """Parse `sidebar.conversation.*` rows from cua-driver `tree_markdown`."""
+    rows: dict[str, dict[str, Any]] = {}
+    for line in tree_markdown.splitlines():
+        match = SIDEBAR_ROW_RE.search(line)
+        if not match:
+            continue
+        conv_id = match.group("conv_id")
+        raw_label = match.group("label")
+        title, ui_state, title_status = parse_sidebar_label(raw_label)
+        rows[conv_id] = {
+            "conversation_id": conv_id,
+            "raw_label": raw_label,
+            "title": title,
+            "ui_state": ui_state,
+            "title_status": title_status,
+        }
+    return rows
+
+
+def run_cua_call(tool: str, payload: dict[str, Any]) -> dict[str, Any]:
+    """Invoke `cua-driver call <tool> <json>` and parse JSON stdout."""
+    cua_bin = os.environ.get("CUA_DRIVER_BIN") or "cua-driver"
+    proc = subprocess.run(
+        [cua_bin, "call", tool, json.dumps(payload, ensure_ascii=False)],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"cua-driver {tool} failed (rc={proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
+    stdout = proc.stdout.strip()
+    if not stdout:
+        raise RuntimeError(f"cua-driver {tool} returned empty output")
+    return json.loads(stdout)
+
+
+def probe_sidebar(fixture_path: str | None = None) -> dict[str, Any]:
+    """Read Gemini.app sidebar rows in read-only mode (or load from a JSON fixture)."""
+    resolved_fixture = fixture_path or os.environ.get("GEMINI_PATROL_FIXTURE")
+    if resolved_fixture:
+        raw = json.loads(Path(resolved_fixture).read_text(encoding="utf-8"))
+        if raw.get("degraded"):
+            reason = str(raw.get("degraded_reason") or "degraded")
+            state = "screen_locked" if "screen_locked" in reason else "degraded"
+            return {"ok": False, "state": state, "reason": reason, "rows": {}}
+        if isinstance(raw.get("windows"), list) and not raw["windows"]:
+            return {"ok": False, "state": "gemini_not_running", "reason": "no_windows", "rows": {}}
+        tree_md = str(raw.get("tree_markdown") or "")
+        return {
+            "ok": True,
+            "state": "ok",
+            "pid": raw.get("pid"),
+            "window_id": raw.get("window_id"),
+            "rows": parse_sidebar_tree(tree_md),
+        }
+
+    try:
+        win_data = run_cua_call("list_windows", {"app": "com.google.GeminiMacOS"})
+    except Exception as exc:
+        return {"ok": False, "state": "cua_error", "reason": str(exc), "rows": {}}
+
+    windows = win_data.get("windows") or []
+    if not windows:
+        return {"ok": False, "state": "gemini_not_running", "reason": "no_windows", "rows": {}}
+
+    chosen = next((w for w in windows if w.get("is_on_screen")), windows[0])
+    pid = chosen.get("pid")
+    window_id = chosen.get("window_id")
+    try:
+        state_data = run_cua_call(
+            "get_window_state",
+            {
+                "pid": pid,
+                "window_id": window_id,
+                "include_screenshot": False,
+                "query": "sidebar.conversation.",
+                "timeout_ms": 3000,
+            },
+        )
+    except Exception as exc:
+        return {"ok": False, "state": "cua_error", "reason": str(exc), "rows": {}}
+
+    if state_data.get("degraded"):
+        reason = str(state_data.get("degraded_reason") or "degraded")
+        state = "screen_locked" if "screen_locked" in reason else "degraded"
+        return {"ok": False, "state": state, "reason": reason, "rows": {}}
+
+    tree_md = str(state_data.get("tree_markdown") or "")
+    rows = parse_sidebar_tree(tree_md)
+    if not rows and int(state_data.get("element_count", 0)) == 0:
+        return {"ok": False, "state": "screen_locked", "reason": "empty_ax_tree", "rows": {}}
+
+    return {"ok": True, "state": "ok", "pid": pid, "window_id": window_id, "rows": rows}
+
+
+def probe_git_worktree(worktree: str) -> dict[str, Any] | None:
+    """Read-only git status/HEAD probe for a tracked worktree path."""
+    if not worktree:
+        return None
+    wt_path = Path(worktree).expanduser()
+    if not wt_path.exists():
+        return {"exists": False}
+    try:
+        head_proc = subprocess.run(
+            ["git", "-C", str(wt_path), "rev-parse", "--short", "HEAD"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        branch_proc = subprocess.run(
+            ["git", "-C", str(wt_path), "rev-parse", "--abbrev-ref", "HEAD"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        status_proc = subprocess.run(
+            ["git", "-C", str(wt_path), "status", "--porcelain"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        dirty_lines = [line for line in status_proc.stdout.splitlines() if line.strip()]
+        return {
+            "exists": True,
+            "head": head_proc.stdout.strip() if head_proc.returncode == 0 else None,
+            "branch": branch_proc.stdout.strip() if branch_proc.returncode == 0 else None,
+            "dirty_count": len(dirty_lines),
+        }
+    except Exception as exc:
+        return {"exists": True, "error": str(exc)}
+
+
+def find_task_index(tasks: list[dict[str, Any]], identifier: str) -> int | None:
+    """Locate task index matching either `id` or `conversation_id`."""
+    for idx, task in enumerate(tasks):
+        if task.get("id") == identifier or (identifier and task.get("conversation_id") == identifier):
+            return idx
+    return None
+
+
+def register_task_entry(
+    *,
+    task_id: str | None = None,
+    conversation_id: str = "",
+    title: str = "",
+    worktree: str = "",
+    branch: str = "",
+    owner: str = "",
+    status: str = "进行中",
+    notes: str = "",
+) -> dict[str, Any]:
+    """Register or update a tracked Gemini task in the persistent ledger."""
+    if status not in ACTIVE_STATUSES:
+        raise ValueError(f"Initial task status must be one of {ACTIVE_STATUSES}, got: {status!r}")
+    conv_id = conversation_id.strip()
+    resolved_id = (task_id or "").strip() or conv_id or f"tsk-{int(time.time())}-{uuid.uuid4().hex[:8]}"
+    paths = get_paths()
+    now = time.time()
+
+    with ledger_lock(paths["lock_file"]):
+        ledger = load_ledger(paths["ledger_file"])
+        idx = find_task_index(ledger["tasks"], resolved_id)
+        if idx is None and conv_id:
+            idx = find_task_index(ledger["tasks"], conv_id)
+
+        if idx is not None:
+            existing = ledger["tasks"][idx]
+            existing["id"] = existing.get("id") or resolved_id
+            if conv_id:
+                existing["conversation_id"] = conv_id
+            if title:
+                existing["title"] = title
+            if worktree:
+                existing["worktree"] = worktree
+            if branch:
+                existing["branch"] = branch
+            if owner:
+                existing["owner"] = owner
+            if notes:
+                existing["notes"] = notes
+            existing["status"] = status
+            existing["closed"] = False
+            existing["closed_at"] = None
+            existing["close_summary"] = ""
+            existing["updated_at"] = now
+            entry = existing
+        else:
+            entry = {
+                "id": resolved_id,
+                "conversation_id": conv_id,
+                "title": title,
+                "worktree": worktree,
+                "branch": branch,
+                "owner": owner,
+                "status": status,
+                "closed": False,
+                "notes": notes,
+                "created_at": now,
+                "updated_at": now,
+                "closed_at": None,
+                "close_summary": "",
+                "last_patrol_at": None,
+                "last_sidebar_title": None,
+                "last_title_status": parse_title_status(title) if title else None,
+                "last_ui_state": None,
+                "last_git": None,
+            }
+            ledger["tasks"].append(entry)
+
+        save_ledger(paths["ledger_file"], ledger)
+    return entry
+
+
+def classify_patrol_action(row: dict[str, Any] | None) -> str:
+    """Classify the next action for an open tracked task from its sidebar row."""
+    if row is None:
+        return "missing_from_sidebar"
+    ui_state = row.get("ui_state")
+    title_status = row.get("title_status")
+    if ui_state == "in_progress":
+        return "still_running"
+    if ui_state == "needs_attention":
+        return "needs_attention"
+    if title_status in TERMINAL_STATUSES:
+        return "ready_to_close"
+    return "turn_finished_needs_review"
+
+
+def cmd_register(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """CLI handler for `register`."""
+    try:
+        entry = register_task_entry(
+            task_id=args.id,
+            conversation_id=args.conversation_id,
+            title=args.title,
+            worktree=args.worktree,
+            branch=args.branch,
+            owner=args.owner,
+            status=args.status,
+            notes=args.notes,
+        )
+    except ValueError as exc:
+        return EXIT_REJECTED, {"ok": False, "action": "register", "error": str(exc)}
+    return 0, {"ok": True, "action": "register", "task": entry}
+
+
+def cmd_list(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """CLI handler for `list`."""
+    paths = get_paths()
+    with ledger_lock(paths["lock_file"]):
+        ledger = load_ledger(paths["ledger_file"])
+    all_tasks = ledger["tasks"]
+    open_tasks = [t for t in all_tasks if not t.get("closed")]
+    closed_tasks = [t for t in all_tasks if t.get("closed")]
+    shown = all_tasks if args.all else open_tasks
+    return 0, {
+        "ok": True,
+        "action": "list",
+        "ledger_file": str(paths["ledger_file"]),
+        "open_count": len(open_tasks),
+        "closed_count": len(closed_tasks),
+        "all_terminal": len(open_tasks) == 0,
+        "tasks": shown,
+    }
+
+
+def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """CLI handler for read-only `patrol`."""
+    paths = get_paths()
+    probe = probe_sidebar(fixture_path=args.fixture)
+    if not probe["ok"]:
+        with ledger_lock(paths["lock_file"]):
+            ledger = load_ledger(paths["ledger_file"])
+        open_tasks = [t for t in ledger["tasks"] if not t.get("closed")]
+        return EXIT_UNAVAILABLE, {
+            "ok": False,
+            "action": "patrol",
+            "state": probe["state"],
+            "reason": probe["reason"],
+            "open_count": len(open_tasks),
+            "all_terminal": len(open_tasks) == 0,
+            "checked_at": time.time(),
+        }
+
+    rows: dict[str, dict[str, Any]] = probe["rows"]
+    now = time.time()
+
+    with ledger_lock(paths["lock_file"]):
+        ledger = load_ledger(paths["ledger_file"])
+        open_tasks: list[dict[str, Any]] = []
+        actionable_tasks: list[dict[str, Any]] = []
+        tracked_conv_ids: set[str] = set()
+
+        for task in ledger["tasks"]:
+            if task.get("closed"):
+                continue
+            conv_id = str(task.get("conversation_id") or "")
+            if conv_id:
+                tracked_conv_ids.add(conv_id)
+            row = rows.get(conv_id) if conv_id else None
+            action = classify_patrol_action(row)
+            git_info = probe_git_worktree(str(task.get("worktree") or ""))
+
+            task["last_patrol_at"] = now
+            if row is not None:
+                task["last_sidebar_title"] = row["title"]
+                task["last_title_status"] = row["title_status"]
+                task["last_ui_state"] = row["ui_state"]
+            else:
+                task["last_ui_state"] = "missing"
+            if git_info is not None:
+                task["last_git"] = git_info
+            task["updated_at"] = now
+
+            report_item = {
+                "id": task["id"],
+                "conversation_id": conv_id,
+                "title": task.get("title") or (row["title"] if row else ""),
+                "status": task.get("status"),
+                "patrol_action": action,
+                "sidebar_row": row,
+                "git": git_info,
+            }
+            open_tasks.append(report_item)
+            if action != "still_running":
+                actionable_tasks.append(report_item)
+
+        if open_tasks:
+            save_ledger(paths["ledger_file"], ledger)
+
+    untracked_active = [
+        row
+        for conv_id, row in rows.items()
+        if conv_id not in tracked_conv_ids
+        and (row.get("title_status") in ACTIVE_STATUSES or row.get("ui_state") in {"in_progress", "needs_attention"})
+    ]
+
+    all_terminal = len(open_tasks) == 0
+    if all_terminal:
+        code = EXIT_ALL_TERMINAL
+    elif actionable_tasks:
+        code = EXIT_ACTIONABLE
+    else:
+        code = EXIT_STILL_RUNNING
+
+    return code, {
+        "ok": True,
+        "action": "patrol",
+        "checked_at": now,
+        "pid": probe.get("pid"),
+        "window_id": probe.get("window_id"),
+        "all_terminal": all_terminal,
+        "open_count": len(open_tasks),
+        "actionable_count": len(actionable_tasks),
+        "open_tasks": open_tasks,
+        "actionable_tasks": actionable_tasks,
+        "untracked_active": untracked_active,
+    }
+
+
+def cmd_close(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """CLI handler for `close`, enforcing terminal-status and optional sidebar verification gates."""
+    if args.status not in TERMINAL_STATUSES:
+        return EXIT_REJECTED, {
+            "ok": False,
+            "action": "close",
+            "id": args.id,
+            "error": "non_terminal_status",
+            "message": f"Cannot close task with non-terminal status {args.status!r}; allowed: {list(TERMINAL_STATUSES)}",
+        }
+
+    paths = get_paths()
+    sidebar_row: dict[str, Any] | None = None
+
+    with ledger_lock(paths["lock_file"]):
+        ledger = load_ledger(paths["ledger_file"])
+        idx = find_task_index(ledger["tasks"], args.id)
+        if idx is None:
+            return EXIT_REJECTED, {"ok": False, "action": "close", "id": args.id, "error": "task_not_found"}
+        task = ledger["tasks"][idx]
+
+        if args.verify_sidebar:
+            probe = probe_sidebar(fixture_path=args.fixture)
+            if not probe["ok"]:
+                return EXIT_UNAVAILABLE, {
+                    "ok": False,
+                    "action": "close",
+                    "id": args.id,
+                    "error": f"sidebar_unavailable:{probe['state']}",
+                    "reason": probe["reason"],
+                }
+            conv_id = str(task.get("conversation_id") or "")
+            sidebar_row = probe["rows"].get(conv_id) if conv_id else None
+            if sidebar_row is None:
+                return EXIT_REJECTED, {
+                    "ok": False,
+                    "action": "close",
+                    "id": args.id,
+                    "error": "sidebar_row_missing",
+                    "conversation_id": conv_id,
+                }
+            if sidebar_row.get("ui_state") == "in_progress":
+                return EXIT_REJECTED, {
+                    "ok": False,
+                    "action": "close",
+                    "id": args.id,
+                    "error": "task_still_in_progress",
+                    "sidebar_row": sidebar_row,
+                }
+            if sidebar_row.get("title_status") not in TERMINAL_STATUSES:
+                return EXIT_REJECTED, {
+                    "ok": False,
+                    "action": "close",
+                    "id": args.id,
+                    "error": "sidebar_title_not_terminal",
+                    "sidebar_row": sidebar_row,
+                }
+
+        now = time.time()
+        task["status"] = args.status
+        task["closed"] = True
+        task["closed_at"] = now
+        task["updated_at"] = now
+        if args.summary:
+            task["close_summary"] = args.summary
+        if sidebar_row is not None:
+            task["last_sidebar_title"] = sidebar_row["title"]
+            task["last_title_status"] = sidebar_row["title_status"]
+            task["last_ui_state"] = sidebar_row["ui_state"]
+            task["title"] = sidebar_row["title"]
+
+        save_ledger(paths["ledger_file"], ledger)
+        if args.summary and QUOTA_EXHAUSTED_RE.search(args.summary):
+            save_quota_state(
+                paths["quota_file"],
+                {
+                    "version": 1,
+                    "exhausted": True,
+                    "marked_at": now,
+                    "expires_at": now + DEFAULT_QUOTA_COOLDOWN_SEC,
+                    "reset_at": None,
+                    "reason": args.summary,
+                    "source": "tracker_close",
+                    "task_id": task["id"],
+                },
+            )
+        open_count = sum(1 for t in ledger["tasks"] if not t.get("closed"))
+
+    return 0, {
+        "ok": True,
+        "action": "close",
+        "id": task["id"],
+        "conversation_id": task.get("conversation_id"),
+        "status": task["status"],
+        "open_count": open_count,
+        "all_terminal": open_count == 0,
+        "task": task,
+    }
+
+
+def cmd_reopen(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """CLI handler for `reopen`."""
+    if args.status not in ACTIVE_STATUSES:
+        return EXIT_REJECTED, {
+            "ok": False,
+            "action": "reopen",
+            "id": args.id,
+            "error": "invalid_active_status",
+            "allowed": list(ACTIVE_STATUSES),
+        }
+    paths = get_paths()
+    now = time.time()
+    with ledger_lock(paths["lock_file"]):
+        ledger = load_ledger(paths["ledger_file"])
+        idx = find_task_index(ledger["tasks"], args.id)
+        if idx is None:
+            return EXIT_REJECTED, {"ok": False, "action": "reopen", "id": args.id, "error": "task_not_found"}
+        task = ledger["tasks"][idx]
+        task["status"] = args.status
+        task["closed"] = False
+        task["closed_at"] = None
+        task["updated_at"] = now
+        if args.notes:
+            task["notes"] = args.notes
+        save_ledger(paths["ledger_file"], ledger)
+
+    return 0, {"ok": True, "action": "reopen", "task": task}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser."""
+    parser = argparse.ArgumentParser(
+        prog="gemini-task-tracker",
+        description="Track dispatched Gemini.app tasks, patrol read-only, and enforce terminal-state closing.",
+    )
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    p_reg = sub.add_parser("register", help="Register or reopen an active dispatched Gemini task.")
+    p_reg.add_argument("--id", help="Explicit tracker task ID (defaults to --conversation-id).")
+    p_reg.add_argument("--conversation-id", default="", help="Gemini sidebar conversation ID (e.g. c_2ea995025b5551e1).")
+    p_reg.add_argument("--title", default="", help="Canonical [状态][项目]<内容> title.")
+    p_reg.add_argument("--worktree", default="", help="Optional git worktree path for read-only status checks.")
+    p_reg.add_argument("--branch", default="", help="Optional git branch name.")
+    p_reg.add_argument("--owner", default="", help="Caller conversation ID or owner.")
+    p_reg.add_argument("--status", default="进行中", choices=list(ACTIVE_STATUSES), help="Initial active status.")
+    p_reg.add_argument("--notes", default="", help="Optional task notes.")
+
+    p_list = sub.add_parser("list", help="List tracked tasks.")
+    p_list.add_argument("--all", action="store_true", help="Include closed terminal tasks.")
+
+    p_patrol = sub.add_parser("patrol", help="Patrol Gemini.app sidebar read-only and report open task states.")
+    p_patrol.add_argument("--fixture", help="Optional JSON file mocking get_window_state for testing.")
+
+    p_close = sub.add_parser("close", help="Close a tracked task ONLY when it has reached a terminal state.")
+    p_close.add_argument("--id", required=True, help="Task ID or conversation ID.")
+    p_close.add_argument("--status", required=True, help=f"Terminal status ({'/'.join(TERMINAL_STATUSES)}).")
+    p_close.add_argument("--summary", default="", help="Short completion/blocking/deprecation summary.")
+    p_close.add_argument(
+        "--verify-sidebar",
+        action="store_true",
+        help="Verify Gemini.app sidebar is no longer In progress and has a terminal [状态] prefix.",
+    )
+    p_close.add_argument("--fixture", help="Optional JSON file mocking get_window_state for testing.")
+
+    p_reopen = sub.add_parser("reopen", help="Reopen a closed task for follow-up work.")
+    p_reopen.add_argument("--id", required=True, help="Task ID or conversation ID.")
+    p_reopen.add_argument("--status", default="进行中", choices=list(ACTIVE_STATUSES), help="Active status.")
+    p_reopen.add_argument("--notes", default="", help="Optional reopen reason.")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    handlers = {
+        "register": cmd_register,
+        "list": cmd_list,
+        "patrol": cmd_patrol,
+        "close": cmd_close,
+        "reopen": cmd_reopen,
+    }
+    exit_code, result = handlers[args.subcommand](args)
+    print(json.dumps(result, ensure_ascii=False))
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
