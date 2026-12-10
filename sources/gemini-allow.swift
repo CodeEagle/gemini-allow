@@ -98,7 +98,7 @@ var autoTagMaxRetries = 0
 // 手机远程指令触发 [管理] Tab 客户端重新连接上线
 var remoteReconnectEnabled = true
 var remoteReconnectTitlePrefixRaw = "[管理]"
-var remoteReconnectNeedleRaw = "重新连接上线|重连上线|客户端重新连接|客户端重连|客户端上线|重新连接客户端|连接上线|恢复本机连接|恢复本地连接|连上本机|连接本机|桌面端上线|桌面端重连|本机上线|Mac上线|reconnect client|client reconnect"
+var remoteReconnectNeedleRaw = "重新连接上线|重连上线|重新上线|客户端重新连接|客户端重连|客户端上线|重新连接客户端|连接上线|恢复本机连接|恢复本地连接|连上本机|连接本机|桌面端上线|桌面端重连|本机上线|Mac上线|reconnect client|client reconnect"
 var remoteReconnectText = "连接上了"
 var remoteReconnectMaxMsgLen = 120
 var remoteReconnectCooldownSec = 30
@@ -2761,6 +2761,8 @@ func runQuotaSelfTest() -> Bool {
         check(longMsg.count > 120 && matchRemoteReconnectTrigger(latestUserText: longMsg, latestUserIdent: "userMessage.6") == nil, "H11 超长文本(>120字)不触发")
         let metaMsg = "如果我发一个消息要求客户端重新连接上线，这个需要Gemini allow检测到这个关键字"
         check(matchRemoteReconnectTrigger(latestUserText: metaMsg, latestUserIdent: "userMessage.7") == nil, "H12 元讨论文本不触发")
+        check(matchRemoteReconnectTrigger(latestUserText: "重新上线", latestUserIdent: "userMessage.8") != nil, "H13 四字简写 重新上线 命中")
+        check(matchRemoteReconnectTrigger(latestUserText: "如果我发重新上线，检测到这个关键字", latestUserIdent: "userMessage.9") == nil, "H14 重新上线 元讨论文本不触发")
     }
     do {  // I. [Auto] 独立暂停开关判定
         let autoTitle = "[进行中][Auto][EndlessInvok]素材工坊A"
