@@ -1186,13 +1186,14 @@ def _pick_verified_gemini_window(
         if any(_el_ident(e) == "settings_search_field" for e in els):
             last_err = f"win={wid} is Settings window"
             continue
-        if _window_has_gemini_ui(els) and not _window_has_priority_native_ui(els):
+        if not _window_has_priority_native_ui(els):
             ok_sb, sb_probe, _ = _read_elements(
                 pid,
                 wid,
                 session,
-                query="sidebar.conversation.|chat-input-mode-assign|New notebook|Students|Scheduled",
-                max_elements=80,
+                query="sidebar.conversation.|chat-input-mode-assign|chat_input_text_field",
+                max_elements=120,
+                timeout_ms=2500,
             )
             if ok_sb and sb_probe:
                 els = list(els) + [e for e in sb_probe if e not in els]

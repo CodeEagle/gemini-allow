@@ -2122,5 +2122,27 @@ class ParseTests(unittest.TestCase):
             self.assertIn("0 conversation rows", out_ex)
 
 
+    def test_native_window_in_chat_mode_with_scheduled_nav_still_probes_sidebar_and_succeeds(self) -> None:
+        """Regression for win=41255: native Gemini.app has Scheduled/Students/New notebook in _composer_query(), so sidebar probe MUST still run."""
+        wins = [{"window_id": 41255, "pid": 45058, "layer": 0, "is_on_screen": True}]
+
+        def fake_read(pid, wid, session, **kwargs):
+            qry = str(kwargs.get("query") or "")
+            if "sidebar.conversation." in qry:
+                return True, [
+                    {"role": "AXRow", "identifier": "sidebar.conversation.c_real1", "label": "[已完成][BitDance]R45A", "element_token": "r1"}
+                ], "sb"
+            return True, [
+                {"role": "AXButton", "label": "New chat", "element_token": "b1"},
+                {"role": "AXButton", "label": "Scheduled", "element_token": "b2"},
+                {"role": "AXButton", "label": "Students", "element_token": "b3"},
+                {"role": "AXButton", "label": "New notebook", "element_token": "b4"},
+            ], "composer"
+
+        with mock.patch.object(q, "_read_elements", side_effect=fake_read):
+            wid, els, err = q._pick_verified_gemini_window(45058, wins, "s-41255", require_gemini_ui=True)
+        self.assertEqual(wid, 41255, err)
+        self.assertTrue(any(q._el_ident(e) == "sidebar.conversation.c_real1" for e in els))
+
 if __name__ == "__main__":
     unittest.main()
