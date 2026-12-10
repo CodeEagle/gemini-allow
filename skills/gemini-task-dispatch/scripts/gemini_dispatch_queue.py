@@ -35,6 +35,7 @@ import plistlib
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -76,6 +77,9 @@ RENAME_TITLE_RE = re.compile(
 )
 PROTECTED_MGMT_RE = re.compile(r"^\[管理\]")
 TERMINAL_STATUS_RE = re.compile(r"^\[(已完成|已完结|已废弃|阻塞)\]")
+DELETABLE_TERMINAL_RE = re.compile(r"^\[(已完成|已完结|已废弃)\]")
+ACTIVE_TASK_STATUS_RE = re.compile(r"^\[(进行中|待开始|阻塞)\]")
+DELETE_PREFIX_GATE_RE = re.compile(r"^\[(已完成|已完结|已废弃)\]\s*\S+")
 PHASES = ("composer_ready", "folder_attached", "pasted", "submitted", "renamed")
 POST_SEND_PHASES = ("submitted", "renamed")
 GEMINI_BUNDLE_ID = "com.google.GeminiMacOS"
@@ -87,6 +91,16 @@ FOLDERS_BTN_RE = re.compile(r"^(Folders|文件夹)$", re.IGNORECASE)
 CHIP_COUNT_RE = re.compile(r"\+\d+\b")
 ADD_FOLDER_RE = re.compile(r"(Add new folder|添加新文件夹)", re.IGNORECASE)
 RENAME_ITEM_RE = re.compile(r"^(Rename|重命名)$", re.IGNORECASE)
+DELETE_ITEM_RE = re.compile(
+    r"^(Delete|删除|Delete chat|Delete conversation|删除对话|删除会话|删除聊天)(\s*…|\.{3})?$",
+    re.IGNORECASE,
+)
+DELETE_CONFIRM_BTN_RE = re.compile(
+    r"^(Delete|Confirm|OK|Yes|删除|确认|确定|删除对话|删除会话|永久删除)$",
+    re.IGNORECASE,
+)
+CANCEL_BTN_RE = re.compile(r"^(Cancel|取消|No|否|Keep|保留)$", re.IGNORECASE)
+ACTIVE_RAW_SUFFIXES = (", In progress", "，进行中", ", Needs attention", "，需要注意")
 SIDEBAR_UI_SUFFIXES = (
     ", In progress",
     "，进行中",
@@ -465,7 +479,10 @@ def norm_dir(path: str) -> str:
 
 
 def job_kind(job: dict[str, Any]) -> str:
-    return "rename" if str(job.get("kind") or "").strip().lower() == "rename" else "dispatch"
+    raw = str(job.get("kind") or "").strip().lower()
+    if raw in ("rename", "delete"):
+        return raw
+    return "dispatch"
 
 
 def _clean_sidebar_label(raw_label: str) -> str:
@@ -484,7 +501,11 @@ def _clean_sidebar_label(raw_label: str) -> str:
 
 
 def _counts_by_kind(root: Path) -> dict[str, dict[str, int]]:
-    out: dict[str, dict[str, int]] = {"dispatch": {s: 0 for s in STATES}, "rename": {s: 0 for s in STATES}}
+    out: dict[str, dict[str, int]] = {
+        "dispatch": {s: 0 for s in STATES},
+        "rename": {s: 0 for s in STATES},
+        "delete": {s: 0 for s in STATES},
+    }
     for s in STATES:
         for j in list_jobs(root, s):
             out[job_kind(j)][s] += 1
@@ -708,6 +729,13 @@ def _non_settings_windows(windows: list[dict[str, Any]], expected_pid: Optional[
         raw_bid = w.get("bundle_id")
         if raw_bid is not None and str(raw_bid).strip() and str(raw_bid).strip() != GEMINI_BUNDLE_ID:
             continue
+        raw_layer = w.get("layer")
+        if raw_layer is not None:
+            try:
+                if int(raw_layer) != 0:
+                    continue
+            except (TypeError, ValueError):
+                continue
         if SETTINGS_TITLE_RE.search(str(w.get("title") or "").strip()):
             continue
         valid.append(w)
@@ -1103,11 +1131,11 @@ def _pick_verified_gemini_window(
     last_err = "empty AX tree"
     for w in wins:
         wid = int(w["window_id"])
-        ok, els, md = _read_elements(pid, wid, session, query=_composer_query(), max_elements=300)
+        ok, els, md = _read_elements(pid, wid, session, query=_composer_query(), max_elements=800, max_depth=12)
         if not ok or not els:
-            ok, els, md = _read_elements(pid, wid, session, query="sidebar.conversation.", max_elements=300)
+            ok, els, md = _read_elements(pid, wid, session, query="sidebar.conversation.", max_elements=500)
         if not ok or not els:
-            ok, els, md = _read_elements(pid, wid, session, max_elements=600)
+            ok, els, md = _read_elements(pid, wid, session, max_elements=800, max_depth=12)
         if not ok:
             last_err = md or "get_window_state failed"
             continue
@@ -1176,9 +1204,9 @@ def _inspect_window_draft_and_selected_conv(
             window_id,
             session,
             query=f"{_composer_query()}|sidebar.conversation.",
-            max_elements=450,
+            max_elements=800,
             timeout_ms=2200,
-            max_depth=10,
+            max_depth=12,
         )
     if not ok_comb:
         return False, "", set()
@@ -1908,6 +1936,130 @@ def cmd_rename(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return 0, {"ok": True, "action": "rename", "kind": "rename", "duplicate": False, "id": job_id, "position": position}
 
 
+def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    root = queue_root()
+    conv_id = (args.conversation_id or "").strip()
+    if conv_id.startswith("sidebar.conversation."):
+        conv_id = conv_id.replace("sidebar.conversation.", "", 1)
+    match_title = (args.match_title or "").strip()
+    prefixes = [str(p).strip() for p in (getattr(args, "prefixes", None) or []) if str(p).strip()]
+    allow_untagged = bool(getattr(args, "allow_untagged", False))
+    max_delete = max(1, int(getattr(args, "max_delete", 80) or 80))
+
+    if not conv_id and not match_title and not prefixes:
+        return 2, {
+            "ok": False,
+            "action": "delete",
+            "error": "one of --conversation-id, --match-title, or --prefix is required",
+        }
+    if prefixes and (conv_id or match_title):
+        return 2, {
+            "ok": False,
+            "action": "delete",
+            "error": "cannot combine --prefix batch mode with --conversation-id or --match-title",
+        }
+    if allow_untagged and not conv_id:
+        return 2, {
+            "ok": False,
+            "action": "delete",
+            "error": "--allow-untagged requires an explicit --conversation-id",
+        }
+
+    for p in prefixes:
+        if _is_protected_mgmt_label(p) or "[管理]" in p:
+            return 2, {
+                "ok": False,
+                "action": "delete",
+                "error": f"refused_protected_mgmt: prefix {p!r} targets protected [管理] conversations",
+            }
+        if ACTIVE_TASK_STATUS_RE.match(p):
+            return 2, {
+                "ok": False,
+                "action": "delete",
+                "error": f"refused_active_task: prefix {p!r} targets active/blocked conversations",
+            }
+        if not DELETE_PREFIX_GATE_RE.match(p):
+            return 2, {
+                "ok": False,
+                "action": "delete",
+                "error": f"prefix {p!r} must start with [已完成], [已完结], or [已废弃] followed by a non-empty project/title scope",
+            }
+
+    if match_title:
+        if _is_protected_mgmt_label(match_title):
+            return 2, {
+                "ok": False,
+                "action": "delete",
+                "error": f"refused_protected_mgmt: cannot delete protected [管理] conversation {match_title!r}",
+            }
+        if ACTIVE_TASK_STATUS_RE.match(match_title):
+            return 2, {
+                "ok": False,
+                "action": "delete",
+                "error": f"refused_active_task: cannot delete active/blocked conversation {match_title!r}",
+            }
+        if not conv_id and not DELETABLE_TERMINAL_RE.match(match_title):
+            return 2, {
+                "ok": False,
+                "action": "delete",
+                "error": "--match-title without --conversation-id must start with [已完成], [已完结], or [已废弃]",
+            }
+
+    target_desc = ",".join(prefixes) if prefixes else (conv_id or match_title)
+    dedupe_key = args.dedupe_key or hashlib.sha1(
+        f"delete\0{conv_id}\0{match_title}\0{'|'.join(prefixes)}".encode("utf-8")
+    ).hexdigest()[:16]
+
+    with queue_lock(root):
+        if not args.force:
+            now = time.time()
+            for state in ("pending", "running", "review", "done"):
+                for j in list_jobs(root, state):
+                    if j.get("dedupe_key") != dedupe_key:
+                        continue
+                    if state == "done" and now - float(j.get("finished_at", 0) or 0) > DEDUPE_DONE_WINDOW_SEC:
+                        continue
+                    return 0, {
+                        "ok": True,
+                        "action": "delete",
+                        "kind": "delete",
+                        "duplicate": True,
+                        "id": j["id"],
+                        "state": state,
+                    }
+        job_id = f"q_{int(time.time() * 1000)}_{secrets.token_hex(2)}"
+        caller_origin = args.owner or ("gemini-desktop" if ".gemini/users/" in str(Path.cwd()) else "")
+        job = {
+            "version": 1,
+            "kind": "delete",
+            "id": job_id,
+            "created_at": time.time(),
+            "priority": int(args.priority),
+            "urgent": bool(args.urgent),
+            "title": f"delete:{target_desc}",
+            "conversation_id": conv_id,
+            "match_title": match_title,
+            "prefixes": prefixes,
+            "max_delete": max_delete,
+            "allow_untagged": bool(allow_untagged and conv_id),
+            "close_tracker": bool(args.close_tracker),
+            "summary": (args.summary or "").strip(),
+            "dir": "",
+            "owner": caller_origin,
+            "depends_on": list(args.depends_on or []),
+            "dedupe_key": dedupe_key,
+            "attempts": 0,
+            "max_attempts": int(args.max_attempts),
+            "not_before": 0,
+            "history": [],
+        }
+        add_history(job, "added", f"delete target={target_desc}")
+        write_json_atomic(job_file(root, "pending", job_id), job)
+        position = len(list_jobs(root, "pending"))
+    log(f"QUEUE delete-add {job_id} target={target_desc!r} position={position}")
+    return 0, {"ok": True, "action": "delete", "kind": "delete", "duplicate": False, "id": job_id, "position": position}
+
+
 def _summarize_job(j: dict[str, Any], *, state: Optional[str] = None) -> dict[str, Any]:
     kind = job_kind(j)
     item: dict[str, Any] = {
@@ -1929,6 +2081,12 @@ def _summarize_job(j: dict[str, Any], *, state: Optional[str] = None) -> dict[st
         item["conversation_id"] = j.get("conversation_id") or ""
         item["match_title"] = j.get("match_title") or ""
         item["close_tracker"] = bool(j.get("close_tracker"))
+    elif kind == "delete":
+        item["conversation_id"] = j.get("conversation_id") or ""
+        item["match_title"] = j.get("match_title") or ""
+        item["prefixes"] = list(j.get("prefixes") or [])
+        item["max_delete"] = int(j.get("max_delete") or 80)
+        item["close_tracker"] = bool(j.get("close_tracker", True))
     return item
 
 
@@ -2041,7 +2199,7 @@ def cmd_inject_prompt(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     token = (args.element_token or "").strip()
 
     if not token:
-        ok_s, elements, err_s = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=300)
+        ok_s, elements, err_s = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, max_depth=12)
         if not ok_s:
             return 1, {"ok": False, "action": "inject-prompt", "error": f"get_window_state failed: {err_s}"}
         composer, _ = _find_composer_and_send(elements)
@@ -2067,7 +2225,7 @@ def cmd_inject_prompt(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     head_short = prompt_text[:20].strip()
     tail_expect = prompt_text[-40:].strip()
     ok_v, verify_els, verify_md = _read_elements(
-        pid, win_id, session, query=_composer_query(head_short), max_elements=250, timeout_ms=1800, max_depth=10
+        pid, win_id, session, query=_composer_query(head_short), max_elements=800, timeout_ms=1800, max_depth=12
     )
     if not ok_v:
         return 1, {"ok": False, "action": "inject-prompt", "error": f"post-write verify failed: {verify_md}"}
@@ -2127,12 +2285,15 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     except OSError:
         launchd_installed = None
     rename_queue: list[dict[str, Any]] = []
+    delete_queue: list[dict[str, Any]] = []
     dispatch_queue: list[dict[str, Any]] = []
     for state in ("running", "pending", "review"):
         for item in listing["jobs"].get(state, []):
             entry = dict(item, state=state)
             if entry.get("kind") == "rename":
                 rename_queue.append(entry)
+            elif entry.get("kind") == "delete":
+                delete_queue.append(entry)
             else:
                 dispatch_queue.append(entry)
     return 0, {
@@ -2141,6 +2302,7 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "counts": listing["counts"],
         "counts_by_kind": listing["counts_by_kind"],
         "rename_queue": rename_queue,
+        "delete_queue": delete_queue,
         "dispatch_queue": dispatch_queue,
         "pending": listing["jobs"].get("pending", []),
         "running": listing["jobs"].get("running", []),
@@ -2385,7 +2547,7 @@ def _attach_one_folder_cua(
     if pre_els:
         ok, els, md = True, list(pre_els), ""
     else:
-        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=300)
+        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, max_depth=12)
     if not ok:
         return False, f"cannot read composer before folder attach: {md}"
 
@@ -2400,7 +2562,7 @@ def _attach_one_folder_cua(
     folder_btn, is_exact = _find_folder_menu_button(els)
     if folder_btn is None:
         # Unfiltered fallback read in case the attached folder chip label was excluded by comp_q
-        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=350, timeout_ms=1800)
+        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=2000, max_depth=12)
         if ok_u and els_u:
             banner_u = _find_quota_banner(els_u, md_u)
             if banner_u:
@@ -2427,7 +2589,7 @@ def _attach_one_folder_cua(
                 timeout_s=10.0,
             )
             time.sleep(0.25)
-            ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=300)
+            ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, max_depth=12)
             if ok2:
                 els, md = els2, md2
                 banner = _find_quota_banner(els, md)
@@ -2590,15 +2752,20 @@ def _attach_one_folder_cua(
                     target_menu_wid = cand_wid
                     break
 
-    if not recent_item and not add_item and popup_win is None:
-        ok_m, menu_els, menu_md = _read_elements(pid, win_id, session, query=menu_q, max_elements=250, timeout_ms=1000, max_depth=12)
-        if not ok_m:
+    if not recent_item and not add_item:
+        ok_m, menu_els, menu_md = _read_elements(
+            pid, win_id, session, query=menu_q, max_elements=800, timeout_ms=1400, max_depth=14
+        )
+        if not ok_m and popup_win is None:
             _trace_step("folders_menu_read_failed", win_id=win_id, err=menu_md[:160])
             return False, "cannot read Folders menu"
-        recent_item, add_item = _find_menu_targets(menu_els)
+        if ok_m and menu_els:
+            recent_item, add_item = _find_menu_targets(menu_els)
+            if recent_item or add_item:
+                target_menu_wid = win_id
 
-    if not recent_item and not add_item and popup_win is None:
-        ok_app, app_els, app_md = _read_elements(pid, None, session, query=menu_q, max_elements=250, timeout_ms=1000)
+    if not recent_item and not add_item:
+        ok_app, app_els, app_md = _read_elements(pid, None, session, query=menu_q, max_elements=800, timeout_ms=1200)
         if ok_app and app_els:
             recent_item, add_item = _find_menu_targets(app_els, is_popup_win=True)
             if recent_item or add_item:
@@ -2657,14 +2824,14 @@ def _attach_one_folder_cua(
         return bool(cnt >= 2 and cnt > before_chip_count)
 
     def _inspect_chip_state() -> tuple[bool, int]:
-        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=250, timeout_ms=1500, max_depth=10)
+        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1600, max_depth=12)
         if ok_v and v_els:
             cnt = _attached_folder_chip_count(v_els)
             if _chip_matches_or_collapsed(v_els, cnt):
                 return True, cnt
             if cnt > 0 or any(FOLDERS_BTN_RE.match(_el_label(e)) for e in v_els if not _is_sidebar_el(e)):
                 return False, cnt
-        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=320, timeout_ms=1500, max_depth=10)
+        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=1800, max_depth=12)
         if ok_v2 and v_els2:
             cnt2 = _attached_folder_chip_count(v_els2)
             if _chip_matches_or_collapsed(v_els2, cnt2):
@@ -2709,7 +2876,7 @@ def _attach_one_folder_cua(
         for w in (lwr.get("windows") or []) if ok_lwr else []:
             if isinstance(w, dict) and int(w.get("layer") or 0) == 101 and w.get("is_on_screen") is not False:
                 return w
-        ok_r, r_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=250, timeout_ms=1500)
+        ok_r, r_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1600, max_depth=12)
         if not ok_r:
             return None
         fb, _ = _find_folder_menu_button(r_els)
@@ -3691,7 +3858,7 @@ def cua_direct_executor(
             timeout_s=5.0,
         )
         time.sleep(0.08)
-        ok_e, els, err_e = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=300)
+        ok_e, els, err_e = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, max_depth=12)
     if not ok_e or not els:
         return 1, json.dumps(
             {"status": "failed", "detail": f"initial AX tree empty or unreadable (els={len(els)}, err={err_e})"},
@@ -3730,7 +3897,7 @@ def cua_direct_executor(
     ok_e2, els2, md2 = False, [], ""
     task_toggle = None
     for attempt_i in range(6):
-        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=260, timeout_ms=1500)
+        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=1600, max_depth=12)
         if ok_e2:
             task_toggle = next(
                 (e for e in els2 if _el_ident(e) == "chat-input-mode-assign" or TASK_MODE_RE.match(_el_label(e))),
@@ -3759,7 +3926,7 @@ def cua_direct_executor(
         )
         for attempt_j in range(5):
             time.sleep(0.18)
-            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=260, timeout_ms=1500)
+            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=1600, max_depth=12)
             if ok_e2 and (_find_folder_menu_button(els2)[0] is not None or _find_quota_banner(els2, md2)):
                 break
 
@@ -3840,7 +4007,7 @@ def cua_direct_executor(
 
     send_tok = str(inj_res.get("send_element_token") or "")
     if not send_tok:
-        _, els_pre_send, _ = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=250, timeout_ms=1500)
+        _, els_pre_send, _ = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=1600, max_depth=12)
         _, send_el = _find_composer_and_send(els_pre_send)
         send_tok = str((send_el or {}).get("element_token") or "")
     if not send_tok:
@@ -3857,7 +4024,7 @@ def cua_direct_executor(
         timeout_s=10.0,
     )
     if not ok_send and "stale_element_token" in str(err_send or ""):
-        _, els_retry_send, _ = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=250, timeout_ms=1500)
+        _, els_retry_send, _ = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=1600, max_depth=12)
         _, retry_send_el = _find_composer_and_send(els_retry_send)
         retry_tok = str((retry_send_el or {}).get("element_token") or "")
         if retry_tok:
@@ -4093,7 +4260,7 @@ def parse_executor_output(stdout: str) -> Optional[dict[str, Any]]:
     top = _first_json_object(text)
     if top is None:
         return None
-    valid = ("dispatched", "renamed", "quota_exhausted", "failed")
+    valid = ("dispatched", "renamed", "deleted", "quota_exhausted", "failed")
     if "status" in top and top.get("status") in valid:
         return top
     structured = top.get("structured_output")
@@ -4213,6 +4380,184 @@ _LEADING_STATUS_RE = re.compile(r"^\[(?:待开始|进行中|已完成|已完结|
 
 def _is_protected_mgmt_label(raw_label: str) -> bool:
     return bool(PROTECTED_MGMT_RE.match(_clean_sidebar_label(raw_label or "")))
+
+
+def _element_xy(el: dict[str, Any]) -> Optional[tuple[int, int]]:
+    xy = el.get("_md_xy")
+    if isinstance(xy, (tuple, list)) and len(xy) >= 2:
+        try:
+            return int(round(float(xy[0]))), int(round(float(xy[1])))
+        except (TypeError, ValueError):
+            pass
+    for key in ("frame", "bounds", "rect"):
+        box = el.get(key)
+        if isinstance(box, dict) and box.get("x") is not None and box.get("y") is not None:
+            try:
+                bx = float(box["x"]) + float(box.get("width") or 0) * 0.5
+                by = float(box["y"]) + float(box.get("height") or 0) * 0.5
+                return int(round(bx)), int(round(by))
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _pick_sidebar_scroll_anchor(
+    sb_els: list[dict[str, Any]],
+    *,
+    direction: str = "down",
+    win_geom: Optional[dict[str, int]] = None,
+) -> str:
+    """Pick an in-viewport sidebar conversation token for scroll (NEVER vis_toks[-1] which can be off-viewport!)."""
+    rows = [
+        e
+        for e in sb_els
+        if _el_ident(e).startswith("sidebar.conversation.") and e.get("element_token")
+    ]
+    if not rows:
+        return ""
+
+    if win_geom and win_geom.get("height", 0) > 160:
+        wy = int(win_geom.get("y", 0))
+        wh = int(win_geom.get("height", 800))
+        wx = int(win_geom.get("x", 0))
+        ww = int(win_geom.get("width", 1200))
+        y_lo = wy + 80
+        y_hi = wy + max(180, wh - 60)
+        x_lo = wx + 5
+        x_hi = wx + min(ww, 380)
+        in_view: list[tuple[int, str]] = []
+        for r in rows:
+            xy = _element_xy(r)
+            if xy is not None and x_lo <= xy[0] <= x_hi and y_lo <= xy[1] <= y_hi:
+                in_view.append((xy[1], str(r["element_token"])))
+        if in_view:
+            in_view.sort(key=lambda item: item[0])
+            return in_view[-1][1] if direction == "down" else in_view[0][1]
+
+    in_band: list[tuple[int, str]] = []
+    for r in rows:
+        xy = _element_xy(r)
+        if xy is not None and 90 <= xy[1] <= 620:
+            in_band.append((xy[1], str(r["element_token"])))
+    if in_band:
+        in_band.sort(key=lambda item: item[0])
+        return in_band[-1][1] if direction == "down" else in_band[0][1]
+
+    # Safe near-top fallback (index 0..2 are near the top of the rendered sidebar, avoiding off-screen tail rows)
+    idx = min(2, len(rows) - 1) if direction == "down" else 0
+    return str(rows[idx]["element_token"])
+
+
+def _scroll_sidebar_cua(
+    pid: int,
+    win_id: int,
+    session: str,
+    *,
+    direction: str,
+    amount: int,
+    sb_els: list[dict[str, Any]],
+    win_geom: Optional[dict[str, int]] = None,
+) -> bool:
+    anchor_tok = _pick_sidebar_scroll_anchor(sb_els, direction=direction, win_geom=win_geom)
+    target = {"kind": "window", "pid": pid, "window_id": win_id}
+    if anchor_tok:
+        ok_sc, _, err_sc = cua_call(
+            "scroll",
+            {
+                "target": target,
+                "element_token": anchor_tok,
+                "direction": direction,
+                "amount": amount,
+                "session": session,
+            },
+            timeout_s=8.0,
+        )
+        if ok_sc:
+            return True
+    if win_geom and win_geom.get("height", 0) > 160:
+        sx = int(win_geom.get("x", 0)) + 130
+        sy = int(win_geom.get("y", 0)) + min(max(220, int(win_geom["height"]) // 2), 450)
+        ok_xy, _, _ = cua_call(
+            "scroll",
+            {
+                "target": target,
+                "x": sx,
+                "y": sy,
+                "direction": direction,
+                "amount": amount,
+                "session": session,
+            },
+            timeout_s=8.0,
+        )
+        if ok_xy:
+            return True
+    ok_w, _, _ = cua_call(
+        "scroll",
+        {"target": target, "direction": direction, "amount": amount, "session": session},
+        timeout_s=8.0,
+    )
+    return ok_w
+
+
+def _resolve_sidebar_conv_ids_from_db(conv_id: str) -> list[str]:
+    """Map Robin conversation ID (c_...) <-> sidebar ChatUUID via GeminiMacOS ChatInfo2.store when accessible."""
+    clean = (conv_id or "").strip()
+    if clean.startswith("sidebar.conversation."):
+        clean = clean.replace("sidebar.conversation.", "", 1)
+    if not clean:
+        return []
+    out: list[str] = [clean]
+    raw_hex = clean[2:] if clean.startswith("c_") else clean
+    c_prefixed = f"c_{raw_hex}"
+    if c_prefixed not in out:
+        out.append(c_prefixed)
+
+    caches_root = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS"
+    with contextlib.suppress(Exception):
+        if not caches_root.is_dir():
+            return out
+        stores = sorted(caches_root.glob("**/ChatInfo2.store"), key=lambda p: p.stat().st_mtime, reverse=True)
+        for db_path in stores[:4]:
+            with contextlib.suppress(Exception):
+                uri = f"file:{db_path}?mode=ro"
+                conn = sqlite3.connect(uri, uri=True, timeout=0.4)
+                try:
+                    cur = conn.cursor()
+                    tables = [
+                        r[0]
+                        for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                        if isinstance(r[0], str) and r[0].upper().startswith("Z")
+                    ]
+                    for tbl in tables:
+                        cols = [
+                            str(c[1])
+                            for c in cur.execute(f"PRAGMA table_info({tbl})").fetchall()
+                            if len(c) > 1 and isinstance(c[1], str)
+                        ]
+                        id_cols = [
+                            c
+                            for c in cols
+                            if any(k in c.upper() for k in ("ROBIN", "UUID", "CONV", "CHATID", "IDENTIFIER"))
+                        ]
+                        if len(id_cols) < 2:
+                            continue
+                        col_expr = ", ".join(id_cols)
+                        where_expr = " OR ".join(f"{c} IN (?, ?, ?)" for c in id_cols)
+                        params: list[str] = []
+                        for _ in id_cols:
+                            params.extend([clean, raw_hex, c_prefixed])
+                        for row in cur.execute(f"SELECT {col_expr} FROM {tbl} WHERE {where_expr} LIMIT 10", params):
+                            for val in row:
+                                if not isinstance(val, str) or not val.strip():
+                                    continue
+                                v = val.strip()
+                                v_cid = v if v.startswith("c_") else f"c_{v.replace('-', '').lower()}"
+                                for cand in (v, v_cid):
+                                    if cand and cand not in out:
+                                        out.append(cand)
+                finally:
+                    conn.close()
+    return out
 
 
 def _is_eligible_new_conv_row(
@@ -4355,8 +4700,16 @@ def _perform_sidebar_row_rename_cua(
 
     def _has_off_viewport_or_stale(trace_items: list[dict[str, Any]]) -> bool:
         return any(
-            "element_outside_target_window" in str(t.get("err") or "")
-            or "stale_element_token" in str(t.get("err") or "")
+            any(
+                code in str(t.get("err") or "")
+                for code in (
+                    "element_outside_target_window",
+                    "stale_element_token",
+                    "invalid_action_target",
+                    "not_visible",
+                    "offscreen",
+                )
+            )
             for t in trace_items
         )
 
@@ -4365,25 +4718,15 @@ def _perform_sidebar_row_rename_cua(
     if not ok_rc and _has_off_viewport_or_stale(rc_trace):
         for direction, steps, amount in (("down", 6, 8), ("up", 10, 8)):
             for _ in range(steps):
-                ok_sb_s, sb_s_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=200)
-                anchor_tok = ""
-                if ok_sb_s and sb_s_els:
-                    vis_toks = [
-                        str(e["element_token"])
-                        for e in sb_s_els
-                        if _el_ident(e).startswith("sidebar.conversation.") and e.get("element_token")
-                    ]
-                    if vis_toks:
-                        anchor_tok = vis_toks[-1] if direction == "down" else vis_toks[0]
-                scroll_args: dict[str, Any] = {
-                    "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                    "direction": direction,
-                    "amount": amount,
-                    "session": session,
-                }
-                if anchor_tok:
-                    scroll_args["element_token"] = anchor_tok
-                cua_call("scroll", scroll_args, timeout_s=8.0)
+                ok_sb_s, sb_s_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=250)
+                _scroll_sidebar_cua(
+                    pid,
+                    win_id,
+                    session,
+                    direction=direction,
+                    amount=amount,
+                    sb_els=sb_s_els if ok_sb_s else [],
+                )
                 time.sleep(0.2)
                 refreshed_tok = ""
                 if found_ident:
@@ -4665,7 +5008,10 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
         )
         time.sleep(0.1)
 
-        want_ident = f"sidebar.conversation.{conv_id}" if conv_id and not conv_id.startswith("sidebar.conversation.") else conv_id
+        cand_conv_ids = _resolve_sidebar_conv_ids_from_db(conv_id) if conv_id else [""]
+        want_ident = f"sidebar.conversation.{cand_conv_ids[0]}" if cand_conv_ids and cand_conv_ids[0] else ""
+        chosen_win_meta = next((w for w in wins if int(w.get("window_id") or -1) == win_id), {})
+        win_geom = _extract_window_geometry(chosen_win_meta)
         ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
         if not ok_sb:
             return 1, json.dumps({"status": "failed", "detail": f"sidebar read failed: {sb_md}"}, ensure_ascii=False)
@@ -4675,45 +5021,56 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
                 parent_conv_ident = ident
                 break
 
-        target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
-        if target_row is None and want_ident:
-            ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=want_ident, max_elements=100)
-            if ok_d and direct_els:
-                target_row = _find_sidebar_target_row(direct_els, conv_id, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
+        def _match_any_cand(items: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+            for cid in cand_conv_ids:
+                hit = _find_sidebar_target_row(items, cid, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
+                if hit is not None:
+                    return hit
+            return None
+
+        target_row = _match_any_cand(sb_els)
+        if target_row is None:
+            for cid in cand_conv_ids:
+                if not cid:
+                    continue
+                w_id = f"sidebar.conversation.{cid}" if not cid.startswith("sidebar.conversation.") else cid
+                ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=w_id, max_elements=100)
+                if ok_d and direct_els:
+                    target_row = _find_sidebar_target_row(direct_els, cid, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
+                    if target_row is not None:
+                        break
         if target_row is None and match_title:
             ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=re.escape(match_title[:40]), max_elements=100)
             if ok_d and direct_els:
-                target_row = _find_sidebar_target_row(direct_els, conv_id, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
+                target_row = _match_any_cand(direct_els)
         if target_row is None:
-            # Scroll using the bottom-most visible conversation row (avoids pinned top rows)
-            for direction, steps, amount in (("down", 12, 10), ("up", 6, 15)):
+            for direction, steps, amount in (("down", 14, 10), ("up", 8, 15)):
                 for _ in range(steps):
-                    vis_toks = [
-                        str(e["element_token"])
-                        for e in sb_els
-                        if _el_ident(e).startswith("sidebar.conversation.") and e.get("element_token")
-                    ]
-                    anchor_tok = vis_toks[-1] if vis_toks else ""
-                    scroll_args: dict[str, Any] = {
-                        "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                        "direction": direction,
-                        "amount": amount,
-                        "session": session,
-                    }
-                    if anchor_tok:
-                        scroll_args["element_token"] = anchor_tok
-                    cua_call("scroll", scroll_args, timeout_s=8.0)
-                    time.sleep(0.25)
-                    if want_ident:
-                        ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=want_ident, max_elements=100)
+                    _scroll_sidebar_cua(
+                        pid,
+                        win_id,
+                        session,
+                        direction=direction,
+                        amount=amount,
+                        sb_els=sb_els,
+                        win_geom=win_geom,
+                    )
+                    time.sleep(0.22)
+                    for cid in cand_conv_ids:
+                        if not cid:
+                            continue
+                        w_id = f"sidebar.conversation.{cid}" if not cid.startswith("sidebar.conversation.") else cid
+                        ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=w_id, max_elements=100)
                         if ok_d and direct_els:
-                            target_row = _find_sidebar_target_row(direct_els, conv_id, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
+                            target_row = _find_sidebar_target_row(direct_els, cid, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
                             if target_row is not None:
                                 break
+                    if target_row is not None:
+                        break
                     ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
                     if not ok_sb:
                         continue
-                    target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
+                    target_row = _match_any_cand(sb_els)
                     if target_row is not None:
                         break
                 if target_row is not None:
@@ -4882,10 +5239,765 @@ def run_rename_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
     return {"id": jid, "kind": "rename", "outcome": to}
 
 
+def _check_row_delete_safety(
+    el: dict[str, Any],
+    *,
+    allow_untagged_single: bool = False,
+) -> tuple[bool, str]:
+    """4-layer deletion safety firewall:
+    1. [管理] conversations have permanent deletion immunity.
+    2. [进行中]/[待开始]/[阻塞] or live ', In progress'/', Needs attention' rows are immune.
+    3. Row must carry [已完成]/[已完结]/[已废弃] unless allow_untagged_single is explicitly True.
+    """
+    raw_lbl = _el_label(el) or ""
+    clean = _clean_sidebar_label(raw_lbl)
+    found_id = _el_ident(el).replace("sidebar.conversation.", "", 1)
+    if _is_protected_mgmt_label(clean) or clean.startswith("[管理]"):
+        return False, f"refused_protected_mgmt: permanent immunity for [管理] row {clean!r} ({found_id})"
+    if ACTIVE_TASK_STATUS_RE.match(clean) or any(sfx in raw_lbl for sfx in ACTIVE_RAW_SUFFIXES):
+        return False, f"refused_active_task: cannot delete active/in-progress/blocked row {clean!r} ({found_id})"
+    if not DELETABLE_TERMINAL_RE.match(clean) and not allow_untagged_single:
+        return False, f"refused_non_terminal: row {clean!r} ({found_id}) lacks [已完成]/[已完结]/[已废弃] tag"
+    return True, ""
+
+
+def _find_sidebar_delete_single_row(
+    els: list[dict[str, Any]],
+    cand_conv_ids: list[str],
+    match_title: str,
+) -> Optional[dict[str, Any]]:
+    want_idents = {
+        (f"sidebar.conversation.{cid}" if not cid.startswith("sidebar.conversation.") else cid)
+        for cid in cand_conv_ids
+        if cid
+    }
+    norm_match = _normalize_match_text(match_title) if match_title else ""
+    prefix_hit: Optional[dict[str, Any]] = None
+    norm_hit: Optional[dict[str, Any]] = None
+    for el in els:
+        ident = _el_ident(el)
+        if not ident.startswith("sidebar.conversation.") or not el.get("element_token"):
+            continue
+        if want_idents and ident in want_idents:
+            return el
+        clean = _clean_sidebar_label(_el_label(el))
+        if match_title:
+            if clean == match_title:
+                return el
+            # Never fuzzy-match onto a protected [管理] or active row when searching by title prefix
+            if _is_protected_mgmt_label(clean) or ACTIVE_TASK_STATUS_RE.match(clean):
+                continue
+            if clean.startswith(match_title) and prefix_hit is None:
+                prefix_hit = el
+            elif norm_match and _normalize_match_text(clean) == norm_match and norm_hit is None:
+                norm_hit = el
+    return prefix_hit or norm_hit
+
+
+def _find_confirm_delete_button(els: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    for e in els:
+        if not e.get("element_token") or _is_sidebar_el(e):
+            continue
+        role = _el_role(e)
+        ident = _el_ident(e)
+        lbl = _el_label(e).strip()
+        if ident in ("action-button-2", "send_button", "chat-input-mode-assign", "chat_input_text_field"):
+            continue
+        if CANCEL_BTN_RE.match(lbl) or NEW_CHAT_RE.search(lbl) or FOLDERS_BTN_RE.match(lbl):
+            continue
+        if role in ("button", "axbutton"):
+            if ident in ("action-button-1", "OKButton", "confirmButton", "deleteButton"):
+                return e
+            if DELETE_CONFIRM_BTN_RE.match(lbl):
+                return e
+    return None
+
+
+def _perform_sidebar_row_delete_cua(
+    pid: int,
+    win_id: int,
+    target_row: dict[str, Any],
+    session: str,
+    *,
+    win_geom: Optional[dict[str, int]] = None,
+    allow_untagged: bool = False,
+) -> tuple[bool, str]:
+    """Delete a single Gemini.app sidebar conversation row after passing the 4-layer safety firewall."""
+    found_ident = _el_ident(target_row)
+    found_conv_id = found_ident.replace("sidebar.conversation.", "", 1)
+    current_clean = _clean_sidebar_label(_el_label(target_row))
+
+    ok_safe, safe_err = _check_row_delete_safety(target_row, allow_untagged_single=allow_untagged)
+    if not ok_safe:
+        return False, safe_err
+
+    tok = str(target_row.get("element_token") or "")
+    if not tok:
+        return False, "target_row missing element_token"
+
+    # Pre-scroll off-viewport target rows into the safe clickable sidebar band before right_click
+    if win_geom and win_geom.get("height", 0) > 200 and found_ident:
+        wy = int(win_geom.get("y", 0))
+        wh = int(win_geom.get("height", 800))
+        y_lo = wy + 95
+        y_hi = wy + max(220, wh - 90)
+        cur_xy = _element_xy(target_row)
+        for _ in range(10):
+            if cur_xy is None or (y_lo <= cur_xy[1] <= y_hi):
+                break
+            sc_dir = "down" if cur_xy[1] > y_hi else "up"
+            ok_sb_p, sb_p_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=250)
+            _scroll_sidebar_cua(
+                pid,
+                win_id,
+                session,
+                direction=sc_dir,
+                amount=10,
+                sb_els=sb_p_els if ok_sb_p else [],
+                win_geom=win_geom,
+            )
+            time.sleep(0.18)
+            ok_ref_p, ref_p_els, _ = _read_elements(pid, win_id, session, query=found_ident, max_elements=50)
+            hit_p = next((e for e in ref_p_els if _el_ident(e) == found_ident and e.get("element_token")), None) if ok_ref_p else None
+            if hit_p is None:
+                break
+            tok = str(hit_p["element_token"])
+            cur_xy = _element_xy(hit_p)
+
+    def _try_right_click(cur_tok: str) -> tuple[bool, dict[str, Any], str]:
+        attempts = [
+            ("click", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": cur_tok, "button": "right", "session": session}),
+            ("right_click", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": cur_tok, "session": session}),
+        ]
+        ok_r, r_data, r_err = False, {}, ""
+        for rc_tool, rc_payload in attempts:
+            ok_r, r_data, r_err = cua_call(rc_tool, rc_payload, timeout_s=8.0)
+            rc_trace.append({"tool": rc_tool, "keys": sorted(rc_payload.keys()), "ok": ok_r, "err": r_err[:120]})
+            if ok_r or "-25204" in r_err:
+                return True, r_data, r_err
+        return False, r_data, r_err
+
+    def _has_off_viewport_or_stale(trace_items: list[dict[str, Any]]) -> bool:
+        return any(
+            any(
+                code in str(t.get("err") or "")
+                for code in (
+                    "element_outside_target_window",
+                    "stale_element_token",
+                    "invalid_action_target",
+                    "not_visible",
+                    "offscreen",
+                )
+            )
+            for t in trace_items
+        )
+
+    rc_trace: list[dict[str, Any]] = []
+    ok_rc, _, err_rc = _try_right_click(tok)
+    if not ok_rc and _has_off_viewport_or_stale(rc_trace):
+        for direction, steps, amount in (("down", 8, 9), ("up", 12, 9)):
+            for _ in range(steps):
+                ok_sb_s, sb_s_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=250)
+                _scroll_sidebar_cua(
+                    pid,
+                    win_id,
+                    session,
+                    direction=direction,
+                    amount=amount,
+                    sb_els=sb_s_els if ok_sb_s else [],
+                    win_geom=win_geom,
+                )
+                time.sleep(0.2)
+                refreshed_tok = ""
+                if found_ident:
+                    ok_ref, ref_els, _ = _read_elements(
+                        pid, win_id, session, query=found_ident, max_elements=100, timeout_ms=2200
+                    )
+                    if ok_ref and ref_els:
+                        hit_ref = next((e for e in ref_els if _el_ident(e) == found_ident and e.get("element_token")), None)
+                        if hit_ref:
+                            refreshed_tok = str(hit_ref["element_token"])
+                if refreshed_tok:
+                    tok = refreshed_tok
+                    prev_len = len(rc_trace)
+                    ok_rc, _, err_rc = _try_right_click(tok)
+                    if ok_rc:
+                        break
+                    if not _has_off_viewport_or_stale(rc_trace[prev_len:]):
+                        break
+            if ok_rc:
+                break
+
+    if not ok_rc:
+        return False, f"right_click failed on {found_conv_id}: {err_rc}"
+
+    time.sleep(0.2)
+    delete_menu_wid = win_id
+    menu_q = "Delete|删除|AXMenu|AXMenuItem"
+    _, menu_els, _ = _read_elements(pid, win_id, session, query=menu_q, max_elements=300, timeout_ms=1200, max_depth=10)
+    delete_item = next(
+        (e for e in menu_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
+        None,
+    )
+    if not delete_item:
+        _, since_els, _ = _read_elements(pid, win_id, session, max_elements=300, timeout_ms=1000, since="latest")
+        delete_item = next(
+            (e for e in since_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
+            None,
+        )
+    if not delete_item:
+        ok_lw_d, lw_d, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=6.0)
+        if ok_lw_d and isinstance(lw_d.get("windows"), list):
+            for w in lw_d["windows"]:
+                if not isinstance(w, dict) or w.get("window_id") is None or w.get("is_on_screen") is False:
+                    continue
+                cwid = int(w["window_id"])
+                if cwid == win_id:
+                    continue
+                _, pm_els, _ = _read_elements(pid, cwid, session, max_elements=160, timeout_ms=900, max_depth=9)
+                hit = next(
+                    (e for e in pm_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
+                    None,
+                )
+                if hit:
+                    delete_item = hit
+                    delete_menu_wid = cwid
+                    break
+    if not delete_item:
+        _, full_els, _ = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=1500, max_depth=12)
+        delete_item = next(
+            (e for e in full_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
+            None,
+        )
+    if not delete_item:
+        _, app_els, _ = _read_elements(pid, None, session, query=menu_q, max_elements=300, timeout_ms=1200)
+        delete_item = next(
+            (e for e in app_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
+            None,
+        )
+    if not delete_item:
+        cua_call(
+            "press_key",
+            {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session},
+            timeout_s=5.0,
+        )
+        return False, f"Delete menu item not found after right_click on {current_clean!r} ({found_conv_id})"
+
+    ok_dm, _, err_dm = cua_call(
+        "click",
+        {
+            "target": {"kind": "window", "pid": pid, "window_id": delete_menu_wid},
+            "element_token": str(delete_item["element_token"]),
+            "session": session,
+        },
+        timeout_s=8.0,
+    )
+    if not ok_dm and delete_menu_wid != win_id:
+        ok_dm, _, err_dm = cua_call(
+            "click",
+            {
+                "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                "element_token": str(delete_item["element_token"]),
+                "session": session,
+            },
+            timeout_s=8.0,
+        )
+    if not ok_dm and "-25204" not in err_dm:
+        return False, f"click Delete menu item failed: {err_dm}"
+
+    # Avoid broad 'OK'/'Delete' substrings in confirm_id_q so sidebar titles ('EndlessInvok', 'delete命令') never consume max_elements!
+    confirm_id_q = "action-button-1|action-button-2|OKButton|confirmButton|deleteButton"
+
+    def _locate_confirm_dialog(deep: bool = False) -> tuple[Optional[dict[str, Any]], Optional[int], bool]:
+        c_wid: Optional[int] = win_id
+        has_cancel = False
+        _, c_els, _ = _read_elements(
+            pid, win_id, session, query=confirm_id_q, max_elements=120, timeout_ms=2200, max_depth=14
+        )
+        btn = _find_confirm_delete_button(c_els)
+        if any(
+            _el_role(e) in ("button", "axbutton") and (_el_ident(e) == "action-button-2" or CANCEL_BTN_RE.match(_el_label(e).strip()))
+            for e in c_els
+        ):
+            has_cancel = True
+        if btn is not None:
+            return btn, c_wid, has_cancel
+
+        _, c_since, _ = _read_elements(pid, win_id, session, max_elements=250, timeout_ms=1400, since="latest")
+        btn = _find_confirm_delete_button(c_since)
+        if any(
+            _el_role(e) in ("button", "axbutton") and (_el_ident(e) == "action-button-2" or CANCEL_BTN_RE.match(_el_label(e).strip()))
+            for e in c_since
+        ):
+            has_cancel = True
+        if btn is not None:
+            return btn, c_wid, has_cancel
+
+        ok_lw_c, lw_c, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=5.0)
+        if ok_lw_c and isinstance(lw_c.get("windows"), list):
+            for w in lw_c["windows"]:
+                if not isinstance(w, dict) or w.get("window_id") is None or w.get("is_on_screen") is False:
+                    continue
+                swid = int(w["window_id"])
+                if swid == win_id:
+                    continue
+                _, sw_els, _ = _read_elements(pid, swid, session, max_elements=200, timeout_ms=1200, max_depth=12)
+                if _window_has_gemini_ui(sw_els):
+                    continue
+                hit_btn = _find_confirm_delete_button(sw_els)
+                if hit_btn is not None:
+                    return hit_btn, swid, True
+                if any(
+                    _el_role(e) in ("button", "axbutton") and (_el_ident(e) == "action-button-2" or CANCEL_BTN_RE.match(_el_label(e).strip()))
+                    for e in sw_els
+                ):
+                    has_cancel = True
+                    c_wid = swid
+
+        if deep:
+            _, c_app, _ = _read_elements(
+                pid, None, session, query=confirm_id_q, max_elements=150, timeout_ms=1800, max_depth=14
+            )
+            btn = _find_confirm_delete_button(c_app)
+            if btn is not None:
+                return btn, None, True
+            _, c_full, _ = _read_elements(pid, win_id, session, max_elements=900, timeout_ms=2600, max_depth=14)
+            btn = _find_confirm_delete_button(c_full)
+            if any(
+                _el_role(e) in ("button", "axbutton") and (_el_ident(e) == "action-button-2" or CANCEL_BTN_RE.match(_el_label(e).strip()))
+                for e in c_full
+            ):
+                has_cancel = True
+        return btn, c_wid, has_cancel
+
+    confirm_btn: Optional[dict[str, Any]] = None
+    confirm_wid: Optional[int] = win_id
+    has_cancel_btn = False
+    for poll_i in range(6):
+        time.sleep(0.25)
+        confirm_btn, confirm_wid, has_cancel_btn = _locate_confirm_dialog(deep=(poll_i >= 1))
+        if confirm_btn is not None or has_cancel_btn:
+            break
+
+    def _trigger_confirm(btn: Optional[dict[str, Any]], c_wid: Optional[int], has_cancel: bool) -> bool:
+        if btn is not None:
+            tok_cf = str(btn["element_token"])
+            targets: list[dict[str, Any]] = []
+            if c_wid is not None:
+                targets.append({"kind": "window", "pid": pid, "window_id": c_wid})
+            if c_wid != win_id:
+                targets.append({"kind": "window", "pid": pid, "window_id": win_id})
+            targets.append({"kind": "app", "pid": pid})
+            ok_cf = False
+            for tgt in targets:
+                ok_cf, _, _ = cua_call(
+                    "click",
+                    {"target": tgt, "element_token": tok_cf, "session": session},
+                    timeout_s=8.0,
+                )
+                if ok_cf:
+                    break
+            _trace_step("clicked_delete_confirm", conv_id=found_conv_id, label=_el_label(btn), ok=ok_cf)
+            return True
+        if has_cancel:
+            tgt_k = {"kind": "window", "pid": pid, "window_id": c_wid if c_wid is not None else win_id}
+            cua_call("press_key", {"target": tgt_k, "key": "return", "session": session}, timeout_s=6.0)
+            _trace_step("pressed_return_delete_confirm", conv_id=found_conv_id, confirm_wid=c_wid)
+            return True
+        return False
+
+    _trigger_confirm(confirm_btn, confirm_wid, has_cancel_btn)
+
+    # Verify row disappeared from sidebar using full 2500ms budget so deep rows never false-positive time out!
+    for verify_i in range(8):
+        time.sleep(0.25)
+        if found_ident:
+            ok_v, v_els, _ = _read_elements(
+                pid, win_id, session, query=found_ident, max_elements=150, timeout_ms=2500, max_depth=12
+            )
+            if ok_v and not any(_el_ident(e) == found_ident for e in v_els):
+                return True, "deleted"
+        else:
+            ok_v, v_els, _ = _read_elements(
+                pid, win_id, session, query="sidebar.conversation.", max_elements=500, timeout_ms=2500, max_depth=12
+            )
+            if ok_v and not any(_clean_sidebar_label(_el_label(e)) == current_clean for e in v_els):
+                return True, "deleted"
+        if verify_i == 3:
+            retry_btn, retry_wid, retry_cancel = _locate_confirm_dialog(deep=True)
+            if retry_btn is not None or retry_cancel:
+                _trigger_confirm(retry_btn, retry_wid, retry_cancel)
+
+    cua_call(
+        "press_key",
+        {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session},
+        timeout_s=5.0,
+    )
+    return False, f"row {current_clean!r} ({found_conv_id}) still present in sidebar after delete confirmation"
+
+
+def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
+    """Pure-background Gemini.app sidebar conversation deletion executor (single-target & terminal-prefix batch modes)."""
+    jid = job["id"]
+    session = f"qdel-{jid}-{secrets.token_hex(3)}"
+    conv_id = str(job.get("conversation_id") or "").strip()
+    match_title = str(job.get("match_title") or "").strip()
+    prefixes = [str(p).strip() for p in (job.get("prefixes") or []) if str(p).strip()]
+    max_delete = max(1, int(job.get("max_delete") or 80))
+    allow_untagged = bool(job.get("allow_untagged", False) and conv_id)
+
+    pid: Optional[int] = None
+    win_id: Optional[int] = None
+    parent_conv_ident = ""
+    is_secondary_win = False
+    try:
+        resolved_pid, wins, err_w = _resolve_gemini_windows(session)
+        if not resolved_pid or not wins:
+            return 1, json.dumps({"status": "failed", "detail": f"resolve Gemini window failed: {err_w}"}, ensure_ascii=False)
+        pid = int(resolved_pid)
+        on_screen_wins = [w for w in wins if w.get("is_on_screen") is not False]
+        verified_wid: Optional[int] = None
+        err_v = ""
+        if len(on_screen_wins) >= 2:
+            verified_wid, _, err_v = _pick_verified_gemini_window(pid, on_screen_wins[1:], session, require_gemini_ui=True)
+            if verified_wid is not None:
+                is_secondary_win = True
+        if verified_wid is None:
+            verified_wid, _, err_v = _pick_verified_gemini_window(pid, wins, session)
+        if verified_wid is None:
+            return 1, json.dumps({"status": "failed", "detail": f"no readable Gemini.app window: {err_v}"}, ensure_ascii=False)
+        win_id = verified_wid
+        _ACTIVE_LAST_UI.update({"pid": pid, "window_id": win_id, "session": session})
+        chosen_win_meta = next((w for w in wins if int(w.get("window_id") or -1) == win_id), {})
+        win_geom = _extract_window_geometry(chosen_win_meta)
+
+        cua_call(
+            "press_key",
+            {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session},
+            timeout_s=5.0,
+        )
+        time.sleep(0.1)
+
+        ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+        if not ok_sb:
+            return 1, json.dumps({"status": "failed", "detail": f"sidebar read failed: {sb_md}"}, ensure_ascii=False)
+        for el in sb_els:
+            ident = _el_ident(el)
+            if ident.startswith("sidebar.conversation.") and el.get("selected") is True:
+                parent_conv_ident = ident
+                break
+
+        deleted_items: list[dict[str, str]] = []
+        deleted_idents: set[str] = set()
+
+        if prefixes:
+            # Scroll to top of sidebar first so batch sweep covers top -> bottom deterministically
+            prev_head: tuple[str, ...] = ()
+            for _ in range(5):
+                cur_head = tuple(_el_ident(e) for e in sb_els[:6] if _el_ident(e).startswith("sidebar.conversation."))
+                if cur_head and cur_head == prev_head:
+                    break
+                prev_head = cur_head
+                _scroll_sidebar_cua(pid, win_id, session, direction="up", amount=15, sb_els=sb_els, win_geom=win_geom)
+                time.sleep(0.18)
+                ok_sb_u, sb_els_u, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+                if ok_sb_u and sb_els_u:
+                    sb_els = sb_els_u
+
+            stagnant_steps = 0
+            scroll_steps = 0
+            last_tail_sig: tuple[str, ...] = ()
+            did_return_top_sweep = False
+            failed_rows: list[str] = []
+            failed_idents: set[str] = set()
+
+            def _is_row_in_viewport(row_el: dict[str, Any]) -> bool:
+                if not win_geom or win_geom.get("height", 0) <= 200:
+                    return True
+                xy = _element_xy(row_el)
+                if xy is None:
+                    return True
+                wy = int(win_geom.get("y", 0))
+                wh = int(win_geom.get("height", 800))
+                return (wy + 90) <= xy[1] <= (wy + max(220, wh - 80))
+
+            while len(deleted_items) < max_delete:
+                ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+                if not ok_sb:
+                    return 1, json.dumps(
+                        {"status": "failed", "detail": f"sidebar read failed during batch delete: {sb_md}", "deleted": deleted_items},
+                        ensure_ascii=False,
+                    )
+                in_view_match: Optional[dict[str, Any]] = None
+                any_match: Optional[dict[str, Any]] = None
+                for el in sb_els:
+                    ident = _el_ident(el)
+                    if (
+                        not ident.startswith("sidebar.conversation.")
+                        or not el.get("element_token")
+                        or ident in deleted_idents
+                        or ident in failed_idents
+                    ):
+                        continue
+                    clean = _clean_sidebar_label(_el_label(el))
+                    if not any(clean.startswith(p) for p in prefixes):
+                        continue
+                    ok_safe, _ = _check_row_delete_safety(el, allow_untagged_single=False)
+                    if not ok_safe:
+                        continue
+                    if any_match is None:
+                        any_match = el
+                    if _is_row_in_viewport(el):
+                        in_view_match = el
+                        break
+
+                match_row = in_view_match or any_match
+                if match_row is not None:
+                    row_ident = _el_ident(match_row)
+                    row_cid = row_ident.replace("sidebar.conversation.", "", 1)
+                    row_title = _clean_sidebar_label(_el_label(match_row))
+                    ok_del, del_detail = _perform_sidebar_row_delete_cua(
+                        pid, win_id, match_row, session, win_geom=win_geom, allow_untagged=False
+                    )
+                    if not ok_del:
+                        failed_idents.add(row_ident)
+                        failed_rows.append(f"{row_title!r} ({row_cid}): {del_detail}")
+                        _trace_step("batch_row_delete_failed", conv_id=row_cid, title=row_title, detail=del_detail[:120])
+                        continue
+                    deleted_idents.add(row_ident)
+                    deleted_items.append({"conversation_id": row_cid, "title": row_title})
+                    _trace_step("batch_row_deleted", conv_id=row_cid, title=row_title, count=len(deleted_items))
+                    stagnant_steps = 0
+                    last_tail_sig = ()
+                    time.sleep(0.15)
+                    continue
+
+                tail_sig = tuple(_el_ident(e) for e in sb_els[-8:] if _el_ident(e).startswith("sidebar.conversation."))
+                if tail_sig and tail_sig == last_tail_sig:
+                    stagnant_steps += 1
+                else:
+                    stagnant_steps = 0
+                    last_tail_sig = tail_sig
+
+                if stagnant_steps >= 2 or scroll_steps >= 20:
+                    if not did_return_top_sweep:
+                        did_return_top_sweep = True
+                        stagnant_steps = 0
+                        scroll_steps = 0
+                        last_tail_sig = ()
+                        top_head: tuple[str, ...] = ()
+                        for _ in range(8):
+                            ok_t, t_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+                            if ok_t and t_els:
+                                sb_els = t_els
+                            cur_h = tuple(_el_ident(e) for e in sb_els[:6] if _el_ident(e).startswith("sidebar.conversation."))
+                            if cur_h and cur_h == top_head:
+                                break
+                            top_head = cur_h
+                            _scroll_sidebar_cua(pid, win_id, session, direction="up", amount=15, sb_els=sb_els, win_geom=win_geom)
+                            time.sleep(0.18)
+                        continue
+                    break
+
+                _scroll_sidebar_cua(pid, win_id, session, direction="down", amount=10, sb_els=sb_els, win_geom=win_geom)
+                scroll_steps += 1
+                time.sleep(0.2)
+
+            if not is_secondary_win and parent_conv_ident and parent_conv_ident not in deleted_idents:
+                _restore_selected_conversation(pid, win_id, parent_conv_ident, session)
+
+            if failed_rows:
+                return 1, json.dumps(
+                    {
+                        "status": "failed",
+                        "detail": f"deleted {len(deleted_items)}, failed {len(failed_rows)}: {failed_rows[0]}",
+                        "deleted_count": len(deleted_items),
+                        "deleted": deleted_items,
+                    },
+                    ensure_ascii=False,
+                )
+
+            return 0, json.dumps(
+                {
+                    "status": "deleted",
+                    "deleted_count": len(deleted_items),
+                    "deleted": deleted_items,
+                    "detail": f"deleted {len(deleted_items)} conversation(s) matching {prefixes}",
+                },
+                ensure_ascii=False,
+            )
+
+        # Single-target delete mode (--conversation-id or --match-title)
+        cand_conv_ids = _resolve_sidebar_conv_ids_from_db(conv_id) if conv_id else []
+        target_row = _find_sidebar_delete_single_row(sb_els, cand_conv_ids, match_title)
+        if target_row is None:
+            for cid in cand_conv_ids:
+                w_id = f"sidebar.conversation.{cid}" if not cid.startswith("sidebar.conversation.") else cid
+                ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=w_id, max_elements=100)
+                if ok_d and direct_els:
+                    target_row = _find_sidebar_delete_single_row(direct_els, [cid], match_title)
+                    if target_row is not None:
+                        break
+        if target_row is None and match_title:
+            ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=re.escape(match_title[:40]), max_elements=100)
+            if ok_d and direct_els:
+                target_row = _find_sidebar_delete_single_row(direct_els, cand_conv_ids, match_title)
+        if target_row is None:
+            for direction, steps, amount in (("down", 14, 10), ("up", 8, 15)):
+                for _ in range(steps):
+                    _scroll_sidebar_cua(
+                        pid, win_id, session, direction=direction, amount=amount, sb_els=sb_els, win_geom=win_geom
+                    )
+                    time.sleep(0.22)
+                    for cid in cand_conv_ids:
+                        w_id = f"sidebar.conversation.{cid}" if not cid.startswith("sidebar.conversation.") else cid
+                        ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=w_id, max_elements=100)
+                        if ok_d and direct_els:
+                            target_row = _find_sidebar_delete_single_row(direct_els, [cid], match_title)
+                            if target_row is not None:
+                                break
+                    if target_row is not None:
+                        break
+                    ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+                    if not ok_sb:
+                        continue
+                    target_row = _find_sidebar_delete_single_row(sb_els, cand_conv_ids, match_title)
+                    if target_row is not None:
+                        break
+                if target_row is not None:
+                    break
+
+        if target_row is None:
+            return 1, json.dumps(
+                {"status": "failed", "detail": f"sidebar conversation not found for delete target={conv_id or match_title!r}"},
+                ensure_ascii=False,
+            )
+
+        found_ident = _el_ident(target_row)
+        found_cid = found_ident.replace("sidebar.conversation.", "", 1)
+        found_title = _clean_sidebar_label(_el_label(target_row))
+        ok_del, detail = _perform_sidebar_row_delete_cua(
+            pid, win_id, target_row, session, win_geom=win_geom, allow_untagged=allow_untagged
+        )
+        if not is_secondary_win and parent_conv_ident and parent_conv_ident != found_ident:
+            _restore_selected_conversation(pid, win_id, parent_conv_ident, session)
+        if not ok_del:
+            return 1, json.dumps({"status": "failed", "detail": detail}, ensure_ascii=False)
+        return 0, json.dumps(
+            {
+                "status": "deleted",
+                "conversation_id": found_cid,
+                "title": found_title,
+                "deleted_count": 1,
+                "deleted": [{"conversation_id": found_cid, "title": found_title}],
+                "detail": detail,
+            },
+            ensure_ascii=False,
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            cua_call("end_session", {"session": session}, timeout_s=8.0)
+
+
+def run_delete_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
+    _reset_active_trace()
+    jid = job["id"]
+    with queue_lock(root):
+        if not job_file(root, "pending", jid).exists():
+            return {"id": jid, "kind": "delete", "outcome": "gone"}
+        add_history(job, "claimed")
+        move_job(root, job, "pending", "running")
+    target_desc = ",".join(job.get("prefixes") or []) or job.get("conversation_id") or job.get("match_title")
+    log(f"QUEUE delete-claim {jid} target={target_desc!r}")
+
+    begun = False
+    try:
+        if opts.use_guard and guard is not None:
+            guard.cmd_begin(
+                argparse.Namespace(
+                    id=f"queue-{jid}",
+                    title=job["title"],
+                    owner="dispatch-queue",
+                    ttl=180.0,
+                    watch_pid=os.getpid(),
+                    wait_pause=5.0,
+                    ignore_quota=True,
+                )
+            )
+            begun = True
+        started = time.time()
+        try:
+            if opts.executor is not None:
+                rc, out = opts.executor(job, prompt_file(root, jid), opts)
+            else:
+                rc, out = cua_delete_executor(job, opts)
+        except Exception as exc:
+            rc, out = 1, f"delete executor exception: {exc}"
+        elapsed = round(time.time() - started, 1)
+    finally:
+        if begun and guard is not None:
+            with contextlib.suppress(Exception):
+                guard.cmd_end(argparse.Namespace(id=f"queue-{jid}"))
+
+    result = parse_executor_output(out)
+    status = (result or {}).get("status")
+    log(f"QUEUE delete-executor {jid} rc={rc} status={status} elapsed={elapsed}s")
+
+    if status == "deleted":
+        deleted_list = list((result or {}).get("deleted") or [])
+        deleted_count = int((result or {}).get("deleted_count", len(deleted_list)))
+        closed_ids: list[str] = []
+        if job.get("close_tracker", True):
+            for item in deleted_list:
+                cid = str(item.get("conversation_id") or "").strip()
+                ctitle = str(item.get("title") or "").strip()
+                if cid:
+                    ok_c, _ = _close_in_tracker_if_needed(job, cid, ctitle or "[已完成]")
+                    if ok_c:
+                        closed_ids.append(cid)
+        job["finished_at"] = time.time()
+        job["result"] = {
+            "deleted_count": deleted_count,
+            "deleted": deleted_list,
+            "conversation_id": str((result or {}).get("conversation_id") or ""),
+            "tracker_closed_ids": closed_ids,
+            "detail": str((result or {}).get("detail") or ""),
+        }
+        add_history(job, "deleted", f"count={deleted_count}")
+        move_job(root, job, "running", "done")
+        cleanup_sidecars(root, jid)
+        log(f"QUEUE delete-done {jid} deleted_count={deleted_count}")
+        return {"id": jid, "kind": "delete", "outcome": "deleted", "deleted_count": deleted_count}
+
+    err_msg = extract_executor_error(out)
+    detail = str((result or {}).get("detail") or (f"rc={rc}: {err_msg}" if err_msg else f"rc={rc}, unparseable output"))[:300]
+    record_failure_bundle(
+        job,
+        event="delete_failed",
+        reason=detail,
+        elapsed=elapsed,
+        capture_screenshots=(opts.executor is None),
+    )
+    if any(tag in detail for tag in ("refused_protected_mgmt:", "refused_active_task:", "refused_non_terminal:")):
+        with queue_lock(root):
+            job["finished_at"] = time.time()
+            job["last_error"] = detail
+            add_history(job, "failed", detail)
+            move_job(root, job, "running", "failed")
+            cleanup_sidecars(root, jid)
+        log(f"QUEUE delete-refused {jid} detail={detail}")
+        return {"id": jid, "kind": "delete", "outcome": "failed", "detail": detail}
+    to = fail_or_retry(root, job, "running", detail)
+    return {"id": jid, "kind": "delete", "outcome": to}
+
+
 def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
     _reset_active_trace()
-    if job_kind(job) == "rename":
+    kind = job_kind(job)
+    if kind == "rename":
         return run_rename_job(root, job, opts)
+    if kind == "delete":
+        return run_delete_job(root, job, opts)
     jid = job["id"]
     with queue_lock(root):
         if not job_file(root, "pending", jid).exists():
@@ -5085,7 +6197,7 @@ def drain(opts: Options) -> dict[str, Any]:
                     summary["blocked_by"] = dispatch_blocked
                 break
             if opts.min_idle > 0 and probe_idle_seconds() < opts.min_idle:
-                ready = [j for j in ready if j.get("urgent") or job_kind(j) == "rename"]
+                ready = [j for j in ready if j.get("urgent") or job_kind(j) in ("rename", "delete")]
                 if not ready:
                     summary["blocked_by"] = [f"user_active(idle<{opts.min_idle:.0f}s)"]
                     break
@@ -5100,8 +6212,8 @@ def drain(opts: Options) -> dict[str, Any]:
             if outcome.get("outcome") in ("quota", "deferred_user_draft"):
                 if outcome.get("outcome") == "quota":
                     summary["blocked_by"] = ["quota_exhausted"]
-                has_ready_rename = any(job_kind(j) == "rename" for j in list_jobs(root, "pending"))
-                if not has_ready_rename:
+                has_ready_aux = any(job_kind(j) in ("rename", "delete") for j in list_jobs(root, "pending"))
+                if not has_ready_aux:
                     break
     return summary
 
@@ -5282,6 +6394,29 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     rn.add_argument("--force", action="store_true", help="Skip duplicate detection.")
 
+    dl = sub.add_parser("delete", help="Enqueue a pure-background Gemini.app sidebar delete job (4-layer safety firewall, exempt from quota/open_cap).")
+    dl.add_argument("--conversation-id", default="", help="Target sidebar/Robin conversation ID (e.g. c_644a3590ff0941e5).")
+    dl.add_argument("--match-title", default="", help="Exact terminal-tagged sidebar title to delete when conversation-id is unknown.")
+    dl.add_argument(
+        "--prefix",
+        "--match-prefix",
+        dest="prefixes",
+        action="append",
+        help="Batch-delete all sidebar conversations starting with this terminal-tagged prefix (repeatable, e.g. '[已完成][gemini-allow]').",
+    )
+    dl.add_argument("--max-delete", type=int, default=80, help="Maximum conversations to delete in batch mode (default 80).")
+    dl.add_argument("--allow-untagged", action="store_true", help="Allow deleting an untagged conversation ONLY with explicit --conversation-id (never overrides [管理] or [进行中]/[阻塞]).")
+    dl.add_argument("--close-tracker", dest="close_tracker", action="store_true", default=True, help="Close deleted conversations in gemini-task-tracker (default: enabled).")
+    dl.add_argument("--no-close-tracker", dest="close_tracker", action="store_false", help="Do not touch gemini-task-tracker.")
+    dl.add_argument("--summary", default="", help="Optional close summary for gemini-task-tracker.")
+    dl.add_argument("--owner", default="")
+    dl.add_argument("--priority", type=int, default=60, help="Higher runs first (default 60).")
+    dl.add_argument("--urgent", action="store_true", help="Bypass user-idle gate (delete already bypasses idle).")
+    dl.add_argument("--depends-on", action="append", help="Job id that must be done first (repeatable).")
+    dl.add_argument("--dedupe-key", default="")
+    dl.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
+    dl.add_argument("--force", action="store_true", help="Skip duplicate detection.")
+
     l = sub.add_parser("list", help="List queued jobs.")
     l.add_argument("--all", action="store_true", help="Include done/failed.")
 
@@ -5381,6 +6516,7 @@ def cmd_failures(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[int, dict[str, Any]]]] = {
     "add": cmd_add,
     "rename": cmd_rename,
+    "delete": cmd_delete,
     "list": cmd_list,
     "show": cmd_show,
     "cancel": cmd_cancel,

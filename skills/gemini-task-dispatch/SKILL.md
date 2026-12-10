@@ -194,6 +194,18 @@ When driving `cua-driver` directly: wrap with `gemini-dispatch-guard begin --ign
 ~/.local/bin/gemini-task-tracker close --id "c_..." --status "<终态>" --verify-sidebar --summary "<验收结果>"
 ```
 
+**Terminal Conversation Cleanup (`gemini-dispatch-queue delete`)**: To permanently remove archived `[已完成]` / `[已完结]` / `[已废弃]` conversations from `Gemini.app`'s sidebar in pure background (protected by a 4-layer safety firewall: `[管理]` permanent immunity, `[进行中]`/`[待开始]`/`[阻塞]` & `, In progress` active immunity, mandatory terminal-tag prefix gate, and tracker auto-close):
+```bash
+# Batch delete by terminal-tagged project prefix (repeatable --prefix / --match-prefix):
+~/.local/bin/gemini-dispatch-queue delete \
+  --prefix "[已完成][项目]" \
+  --prefix "[已废弃][项目]" \
+  --priority 100 --urgent
+
+# Single conversation delete by Robin/sidebar conversation ID:
+~/.local/bin/gemini-dispatch-queue delete --conversation-id "c_..."
+```
+
 ### Workflow D: Local FIFO Dispatch Queue (Batch / Multi-Task Fan-Out)
 
 When fanning out multiple tasks from either Gemini Desktop or `agy` (or when open tasks hit `--max-open 3` / worktree is busy), enqueue via `~/.local/bin/gemini-dispatch-queue add`.

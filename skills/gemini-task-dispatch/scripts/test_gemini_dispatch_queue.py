@@ -1732,6 +1732,187 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(ok_b, reason_b)
         self.assertTrue(st_b["at_home"])
 
+    def test_bug1_empty_layer101_popup_still_scans_parent_window_menu(self) -> None:
+        home_dir = str(Path.home())
+        home_name = Path(home_dir).name
+        st = {"chip": "Folders", "clicked_home": False}
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                return True, {
+                    "windows": [
+                        {"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True},
+                        {"window_id": 42115, "pid": 123, "layer": 101, "bounds": {"width": 260, "height": 180}, "is_on_screen": True},
+                    ]
+                }, ""
+            if tool == "click" and payload.get("element_token") == "e_home":
+                st["clicked_home"] = True
+                st["chip"] = home_name
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 42115:
+                return True, [], ""
+            if "Add new folder" in query and wid == 1:
+                return True, [{"role": "AXMenuItem", "label": home_name, "element_token": "e_home"}], "menu"
+            return True, [{"role": "AXButton", "label": st["chip"], "enabled": True, "element_token": "e_f"}], st["chip"]
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            ok, reason = q._attach_one_folder_cua(123, 1, home_dir, "s-layer101-fallback")
+        self.assertTrue(ok, reason)
+        self.assertTrue(st["clicked_home"])
+
+    def test_bug2_non_settings_windows_excludes_nonzero_layer_popups(self) -> None:
+        wins = [
+            {"window_id": 100, "pid": 55, "layer": 0, "title": "Gemini", "width": 1200, "is_on_screen": True},
+            {"window_id": 42115, "pid": 55, "layer": 101, "title": "", "width": 260, "is_on_screen": True},
+            {"window_id": 101, "pid": 55, "title": "Gemini", "width": 1000, "is_on_screen": True},
+        ]
+        filtered = q._non_settings_windows(wins, expected_pid=55)
+        self.assertEqual([w["window_id"] for w in filtered], [100, 101])
+
+    def test_bug3_pick_sidebar_scroll_anchor_avoids_off_viewport_tail(self) -> None:
+        sb_els = [
+            {"identifier": "sidebar.conversation.c_1", "element_token": "t1", "_md_xy": (110, 140)},
+            {"identifier": "sidebar.conversation.c_2", "element_token": "t2", "_md_xy": (110, 420)},
+            {"identifier": "sidebar.conversation.c_99", "element_token": "t99", "_md_xy": (110, 2400)},
+        ]
+        win_geom = {"x": 0, "y": 25, "width": 1200, "height": 800}
+        self.assertEqual(q._pick_sidebar_scroll_anchor(sb_els, direction="down", win_geom=win_geom), "t2")
+        self.assertEqual(q._pick_sidebar_scroll_anchor(sb_els, direction="up", win_geom=win_geom), "t1")
+
+    def test_delete_cli_and_4layer_safety_firewall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            q.ensure_dirs(q.queue_root())
+            for bad_prefix in ("[管理] Gemini Allow", "[进行中][gemini-allow]", "[阻塞][gemini-allow]", "[已完成]", "gemini-allow"):
+                rc_bad, res_bad = q.cmd_delete(
+                    q.build_parser().parse_args(["delete", "--prefix", bad_prefix, "--force"])
+                )
+                self.assertEqual(rc_bad, 2, f"expected rc=2 for {bad_prefix!r}: {res_bad}")
+
+            rc_ut, _ = q.cmd_delete(
+                q.build_parser().parse_args(["delete", "--match-title", "Random Chat", "--allow-untagged", "--force"])
+            )
+            self.assertEqual(rc_ut, 2)
+
+            rc_ok, res_ok = q.cmd_delete(
+                q.build_parser().parse_args(
+                    ["delete", "--prefix", "[已完成][gemini-allow]", "--match-prefix", "[已完成] BitDance", "--force"]
+                )
+            )
+            self.assertEqual(rc_ok, 0, res_ok)
+            self.assertEqual(res_ok["kind"], "delete")
+
+        ok_m, err_m = q._check_row_delete_safety(
+            {"identifier": "sidebar.conversation.c_mgmt", "label": "[管理] Gemini Allow"},
+            allow_untagged_single=True,
+        )
+        self.assertFalse(ok_m)
+        self.assertIn("refused_protected_mgmt:", err_m)
+
+        ok_act, err_act = q._check_row_delete_safety(
+            {"identifier": "sidebar.conversation.c_act", "label": "[进行中][gemini-allow]任务A"},
+            allow_untagged_single=True,
+        )
+        self.assertFalse(ok_act)
+        self.assertIn("refused_active_task:", err_act)
+
+        ok_prog, err_prog = q._check_row_delete_safety(
+            {"identifier": "sidebar.conversation.c_prog", "label": "[已完成][gemini-allow]实际仍在跑, In progress"},
+            allow_untagged_single=True,
+        )
+        self.assertFalse(ok_prog)
+        self.assertIn("refused_active_task:", err_prog)
+
+        ok_term, _ = q._check_row_delete_safety(
+            {"identifier": "sidebar.conversation.c_done", "label": "[已完成][gemini-allow]清理测试"},
+            allow_untagged_single=False,
+        )
+        self.assertTrue(ok_term)
+
+    def test_cua_delete_executor_batch_deletes_only_terminal_matches_and_exempt_from_quota(self) -> None:
+        rows = [
+            {"identifier": "sidebar.conversation.c_mgmt", "label": "[管理] Gemini Allow", "element_token": "tok_mgmt", "selected": True},
+            {"identifier": "sidebar.conversation.c_act", "label": "[进行中][gemini-allow]保持存活", "element_token": "tok_act"},
+            {"identifier": "sidebar.conversation.c_done1", "label": "[已完成][gemini-allow]旧任务一", "element_token": "tok_d1"},
+            {"identifier": "sidebar.conversation.c_obs1", "label": "[已废弃][gemini-allow]旧任务二", "element_token": "tok_d2"},
+            {"identifier": "sidebar.conversation.c_other", "label": "[已完成][BitDance]其他项目", "element_token": "tok_other"},
+        ]
+        state = {"menu_for": "", "pending_confirm_for": ""}
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True, "bounds": {"x": 0, "y": 0, "width": 1200, "height": 800}}]}, ""
+            if tool in ("click", "right_click"):
+                tok = payload.get("element_token")
+                if payload.get("button") == "right" or tool == "right_click":
+                    hit = next((r for r in rows if r["element_token"] == tok), None)
+                    if hit:
+                        state["menu_for"] = hit["identifier"]
+                    return True, {"effect": "applied"}, ""
+                if tok == "tok_menu_del" and state["menu_for"]:
+                    state["pending_confirm_for"] = state["menu_for"]
+                    state["menu_for"] = ""
+                    return True, {"effect": "applied"}, ""
+                if tok == "tok_confirm_del" and state["pending_confirm_for"]:
+                    cid = state["pending_confirm_for"]
+                    rows[:] = [r for r in rows if r["identifier"] != cid]
+                    state["pending_confirm_for"] = ""
+                    return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if "Delete|删除|AXMenu" in query and state["menu_for"]:
+                return True, [{"role": "AXMenuItem", "label": "Delete", "element_token": "tok_menu_del"}], "Delete"
+            if "action-button-1" in query and state["pending_confirm_for"]:
+                return True, [
+                    {"role": "AXButton", "identifier": "action-button-2", "label": "Cancel", "element_token": "tok_cancel"},
+                    {"role": "AXButton", "identifier": "action-button-1", "label": "Delete", "element_token": "tok_confirm_del"},
+                ], "Confirm"
+            if query.startswith("sidebar.conversation.c_"):
+                matched = [dict(r) for r in rows if r["identifier"] == query]
+                return True, matched, ""
+            if "sidebar.conversation." in query or "_composer_query" in query or "chat_input_text_field" in query:
+                return True, [dict(r) for r in rows], "sidebar"
+            return True, [dict(r) for r in rows], ""
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            q.ensure_dirs(q.queue_root())
+            rc_add, res_add = q.cmd_delete(
+                q.build_parser().parse_args(
+                    ["delete", "--prefix", "[已完成][gemini-allow]", "--prefix", "[已废弃][gemini-allow]", "--force"]
+                )
+            )
+            self.assertEqual(rc_add, 0)
+            jid = res_add["id"]
+
+            # Simulate quota exhausted & max_open reached — delete must STILL drain!
+            q.mark_quota("quota reached", "tomorrow")
+            with mock.patch.object(q, "probe_gemini_running", return_value=True), \
+                 mock.patch.object(q, "probe_screen_locked", return_value=False), \
+                 mock.patch.object(q, "probe_gemini_pids", return_value={123}), \
+                 mock.patch.object(q, "open_task_worktrees", return_value=(3, set())), \
+                 mock.patch.object(q, "probe_idle_seconds", return_value=0.1), \
+                 mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+                 mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+                 mock.patch.object(q.time, "sleep"):
+                summary = q.drain(q.Options(max_open=3, min_idle=10.0, use_guard=False))
+
+            self.assertEqual(len(summary["processed"]), 1)
+            self.assertEqual(summary["processed"][0]["outcome"], "deleted")
+            self.assertEqual(summary["processed"][0]["deleted_count"], 2)
+            remaining_ids = [r["identifier"] for r in rows]
+            self.assertEqual(
+                remaining_ids,
+                ["sidebar.conversation.c_mgmt", "sidebar.conversation.c_act", "sidebar.conversation.c_other"],
+            )
+            _, shown = q.cmd_show(argparse.Namespace(id=jid))
+            self.assertEqual(shown["state"], "done")
+            self.assertEqual(shown["job"]["result"]["deleted_count"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
