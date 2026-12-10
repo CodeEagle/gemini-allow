@@ -46,8 +46,10 @@ let home = ProcessInfo.processInfo.environment["HOME"].flatMap { $0.isEmpty ? ni
 let stopPath = home + "/.gemini-allow.STOP"
 let autoStopPath = home + "/.gemini-allow.NOAUTO"
 let restartStatePath = home + "/.gemini-allow.restart-state.json"
-let dispatchQueueRunningDir = home + "/.local/state/gemini-dispatch/dispatch-queue/running"
+let dispatchStateDir = home + "/.local/state/gemini-dispatch"
+let dispatchQueueRunningDir = dispatchStateDir + "/dispatch-queue/running"
 let logPath = home + "/Library/Logs/gemini-allow.log"
+let mirrorLogPath = dispatchStateDir + "/gemini-allow.log"
 let waitMarkerPath = "/tmp/gemini-allow.wait"
 let promptMarkerPath = "/tmp/gemini-allow.prompted"
 let dumpTriggerPath = "/tmp/gemini-allow.dump"
@@ -253,13 +255,28 @@ let denyWords = [
 ]
 
 let fmt = ISO8601DateFormatter()
-func rotateLogIfNeeded() {
-    guard let attrs = try? FileManager.default.attributesOfItem(atPath: logPath),
+func rotateFileIfNeeded(_ path: String, maxBytes: Int64) {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
           let size = attrs[.size] as? NSNumber,
-          size.int64Value > 5_000_000 else { return }
-    let backupPath = logPath + ".1"
+          size.int64Value > maxBytes else { return }
+    let backupPath = path + ".1"
     try? FileManager.default.removeItem(atPath: backupPath)
-    try? FileManager.default.moveItem(atPath: logPath, toPath: backupPath)
+    try? FileManager.default.moveItem(atPath: path, toPath: backupPath)
+}
+
+func rotateLogIfNeeded() {
+    rotateFileIfNeeded(logPath, maxBytes: 5_000_000)
+    rotateFileIfNeeded(mirrorLogPath, maxBytes: 2_000_000)
+}
+
+func appendLogData(_ d: Data, to path: String) {
+    if FileManager.default.fileExists(atPath: path), let fh = FileHandle(forWritingAtPath: path) {
+        fh.seekToEndOfFile()
+        fh.write(d)
+        fh.closeFile()
+    } else {
+        try? d.write(to: URL(fileURLWithPath: path))
+    }
 }
 
 func log(_ msg: String) {
@@ -267,12 +284,9 @@ func log(_ msg: String) {
     print(line, terminator: "")
     fflush(stdout)
     guard let d = line.data(using: .utf8) else { return }
-    if FileManager.default.fileExists(atPath: logPath), let fh = FileHandle(forWritingAtPath: logPath) {
-        fh.seekToEndOfFile()
-        fh.write(d)
-        fh.closeFile()
-    } else {
-        try? d.write(to: URL(fileURLWithPath: logPath))
+    appendLogData(d, to: logPath)
+    if FileManager.default.fileExists(atPath: dispatchStateDir) {
+        appendLogData(d, to: mirrorLogPath)
     }
 }
 
@@ -610,6 +624,8 @@ struct WindowScan {
     var remoteReconnectSessions: [(AXUIElement, String, String, CGPoint)] = []
     var inProgressConvIds: Set<String> = []
     var sidebarTitleMap: [String: String] = [:]
+    var selectedSidebarId: String? = nil
+    var selectedSidebarTitle: String = ""
     var visited: Int = 0
     var usedVisibleRows: Bool = false
     var timedOut: Bool = false
@@ -642,10 +658,17 @@ struct ConversationWatermark: Equatable {
     let latestIsUserTurn: Bool
     let latestByteSize: Int
     let latestCreatedTime: Double
+    let latestShortUserTurnIdx: Int?
+    let latestShortUserByteSize: Int
 
     var token: String {
         let updDeci = Int((lastUpdatedTime * 10.0).rounded())
         return "\(maxMsgIdx)|\(updDeci)|\(latestIsUserTurn ? 1 : 0)|\(latestByteSize)"
+    }
+
+    var reconnectToken: String? {
+        guard let sIdx = latestShortUserTurnIdx else { return nil }
+        return "short:\(sIdx)"
     }
 }
 
@@ -655,6 +678,7 @@ final class ChatStoreMetaObserver {
     private let refreshIntervalSec: TimeInterval
     private var hasSeededInitial = false
     private var lastSeenRemoteSyncMsgIdx: [String: Int] = [:]
+    private var lastTriggeredShortUserIdxBySidebarId: [String: Int] = [:]
 
     var robinToSidebarId: [String: String] = [:]
     var remoteSyncedSidebarIds: Set<String> = []
@@ -665,7 +689,7 @@ final class ChatStoreMetaObserver {
     var remoteActivityConvIds: Set<String> = []
     var remoteUserShortTurnConvIds: Set<String> = []
 
-    init(cacheBase: String = home + "/Library/Caches/com.google.GeminiMacOS/Gemini", refreshIntervalSec: TimeInterval = 4.0) {
+    init(cacheBase: String = home + "/Library/Caches/com.google.GeminiMacOS/Gemini", refreshIntervalSec: TimeInterval = 2.0) {
         self.geminiCacheBase = cacheBase
         self.refreshIntervalSec = refreshIntervalSec
     }
@@ -686,13 +710,18 @@ final class ChatStoreMetaObserver {
         return watermarksBySidebarId[sidebarId]?.token
     }
 
+    func reconnectWatermarkToken(for sidebarId: String) -> String? {
+        return watermarksBySidebarId[sidebarId]?.reconnectToken
+    }
+
     func shouldInspectForReconnect(sidebarId: String, hasUnreadBadge: Bool, lastInspectedWatermark: String?) -> Bool {
         if let wm = watermarksBySidebarId[sidebarId] {
             let bootMax = bootMaxMsgIdxBySidebarId[sidebarId] ?? Int.min
             guard wm.maxMsgIdx > bootMax else { return false }
-            guard wm.latestIsUserTurn else { return false }
-            guard wm.latestByteSize == 0 || wm.latestByteSize <= 512 else { return false }
-            return wm.token != lastInspectedWatermark
+            guard let shortIdx = wm.latestShortUserTurnIdx, shortIdx > bootMax else { return false }
+            guard wm.latestShortUserByteSize == 0 || wm.latestShortUserByteSize <= 512 else { return false }
+            let rTok = "short:\(shortIdx)"
+            return rTok != lastInspectedWatermark
         }
         if hasUnreadBadge {
             return lastInspectedWatermark != "badge_unmapped"
@@ -826,6 +855,7 @@ final class ChatStoreMetaObserver {
 
                     let latest = rows[0]
                     let maxIdx = rows.map(\.idx).max() ?? latest.idx
+                    let latestShortUser = rows.first(where: { $0.isUser == 1 && (!hasByteSizeCol || $0.bytes <= 512) })
                     let wm = ConversationWatermark(
                         chatUuid: chat.uuid,
                         robinId: chat.robinId,
@@ -833,28 +863,39 @@ final class ChatStoreMetaObserver {
                         maxMsgIdx: maxIdx,
                         latestIsUserTurn: latest.isUser == 1,
                         latestByteSize: latest.bytes,
-                        latestCreatedTime: latest.t
+                        latestCreatedTime: latest.t,
+                        latestShortUserTurnIdx: latestShortUser?.idx,
+                        latestShortUserByteSize: latestShortUser?.bytes ?? 0
                     )
 
                     var advancedAny = false
+                    var firedShortTurnIdx: Int? = nil
                     for sid in sidebarIds {
                         watermarksBySidebarId[sid] = wm
                         let prevMaxIdx = latestMsgIdxBySidebarId[sid]
                         if !hasSeededInitial || seedOnly {
                             bootMaxMsgIdxBySidebarId[sid] = max(bootMaxMsgIdxBySidebarId[sid] ?? Int.min, maxIdx)
                             latestMsgIdxBySidebarId[sid] = max(prevMaxIdx ?? Int.min, maxIdx)
-                        } else if prevMaxIdx == nil || maxIdx > prevMaxIdx! {
-                            latestMsgIdxBySidebarId[sid] = maxIdx
-                            remoteActivityConvIds.insert(sid)
-                            advancedAny = true
-                            if wm.latestIsUserTurn && (!hasByteSizeCol || wm.latestByteSize <= 512) {
+                            lastTriggeredShortUserIdxBySidebarId[sid] = max(lastTriggeredShortUserIdxBySidebarId[sid] ?? Int.min, maxIdx)
+                        } else {
+                            let bootMax = bootMaxMsgIdxBySidebarId[sid] ?? Int.min
+                            if prevMaxIdx == nil || maxIdx > prevMaxIdx! {
+                                latestMsgIdxBySidebarId[sid] = maxIdx
+                                remoteActivityConvIds.insert(sid)
+                                advancedAny = true
+                            }
+                            let prevShort = lastTriggeredShortUserIdxBySidebarId[sid] ?? bootMax
+                            if let sRow = latestShortUser, sRow.idx > prevShort && sRow.idx > bootMax {
+                                lastTriggeredShortUserIdxBySidebarId[sid] = sRow.idx
                                 remoteUserShortTurnConvIds.insert(sid)
+                                firedShortTurnIdx = sRow.idx
                             }
                         }
                     }
-                    if advancedAny {
+                    if advancedAny || firedShortTurnIdx != nil {
                         let logSid = sidebarIds.last ?? sidebarIds[0]
-                        log("META_EVENT remoteActivity [\(logSid)] idx=\(maxIdx) userTurn=\(wm.latestIsUserTurn ? 1 : 0) bytes=\(wm.latestByteSize)")
+                        let sInfo = firedShortTurnIdx.map { " shortUserIdx=\($0)" } ?? ""
+                        log("META_EVENT remoteActivity [\(logSid)] idx=\(maxIdx) userTurn=\(wm.latestIsUserTurn ? 1 : 0) bytes=\(wm.latestByteSize)\(sInfo)")
                     }
 
                     guard rows.count >= 2 else { continue }
@@ -1286,6 +1327,8 @@ func matchStructuralError(_ txt: String, isRemoteSynced: Bool) -> (reason: Strin
 func scanWindow(
     _ root: AXUIElement,
     collectFlags: Bool,
+    collectSelectionOnly: Bool = false,
+    priorityConvIds: Set<String> = [],
     watchedPrevInProgress: Set<String> = [],
     isRemoteSynced: Bool = false,
     maxNodes: Int = 1800,
@@ -1719,10 +1762,11 @@ func scanWindow(
         return result
     }
 
-    if collectFlags && result.allowButtons.isEmpty {
-        let flagDeadline = Date().addingTimeInterval(0.8)
+    if (collectFlags || collectSelectionOnly) && result.allowButtons.isEmpty {
+        let flagDeadline = Date().addingTimeInterval(collectSelectionOnly ? 0.25 : 0.8)
         var flagConsecutiveTimeouts = 0
         var seenConvKeys: Set<String> = []
+        var seenConvIdents: Set<String> = []
         var sidebarConvsSeen = 0
 
         if outlines.isEmpty {
@@ -1769,7 +1813,7 @@ func scanWindow(
             findOutline(root, 0)
         }
 
-        func scanRow(_ el: AXUIElement, _ depth: Int) {
+        func scanRow(_ el: AXUIElement, _ depth: Int, rowSelected: Bool = false, onlyPriorityIds: Set<String>? = nil) {
             if depth > 12 { return }
             if flagConsecutiveTimeouts >= 3 || Date() >= flagDeadline {
                 result.timedOut = true
@@ -1784,13 +1828,32 @@ func scanWindow(
                 return
             }
             flagConsecutiveTimeouts = 0
+            let isSelectedHere = rowSelected || ((attr(el, "AXSelected") as? Bool) == true)
 
             if role == "AXButton" {
+                if let filterIds = onlyPriorityIds, !filterIds.contains(ident) {
+                    return
+                }
                 let (title, desc) = copyTitleAndDesc(el)
                 let name = title.isEmpty ? desc : title
                 guard !name.isEmpty else { return }
                 let dedupKey = ident.isEmpty ? name : ident
                 guard !seenConvKeys.contains(dedupKey) else { return }
+
+                if ident.hasPrefix("sidebar.conversation.") {
+                    seenConvIdents.insert(ident)
+                    let titleKey = normalizeSessionKey(name)
+                    if !titleKey.isEmpty {
+                        result.sidebarTitleMap[titleKey] = ident
+                    }
+                    if isSelectedHere && result.selectedSidebarId == nil {
+                        result.selectedSidebarId = ident
+                        result.selectedSidebarTitle = titleKey
+                    }
+                }
+                if collectSelectionOnly && !collectFlags {
+                    return
+                }
 
                 if limitResumeEnabled, ident.hasPrefix("sidebar.conversation."), isLimitResumeAllowedTitle(name),
                    let rf = copyFrame(el), rf.width > 0, rf.height > 0 {
@@ -1811,18 +1874,16 @@ func scanWindow(
                 }
 
                 if (autoContinueEnabled || autoTagContinueEnabled || remoteReconnectEnabled || remoteRestartEnabled) && ident.hasPrefix("sidebar.conversation.") {
-                    let titleKey = normalizeSessionKey(name)
-                    if !titleKey.isEmpty {
-                        result.sidebarTitleMap[titleKey] = ident
-                    }
                     if isSidebarInProgress(name) {
                         result.inProgressConvIds.insert(ident)
                         return
                     }
                     if ((remoteReconnectEnabled && isRemoteReconnectAllowedTitle(name))
-                        || (remoteRestartEnabled && isRemoteRestartAllowedTitle(name))),
-                       let frame = copyFrame(el), frame.width > 0, frame.height > 0 {
-                        result.remoteReconnectSessions.append((el, ident, name, frame.origin))
+                        || (remoteRestartEnabled && isRemoteRestartAllowedTitle(name))) {
+                        let pt = copyFrame(el)?.origin ?? .zero
+                        if onlyPriorityIds != nil || (copyFrame(el).map { $0.width > 0 && $0.height > 0 } ?? false) {
+                            result.remoteReconnectSessions.append((el, ident, name, pt))
+                        }
                     }
                     if isAutoTagAllowedTitle(name),
                        let frame = copyFrame(el), frame.width > 0, frame.height > 0 {
@@ -1861,7 +1922,7 @@ func scanWindow(
             guard let kids = kidsVal as? [AXUIElement] else { return }
             for k in kids.prefix(2500) {
                 if flagConsecutiveTimeouts >= 3 || Date() >= flagDeadline { break }
-                scanRow(k, depth + 1)
+                scanRow(k, depth + 1, rowSelected: isSelectedHere, onlyPriorityIds: onlyPriorityIds)
             }
         }
 
@@ -1870,11 +1931,30 @@ func scanWindow(
                 result.timedOut = true
                 break
             }
+            if let selectedRows = attr(outline, "AXSelectedRows") as? [AXUIElement], !selectedRows.isEmpty {
+                for sRow in selectedRows {
+                    if flagConsecutiveTimeouts >= 3 || Date() >= flagDeadline { break }
+                    scanRow(sRow, 0, rowSelected: true)
+                }
+            }
+            if collectSelectionOnly && !collectFlags && result.selectedSidebarId != nil {
+                break
+            }
             if let visibleRows = attr(outline, "AXVisibleRows") as? [AXUIElement], !visibleRows.isEmpty {
                 result.usedVisibleRows = true
                 for row in visibleRows {
                     if flagConsecutiveTimeouts >= 3 || Date() >= flagDeadline { break }
                     scanRow(row, 0)
+                }
+                if collectFlags {
+                    let missingPriority = priorityConvIds.subtracting(seenConvIdents)
+                    if !missingPriority.isEmpty, let allKids = attr(outline, "AXChildren") as? [AXUIElement] {
+                        for k in allKids.prefix(400) {
+                            if flagConsecutiveTimeouts >= 3 || Date() >= flagDeadline { break }
+                            scanRow(k, 0, onlyPriorityIds: missingPriority)
+                            if priorityConvIds.subtracting(seenConvIdents).isEmpty { break }
+                        }
+                    }
                 }
             } else {
                 let outlineBounds = copyFrame(outline)
@@ -2172,14 +2252,15 @@ func tryAutoContinue(window: AXUIElement, scan: WindowScan, pid: Int32, sessionK
     }
 
     let liveWinTitle = str(window, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+    let isGenericWinTitle = liveWinTitle.isEmpty || liveWinTitle.caseInsensitiveCompare("Gemini") == .orderedSame
     let titleAllowed: Bool
     switch mode {
     case .error:
-        titleAllowed = isAutoContinueAllowedTitle(sessionKey) && (liveWinTitle.isEmpty || isAutoContinueAllowedTitle(liveWinTitle))
+        titleAllowed = isAutoContinueAllowedTitle(sessionKey) && (isGenericWinTitle || isAutoContinueAllowedTitle(liveWinTitle))
     case .limitResume:
-        titleAllowed = isLimitResumeAllowedTitle(sessionKey) && (liveWinTitle.isEmpty || isLimitResumeAllowedTitle(liveWinTitle))
+        titleAllowed = isLimitResumeAllowedTitle(sessionKey) && (isGenericWinTitle || isLimitResumeAllowedTitle(liveWinTitle))
     case .autoTag:
-        titleAllowed = isAutoTagAllowedTitle(sessionKey) && (liveWinTitle.isEmpty || isAutoTagAllowedTitle(liveWinTitle))
+        titleAllowed = isAutoTagAllowedTitle(sessionKey) && (isGenericWinTitle || isAutoTagAllowedTitle(liveWinTitle))
     }
     guard titleAllowed else { return false }
 
@@ -2343,16 +2424,18 @@ func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessi
           !diagTailer.quotaMonitor.limited else { return false }
 
     let liveWinTitle = str(window, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+    let isGenericAppWinTitle = liveWinTitle.caseInsensitiveCompare("Gemini") == .orderedSame
     guard isRemoteReconnectAllowedTitle(sessionKey),
-          (liveWinTitle.isEmpty || isRemoteReconnectAllowedTitle(liveWinTitle)) else { return false }
+          (liveWinTitle.isEmpty || isGenericAppWinTitle || isRemoteReconnectAllowedTitle(liveWinTitle)) else { return false }
 
     let normalizedUserText = scan.latestUserText.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !normalizedUserText.isEmpty else { return false }
 
-    let resolvedSid = sidebarId ?? metaObserver.titleKeyToSidebarId[sessionKey]
+    let resolvedSid = sidebarId ?? scan.selectedSidebarId ?? metaObserver.titleKeyToSidebarId[sessionKey]
     let knownMsgIdx = resolvedSid.flatMap { metaObserver.latestMsgIdxBySidebarId[$0] } ?? -1
+    let shortMsgIdx = resolvedSid.flatMap { metaObserver.watermarksBySidebarId[$0]?.latestShortUserTurnIdx } ?? knownMsgIdx
     let bootMaxIdx = resolvedSid.flatMap { metaObserver.bootMaxMsgIdxBySidebarId[$0] }
-    let sig = "\(scan.latestUserIdent)|\(normalizedUserText)|\(knownMsgIdx)"
+    let sig = "\(scan.latestUserIdent)|\(normalizedUserText)|\(shortMsgIdx)"
 
     // 无 store 映射时，记录进程启动后首次看到的用户消息文本作为基线，避免重启回放历史消息
     let isFirstUnmappedSight = (bootMaxIdx == nil && knownMsgIdx == -1 && seenBootReconnectBaseline[sessionKey] == nil)
@@ -2365,8 +2448,8 @@ func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessi
         seenBootReconnectBaseline[sessionKey] = normalizedUserText
     }
 
-    // 启动历史基线保护：若该会话在启动前已有历史消息且尚未产生新消息，记录基线不触发
-    if let bootIdx = bootMaxIdx, knownMsgIdx <= bootIdx {
+    // 启动历史基线保护：若该会话在启动前已有历史消息且尚未产生新的短用户回合，记录基线不触发
+    if let bootIdx = bootMaxIdx, shortMsgIdx <= bootIdx {
         if lastHandledReconnectSig[sessionKey] != sig {
             lastHandledReconnectSig[sessionKey] = sig
         }
@@ -2626,16 +2709,18 @@ func tryRemoteRestart(window: AXUIElement, scan: WindowScan, pid: Int32, session
           scan.allowButtons.isEmpty else { return false }
 
     let liveWinTitle = str(window, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+    let isGenericWinTitle = liveWinTitle.isEmpty || liveWinTitle.caseInsensitiveCompare("Gemini") == .orderedSame
     guard isRemoteRestartAllowedTitle(sessionKey),
-          (liveWinTitle.isEmpty || isRemoteRestartAllowedTitle(liveWinTitle)) else { return false }
+          (isGenericWinTitle || isRemoteRestartAllowedTitle(liveWinTitle)) else { return false }
 
     let normalizedUserText = scan.latestUserText.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !normalizedUserText.isEmpty else { return false }
 
-    let resolvedSid = sidebarId ?? metaObserver.titleKeyToSidebarId[sessionKey]
+    let resolvedSid = sidebarId ?? scan.selectedSidebarId ?? metaObserver.titleKeyToSidebarId[sessionKey]
     let knownMsgIdx = resolvedSid.flatMap { metaObserver.latestMsgIdxBySidebarId[$0] } ?? -1
+    let shortMsgIdx = resolvedSid.flatMap { metaObserver.watermarksBySidebarId[$0]?.latestShortUserTurnIdx } ?? knownMsgIdx
     let bootMaxIdx = resolvedSid.flatMap { metaObserver.bootMaxMsgIdxBySidebarId[$0] }
-    let sig = "\(scan.latestUserIdent)|\(normalizedUserText)|\(knownMsgIdx)"
+    let sig = "\(scan.latestUserIdent)|\(normalizedUserText)|\(shortMsgIdx)"
 
     let isFirstUnmappedSight = (bootMaxIdx == nil && knownMsgIdx == -1 && seenBootRestartBaseline[sessionKey] == nil)
     if isFirstUnmappedSight {
@@ -2646,7 +2731,7 @@ func tryRemoteRestart(window: AXUIElement, scan: WindowScan, pid: Int32, session
         seenBootRestartBaseline[sessionKey] = normalizedUserText
     }
 
-    if let bootIdx = bootMaxIdx, knownMsgIdx <= bootIdx {
+    if let bootIdx = bootMaxIdx, shortMsgIdx <= bootIdx {
         return false
     }
 
@@ -3011,19 +3096,33 @@ func runEventsSelfTest() -> Bool {
     let shortHits = obs.takeRemoteUserShortTurnConvIds()
     check(shortHits.contains(robinSid) && shortHits.contains(uuidSid), "E9 短用户回合同时命中 robinSid 与 uuidSid")
     check(obs.shouldInspectForReconnect(sidebarId: robinSid, hasUnreadBadge: false, lastInspectedWatermark: nil), "E10 水位线未巡检时允许精确跳转一次")
-    let wm5 = obs.watermarkToken(for: robinSid)
-    check(wm5 != nil, "E11 水位线 token 非空")
+    let wm5 = obs.reconnectWatermarkToken(for: robinSid)
+    check(wm5 == "short:5", "E11 重连水位线 token 为 short:5")
     check(!obs.shouldInspectForReconnect(sidebarId: robinSid, hasUnreadBadge: true, lastInspectedWatermark: wm5), "E12 同一水位线巡检后彻底静默不重复切屏")
 
     // 5. 再次发送下一条新短指令（idx=6）：水位线推进后重新放行一次
     execSql("UPDATE ZCHATINFOSTOREDMODEL SET ZLASTUPDATEDTIME = 180.0 WHERE ZCHATUUID = 'uuid-any-1';")
     execSql("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('uuid-any-1', 6, 1, 180.0, 18);")
     _ = obs.refreshIfNeeded(now: t0.addingTimeInterval(20))
+    _ = obs.takeRemoteUserShortTurnConvIds()
     check(obs.shouldInspectForReconnect(sidebarId: robinSid, hasUnreadBadge: false, lastInspectedWatermark: wm5), "E13 水位线推进(idx=6)后再次精确放行")
+    let wm6 = obs.reconnectWatermarkToken(for: robinSid)
 
-    // 6. 默认配置校验：零盲扫 + 任意对话重连 + 专用副窗口
-    check(isRemoteReconnectAllowedTitle("任意未加标签的普通对话", prefixes: ["*"]), "E14 任意普通对话支持重新上线")
-    check(isRemoteReconnectAllowedTitle("[进行中][BitDance]子任务对话", prefixes: ["*"]), "E15 子任务对话支持重新上线")
+    // 6. 关键真实场景回归：用户发「重新上线」(idx=7, isUser=1, 12B) 后云端立即秒回助手消息 (idx=8, isUser=0, 220B)，
+    //    SQLite 轮询时最新行已是助手消息 (isUser=0)，仍必须准确识别 idx=7 短用户回合并保持待重连直到巡检完成！
+    execSql("UPDATE ZCHATINFOSTOREDMODEL SET ZLASTUPDATEDTIME = 210.0 WHERE ZCHATUUID = 'uuid-any-1';")
+    execSql("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('uuid-any-1', 7, 1, 209.0, 12);")
+    execSql("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('uuid-any-1', 8, 0, 210.0, 220);")
+    _ = obs.refreshIfNeeded(now: t0.addingTimeInterval(25))
+    let fastReplyHits = obs.takeRemoteUserShortTurnConvIds()
+    check(fastReplyHits.contains(robinSid), "E14 助手秒回覆盖最新行后仍能捕获 idx=7 短用户重连事件")
+    check(obs.shouldInspectForReconnect(sidebarId: robinSid, hasUnreadBadge: true, lastInspectedWatermark: wm6), "E15 助手秒回后重连水位线(short:7)仍保持可巡检")
+    let wm7 = obs.reconnectWatermarkToken(for: robinSid)
+    check(!obs.shouldInspectForReconnect(sidebarId: robinSid, hasUnreadBadge: true, lastInspectedWatermark: wm7), "E16 标记 short:7 已巡检后不再重复触发")
+
+    // 7. 默认配置校验：零盲扫 + 任意对话重连 + 专用副窗口
+    check(isRemoteReconnectAllowedTitle("任意未加标签的普通对话", prefixes: ["*"]), "E17 任意普通对话支持重新上线")
+    check(isRemoteReconnectAllowedTitle("[进行中][BitDance]子任务对话", prefixes: ["*"]), "E18 子任务对话支持重新上线")
 
     sqlite3_close(handle)
     if failures.isEmpty {
@@ -3428,11 +3527,17 @@ func rescanAfterSwitch(
         Thread.sleep(forTimeInterval: min(TimeInterval(delayMs) / 1000.0, remaining))
         if Date() >= deadline { break }
 
-        let winsNow = (attr(ax, "AXWindows") as? [AXUIElement]).flatMap { $0.isEmpty ? nil : $0 } ?? [fallbackWindow]
-        for nw in winsNow {
+        var candidateWins: [AXUIElement] = [fallbackWindow]
+        if let winsNow = attr(ax, "AXWindows") as? [AXUIElement] {
+            for cand in winsNow where !CFEqual(cand, fallbackWindow) {
+                candidateWins.append(cand)
+            }
+        }
+        for (winIdx, nw) in candidateWins.enumerated() {
             let budget = min(1.5, max(0.35, deadline.timeIntervalSinceNow))
-            var rescan = scanWindow(nw, collectFlags: false, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: budget, stopOnFirstAllow: true)
+            var rescan = scanWindow(nw, collectFlags: false, collectSelectionOnly: true, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: budget, stopOnFirstAllow: true)
             if rescan.isSettingsWindow { continue }
+            if winIdx > 0 && lastWin != nil { break }
 
             if rescan.allowButtons.isEmpty && rescan.errorReason == nil && !rescan.isStreaming && !didAutoScroll,
                let sb = rescan.scrollToBottomButton {
@@ -3441,13 +3546,18 @@ func rescanAfterSwitch(
                 log("  SCROLL_BOTTOM[\(tag)] -> \(sErr == .success ? "ok" : "err(\(sErr.rawValue))")")
                 Thread.sleep(forTimeInterval: 0.65)
                 let postBudget = min(1.5, max(0.35, deadline.timeIntervalSinceNow))
-                rescan = scanWindow(nw, collectFlags: false, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: postBudget, stopOnFirstAllow: true)
+                rescan = scanWindow(nw, collectFlags: false, collectSelectionOnly: true, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: postBudget, stopOnFirstAllow: true)
             }
 
-            lastScan = rescan
-            lastWin = nw
+            if rescan.visited > 2 {
+                lastScan = rescan
+                lastWin = nw
+            }
             if pressButtons(rescan.allowButtons, pid: pid, tag: tag) {
                 return (nw, rescan, true)
+            }
+            if winIdx == 0 && rescan.visited > 2 {
+                break
             }
         }
 
@@ -3555,24 +3665,27 @@ while true {
             for (chatWinIdx, w) in chatWins.enumerated() {
                 let isPrimaryProtectedWin = hasDedicatedSecondaryWin && (chatWinIdx == 0)
                 let winTitlePre = normalizeSessionKey(str(w, "AXTitle"))
-                let curSidPre = winTitlePre.isEmpty ? nil : metaObserver.titleKeyToSidebarId[winTitlePre]
+                let isGenericPre = winTitlePre.isEmpty || winTitlePre.caseInsensitiveCompare("Gemini") == .orderedSame
+                let curSidPre = isGenericPre ? nil : metaObserver.titleKeyToSidebarId[winTitlePre]
                 let isCurRemote = curSidPre.map { metaObserver.remoteSyncedSidebarIds.contains($0) } ?? false
                 let periodicTextScan = (ticks % 5 == 0)
-                    && ((autoContinueEnabled && isAutoContinueAllowedTitle(winTitlePre))
+                    && (isGenericPre
+                        || (autoContinueEnabled && isAutoContinueAllowedTitle(winTitlePre))
                         || (limitResumeEnabled && isLimitResumeAllowedTitle(winTitlePre))
                         || (isAutoTagRuntimeEnabled() && isAutoTagAllowedTitle(winTitlePre))
                         || (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(winTitlePre))
                         || (remoteRestartEnabled && isRemoteRestartAllowedTitle(winTitlePre)))
-                let resumeTextScan = limitResumeEnabled && limitResumePending && isLimitResumeAllowedTitle(winTitlePre)
-                let reconnectActivityNow = ((remoteReconnectEnabled && isRemoteReconnectAllowedTitle(winTitlePre))
-                        || (remoteRestartEnabled && isRemoteRestartAllowedTitle(winTitlePre)))
-                    && (curSidPre.map { pendingRemoteReconnectConvIds.contains($0) } ?? false)
+                let resumeTextScan = limitResumeEnabled && limitResumePending && (isGenericPre || isLimitResumeAllowedTitle(winTitlePre))
+                let reconnectActivityNow = (remoteReconnectEnabled || remoteRestartEnabled)
+                    && (!pendingRemoteReconnectConvIds.isEmpty && (isGenericPre || (curSidPre.map { pendingRemoteReconnectConvIds.contains($0) } ?? false)))
                 let pendingRestartReplyNow = (remoteRestartState.pendingReply != nil)
                 let checkCurrentErrorText = periodicTextScan || resumeTextScan || reconnectActivityNow || pendingRestartReplyNow
                 let tScan0 = Date()
                 let scan = scanWindow(
                     w,
                     collectFlags: !isPrimaryProtectedWin,
+                    collectSelectionOnly: isPrimaryProtectedWin,
+                    priorityConvIds: pendingRemoteReconnectConvIds,
                     watchedPrevInProgress: pendingIdleWatchConvIds,
                     isRemoteSynced: isCurRemote,
                     checkErrorText: checkCurrentErrorText
@@ -3617,9 +3730,12 @@ while true {
                 }
 
                 let winTitle = str(w, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
-                let normTitle = normalizeSessionKey(winTitle)
+                let rawNormTitle = normalizeSessionKey(winTitle)
+                let normTitle = (rawNormTitle.isEmpty || rawNormTitle.caseInsensitiveCompare("Gemini") == .orderedSame)
+                    ? scan.selectedSidebarTitle
+                    : rawNormTitle
                 let curKey = normTitle.isEmpty ? "window:\(pid)" : normTitle
-                let curSid = normTitle.isEmpty ? nil : metaObserver.titleKeyToSidebarId[normTitle]
+                let curSid = scan.selectedSidebarId ?? (normTitle.isEmpty ? nil : metaObserver.titleKeyToSidebarId[normTitle])
 
                 // 0.5) 若存在重启后的待发送回报消息，优先切回触发会话并发送确认
                 if remoteRestartState.pendingReply != nil,
@@ -3651,12 +3767,13 @@ while true {
                     }
                     if checkCurrentErrorText, remoteReconnectEnabled, isRemoteReconnectAllowedTitle(curKey),
                        !scan.hasDenyError, !diagTailer.quotaMonitor.limited, !hasUserDraft(scan) {
-                        if let sid = curSid {
+                        let didReconnectNow = tryRemoteReconnect(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: curSid, tag: "当前")
+                        if let sid = curSid, (didReconnectNow || scan.textRowsChecked > 0 || !scan.latestUserText.isEmpty) {
                             pendingRemoteReconnectConvIds.remove(sid)
                             lastRemoteReconnectInspect[sid] = now
-                            inspectedReconnectWatermark[sid] = metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
+                            inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
                         }
-                        if tryRemoteReconnect(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: curSid, tag: "当前") {
+                        if didReconnectNow {
                             continue
                         }
                     }
@@ -3723,13 +3840,12 @@ while true {
                         )
                         let lastInsp = lastRemoteReconnectInspect[cid]
 
+                        let recentStreamDefer = lastRemoteReconnectInspect[cid].map { now.timeIntervalSince($0) < 2.5 } ?? false
                         let prio: Int?
-                        if hasShortTurnEvent && watermarkEligible {
+                        if hasShortTurnEvent && !recentStreamDefer {
                             prio = 0
-                        } else if hasShortTurnEvent {
-                            prio = 0
-                        } else if hasBadge && watermarkEligible && (lastInsp.map { now.timeIntervalSince($0) >= 15.0 } ?? true) {
-                            prio = 1
+                        } else if watermarkEligible && !recentStreamDefer && (hasBadge || metaObserver.reconnectWatermarkToken(for: cid) != nil) {
+                            prio = hasBadge ? 0 : 1
                         } else {
                             prio = nil
                         }
@@ -3763,9 +3879,11 @@ while true {
                             stopOnContentLoaded: true
                         )
                         var loadedRec = recHitAllow
+                        var stillStreamingRec = false
                         var didRestartApp = false
                         if !recHitAllow, let wr = recRescan, let ww = recWin {
-                            loadedRec = (wr.composerInput != nil && (wr.textRowsChecked > 0 || !wr.latestUserText.isEmpty)) || wr.isStreaming || wr.hasDenyError
+                            stillStreamingRec = wr.isStreaming
+                            loadedRec = (wr.composerInput != nil && (wr.textRowsChecked > 0 || !wr.latestUserText.isEmpty)) || wr.hasDenyError
                             let wt = str(ww, "AXTitle").replacingOccurrences(of: "\n", with: " ")
                             log("  重连巡检结果 [\(wt.prefix(40))] streaming=\(wr.isStreaming) deny=\(wr.hasDenyError) latestUser=[\(wr.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] input=\(wr.composerInput != nil)")
                             if !wr.isStreaming {
@@ -3779,21 +3897,26 @@ while true {
                         } else if !recHitAllow {
                             log("  重连巡检结果 [\(target.name.prefix(40))] rescan=nil")
                         }
-                        pendingRemoteReconnectConvIds.remove(target.cid)
                         if didRestartApp {
+                            pendingRemoteReconnectConvIds.remove(target.cid)
                             break
                         }
-                        if loadedRec {
+                        if stillStreamingRec {
+                            // 云端仍在流式输出回复：保留 pending 事件与未巡检水位线，2.5s 后待空闲再正式回传「连接上了」
+                            lastRemoteReconnectInspect[target.cid] = Date()
+                        } else if loadedRec {
+                            pendingRemoteReconnectConvIds.remove(target.cid)
                             remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
                             lastRemoteReconnectInspect[target.cid] = Date()
-                            inspectedReconnectWatermark[target.cid] = metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
+                            inspectedReconnectWatermark[target.cid] = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
                         } else {
                             let nextUnloaded = (remoteReconnectUnloadedRetry[target.cid] ?? 0) + 1
                             remoteReconnectUnloadedRetry[target.cid] = nextUnloaded
+                            lastRemoteReconnectInspect[target.cid] = Date()
                             if nextUnloaded >= 3 {
+                                pendingRemoteReconnectConvIds.remove(target.cid)
                                 remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
-                                lastRemoteReconnectInspect[target.cid] = Date()
-                                inspectedReconnectWatermark[target.cid] = metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
+                                inspectedReconnectWatermark[target.cid] = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
                             }
                         }
                         continue

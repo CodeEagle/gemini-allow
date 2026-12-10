@@ -1401,6 +1401,179 @@ class ParseTests(unittest.TestCase):
         self.assertFalse(any(t == "hotkey" for t, _ in called))
         self.assertFalse(any(t == "get_window_state" and p.get("window_id") == 101 for t, p in called))
 
+    def test_single_mismatched_chip_rejected_and_secondary_nsopenpanel_fg_okbutton_fallback(self):
+        home_path = str(Path.home())
+        state = {"open_panel": False, "chip": "Folders", "fg_ok_clicked": False}
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if state["open_panel"]:
+                    wins.append({"window_id": 99, "pid": 456, "layer": 0, "title": "Open", "identifier": "open-panel", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "tok_add":
+                    state["open_panel"] = True
+                elif tok == "tok_ok":
+                    # Simulate secondary window bug: pure-background OKButton click fails to close NSOpenPanel,
+                    # whereas foreground fallback closes NSOpenPanel and attaches the real home chip.
+                    if payload.get("delivery_mode") == "foreground":
+                        state["fg_ok_clicked"] = True
+                        state["open_panel"] = False
+                        state["chip"] = Path(home_path).name
+                    else:
+                        state["chip"] = "pxc_stage"
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 99:
+                return True, [
+                    {"role": "AXTextField", "identifier": "PathTextField", "value": home_path, "element_token": "tok_path"},
+                    {"role": "AXButton", "identifier": "OKButton", "label": "Open", "enabled": True, "element_token": "tok_ok"},
+                ], f"PathTextField {Path(home_path).name} OKButton"
+            if "Add new folder" in query:
+                return True, [
+                    {"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add"},
+                ], "Add new folder..."
+            return True, [
+                {"role": "AXButton", "label": state["chip"], "enabled": True, "element_token": "tok_folders"},
+            ], state["chip"]
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            q._reset_active_trace()
+            ok, reason = q._attach_one_folder_cua(123, 1, home_path, "s-sec-ns")
+
+        # Must NOT accept the mismatched single 'pxc_stage' chip after bg click; must run fg OKButton fallback!
+        self.assertTrue(ok, reason)
+        self.assertTrue(state["fg_ok_clicked"])
+        self.assertEqual(state["chip"], Path(home_path).name)
+
+    def test_failure_telemetry_bundle_and_cmd_failures_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            qroot = Path(tmp) / "dispatch-queue"
+            repo = Path(tmp) / "repo"
+            repo.mkdir(parents=True)
+            with mock.patch.dict(
+                os.environ,
+                {"GEMINI_DISPATCH_QUEUE_ROOT": str(qroot), "GEMINI_DISPATCH_STATE_DIR": ""},
+                clear=False,
+            ):
+                os.environ.pop("GEMINI_DISPATCH_STATE_DIR", None)
+                rc, added = q.cmd_add(
+                    q.build_parser().parse_args(
+                        ["add", "--title", "[进行中][Demo]失败取证测试", "--dir", str(repo), "--prompt", "hello", "--no-home"]
+                    )
+                )
+                self.assertEqual(rc, 0)
+                jid = added["id"]
+                job = q.read_json(q.job_file(qroot, "pending", jid))
+
+                def failing_exec(j, pf, opts):
+                    q._trace_step("folder_attach_start", folder_path=str(repo), before_chip_count=0)
+                    return 1, json.dumps({"status": "failed", "detail": "folder attach failed: simulated"})
+
+                res = q.run_job(
+                    qroot,
+                    job,
+                    q.Options(use_guard=False, use_agent_display=False, executor=failing_exec),
+                )
+                self.assertEqual(res["outcome"], "retry")
+                rc_f, flist = q.cmd_failures(q.build_parser().parse_args(["failures", "--id", jid, "--full"]))
+                self.assertEqual(rc_f, 0)
+                self.assertEqual(flist["count"], 1)
+                bundle = flist["failures"][0]
+                self.assertEqual(bundle["job_id"], jid)
+                self.assertIn("folder attach failed: simulated", bundle["reason"])
+                self.assertTrue(any(s["step"] == "folder_attach_start" for s in bundle["trace"]))
+
+    def test_nsopenpanel_ignores_filelist_textfields_and_unwrap_image_base64(self):
+        # 1) _unwrap_cua_json extracts content[type=="image"].data into screenshot_base64
+        raw_mcp = json.dumps(
+            {
+                "content": [
+                    {"type": "text", "text": json.dumps({"window_id": 42})},
+                    {"type": "image", "data": "aGVsbG8="},
+                ]
+            }
+        )
+        unwrapped = q._unwrap_cua_json(raw_mcp)
+        self.assertEqual(unwrapped["window_id"], 42)
+        self.assertEqual(unwrapped["screenshot_base64"], "aGVsbG8=")
+
+        # 2) NSOpenPanel ignores Finder file-list AXTextField rows ('Applications', 'pxc_stage'),
+        #    escalates bg_cmd_shift_g -> fg_cmd_shift_g, navigates GoToFolder, and clicks OKButton.
+        home_path = str(Path.home())
+        state = {
+            "open_panel": False,
+            "goto_open": False,
+            "typed_path": "",
+            "chip": "Folders",
+            "goto_modes": [],
+        }
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if state["open_panel"]:
+                    wins.append({"window_id": 99, "pid": 123, "layer": 0, "title": "Open", "identifier": "open-panel", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "tok_add":
+                    state["open_panel"] = True
+                elif tok == "tok_ok" and state["typed_path"] == home_path and not state["goto_open"]:
+                    state["open_panel"] = False
+                    state["chip"] = Path(home_path).name
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                mode = payload.get("delivery_mode", "background")
+                state["goto_modes"].append(mode)
+                if mode == "foreground":
+                    state["goto_open"] = True
+                return True, {"effect": "applied"}, ""
+            if tool == "type_text":
+                if state["goto_open"]:
+                    state["typed_path"] = str(payload.get("text") or "")
+                return True, {"effect": "applied"}, ""
+            if tool == "press_key" and payload.get("key") == "return":
+                if state["goto_open"]:
+                    state["goto_open"] = False
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 99:
+                els = [
+                    {"role": "AXTextField", "value": "Applications", "element_token": "tok_row_apps"},
+                    {"role": "AXTextField", "value": "pxc_stage", "element_token": "tok_row_pxc"},
+                    {"role": "AXButton", "identifier": "OKButton", "label": "Open", "enabled": True, "element_token": "tok_ok"},
+                ]
+                if state["goto_open"]:
+                    els.append({"role": "AXTextField", "value": state["typed_path"] or "/Applications/", "element_token": "tok_goto_pf"})
+                return True, els, "OpenPanel"
+            if "Add new folder" in query:
+                return True, [
+                    {"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add"},
+                ], "Add new folder..."
+            return True, [
+                {"role": "AXButton", "label": state["chip"], "enabled": True, "element_token": "tok_folders"},
+            ], state["chip"]
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            q._reset_active_trace()
+            ok, reason = q._attach_one_folder_cua(123, 1, home_path, "s-filelist-guard")
+
+        self.assertTrue(ok, reason)
+        self.assertEqual(state["goto_modes"], ["background", "foreground"])
+        self.assertEqual(state["typed_path"], home_path)
+        self.assertEqual(state["chip"], Path(home_path).name)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -128,9 +128,11 @@ cd gemini-allow
     gemini-allow --toggle-auto      # 或: gemini-allow auto toggle
     gemini-allow --auto-status      # 或: gemini-allow auto status
     ```
-- **查看实时日志**：
+- **查看实时日志与派发失败取证**：
   ```bash
-  tail -f ~/Library/Logs/gemini-allow.log
+  tail -f ~/.local/state/gemini-dispatch/gemini-allow.log
+  tail -f ~/.local/state/gemini-dispatch/dispatch-queue.log
+  ~/.local/share/gemini-task-dispatch/scripts/gemini_dispatch_queue.py failures --limit 10
   ```
 - **重启 Gemini 客户端**（CLI / SwiftBar 一键重启）：
   ```bash
