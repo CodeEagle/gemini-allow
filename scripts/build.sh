@@ -31,8 +31,8 @@ xcrun swiftc -O -swift-version 5 -lsqlite3 -o "$TMP_OUT" "$SRC"
 echo "==> 正在进行稳定代码签名 (Identity: $SIGN_ID, Identifier: $IDENT)..."
 codesign --force --sign "$SIGN_ID" --identifier "$IDENT" "$TMP_OUT"
 
-# 再次校验 Designated Requirement 包含证书锚点（拒绝 ad-hoc cdhash 覆盖）
-if ! codesign -d -r- "$TMP_OUT" 2>&1 | grep -q "identifier \"$IDENT\" and anchor"; then
+# 再次校验 Designated Requirement 包含证书锚点或本地持久证书指纹（拒绝 ad-hoc cdhash 覆盖）
+if ! codesign -d -r- "$TMP_OUT" 2>&1 | grep -Eq "identifier \"$IDENT\" and (anchor|certificate)"; then
     echo "错误：签名校验未发现持久证书锚点，拒绝覆盖 $OUT 以保护 TCC 授权！" >&2
     exit 1
 fi
