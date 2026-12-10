@@ -133,3 +133,22 @@ REMOTE_RECONNECT_COOLDOWN_SEC=30
 
 # 后台可见 [管理] 会话兜底巡检间隔（秒，配合 ChatInfo2.store 远端同步事件与未读角标实时触发）。
 REMOTE_RECONNECT_SWEEP_SEC=45
+
+# === 通过对话关键词触发重启 Gemini 应用 ===
+# 开关：1/true/yes 开启，0/false/no 关闭。
+REMOTE_RESTART_ENABLED=1
+
+# 允许触发重启的会话标题前缀（支持 | 分隔，默认仅 [管理] 会话；设为 * 表示不限前缀）。
+REMOTE_RESTART_TITLE_PREFIX=[管理]
+
+# 触发重启 Gemini.app 的用户消息关键词（支持 | 分隔，不区分大小写）。
+REMOTE_RESTART_NEEDLE=重启 Gemini|重启Gemini|重启 gemini|重启gemini|重启 Gemini 应用|重启Gemini应用|重启 Gemini 客户端|重启Gemini客户端|重启客户端|重启桌面端|帮我重启 Gemini|帮我重启Gemini|restart gemini|reboot gemini
+
+# Gemini.app 重启就绪后自动在该会话发送的确认文本（留空则不自动发回报消息）。
+REMOTE_RESTART_REPLY_TEXT=Gemini 已重启并连接上了
+
+# 触发重启的用户消息最大字符数（默认 60，避免长篇需求讨论中误触发；0 表示不限）。
+REMOTE_RESTART_MAX_MSG_LEN=60
+
+# 两次重启 Gemini.app 之间的全局最小冷却时间（秒，默认 60）。
+REMOTE_RESTART_COOLDOWN_SEC=60

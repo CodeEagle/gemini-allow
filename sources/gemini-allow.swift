@@ -16,12 +16,14 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
     Usage:
       gemini-allow [options]
       gemini-allow auto <on|off|toggle|status>
+      gemini-allow restart-gemini
 
     Options:
       --pause-auto        Pause [Auto] auto-continue without stopping normal allow clicks (creates ~/.gemini-allow.NOAUTO).
       --resume-auto       Resume [Auto] auto-continue (removes ~/.gemini-allow.NOAUTO).
       --toggle-auto       Toggle [Auto] auto-continue hot switch and print the new status.
       --auto-status       Print current [Auto] auto-continue status (ON / PAUSED / DISABLED).
+      --restart-gemini    Gracefully quit and relaunch Gemini.app, then exit.
       --probe             Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
       --probe-chat <id>   Switch to sidebar conversation <id>, inspect latest rows and exit.
       --selftest-quota    Run offline self-tests for the quota limit/recovery detector and exit.
@@ -42,6 +44,8 @@ let targetBundleIds = ["com.google.GeminiMacOS", "com.google.GeminiMacOS.launche
 let home = ProcessInfo.processInfo.environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
 let stopPath = home + "/.gemini-allow.STOP"
 let autoStopPath = home + "/.gemini-allow.NOAUTO"
+let restartStatePath = home + "/.gemini-allow.restart-state.json"
+let dispatchQueueRunningDir = home + "/.local/state/gemini-dispatch/dispatch-queue/running"
 let logPath = home + "/Library/Logs/gemini-allow.log"
 let waitMarkerPath = "/tmp/gemini-allow.wait"
 let promptMarkerPath = "/tmp/gemini-allow.prompted"
@@ -99,6 +103,12 @@ var remoteReconnectText = "连接上了"
 var remoteReconnectMaxMsgLen = 120
 var remoteReconnectCooldownSec = 30
 var remoteReconnectSweepSec = 45
+var remoteRestartEnabled = true
+var remoteRestartTitlePrefixRaw = "[管理]"
+var remoteRestartNeedleRaw = "重启 Gemini|重启Gemini|重启 gemini|重启gemini|重启 Gemini 应用|重启Gemini应用|重启 Gemini 客户端|重启Gemini客户端|重启客户端|重启桌面端|帮我重启 Gemini|帮我重启Gemini|restart gemini|reboot gemini"
+var remoteRestartReplyText = "Gemini 已重启并连接上了"
+var remoteRestartMaxMsgLen = 60
+var remoteRestartCooldownSec = 60
 let shortOnlyErrorNeedles: Set<String> = [
     "出了点问题", "发生错误。请重试", "Something went wrong",
     "用时过长", "That took too long", "我无法完成该请求", "暂时无法使用",
@@ -185,6 +195,17 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             case "REMOTE_RECONNECT_MAX_MSG_LEN": if let n = Int(val), n >= 0 { remoteReconnectMaxMsgLen = n }
             case "REMOTE_RECONNECT_COOLDOWN_SEC": if let n = Int(val), n > 0 { remoteReconnectCooldownSec = n }
             case "REMOTE_RECONNECT_SWEEP_SEC": if let n = Int(val), n > 0 { remoteReconnectSweepSec = n }
+            case "REMOTE_RESTART_ENABLED":
+                switch val.lowercased() {
+                    case "0", "false", "no", "off": remoteRestartEnabled = false
+                    case "1", "true", "yes", "on": remoteRestartEnabled = true
+                    default: break
+                }
+            case "REMOTE_RESTART_TITLE_PREFIX": remoteRestartTitlePrefixRaw = val
+            case "REMOTE_RESTART_NEEDLE" where !val.isEmpty: remoteRestartNeedleRaw = val
+            case "REMOTE_RESTART_REPLY_TEXT": remoteRestartReplyText = val
+            case "REMOTE_RESTART_MAX_MSG_LEN": if let n = Int(val), n >= 0 { remoteRestartMaxMsgLen = n }
+            case "REMOTE_RESTART_COOLDOWN_SEC": if let n = Int(val), n > 0 { remoteRestartCooldownSec = n }
             default: break
         }
     }
@@ -204,8 +225,10 @@ let autoTagNeedles = autoTagNeedleRaw.split(separator: "|").map { $0.trimmingCha
 let autoTagContinueText = autoTagContinueTextRaw.isEmpty ? autoContinueText : autoTagContinueTextRaw
 let remoteReconnectTitlePrefixes = remoteReconnectTitlePrefixRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
 let remoteReconnectNeedles = remoteReconnectNeedleRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-// 文本/流式状态扫描（断连续命、限额恢复、[Auto] 标签续命与手机远程重连共用）
-let contentScanEnabled = autoContinueEnabled || limitResumeEnabled || autoTagContinueEnabled || remoteReconnectEnabled
+let remoteRestartTitlePrefixes = remoteRestartTitlePrefixRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+let remoteRestartNeedles = remoteRestartNeedleRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+// 文本/流式状态扫描（断连续命、限额恢复、[Auto] 标签续命、手机远程重连与对话触发重启共用）
+let contentScanEnabled = autoContinueEnabled || limitResumeEnabled || autoTagContinueEnabled || remoteReconnectEnabled || remoteRestartEnabled
 // 诊断日志里的会话级事件（robin → 侧栏）仅为断连续命服务
 let robinEventsEnabled = autoContinueEnabled && autoContinueDiagWatchEnabled
 
@@ -503,6 +526,55 @@ func matchRemoteReconnectTrigger(latestUserText: String, latestUserIdent: String
     }
 
     for needle in remoteReconnectNeedles {
+        if trimmed.localizedCaseInsensitiveContains(needle) {
+            return needle
+        }
+    }
+    return nil
+}
+
+func isRemoteRestartAllowedTitle(_ rawTitle: String, prefixes: [String] = remoteRestartTitlePrefixes) -> Bool {
+    guard !prefixes.isEmpty else { return false }
+    let key = normalizeSessionKey(rawTitle)
+    guard !key.isEmpty else { return false }
+    if prefixes.contains("*") { return true }
+    return prefixes.contains(where: { key.hasPrefix($0) })
+}
+
+let remoteRestartMetaDiscussionHints: [String] = [
+    "加一个", "新增", "开发", "实现", "需求", "功能",
+    "如果我发", "检测到", "关键词", "关键字", "REMOTE_RESTART",
+    "配置", "代码", "测试", "文档", "脚本", "机制", "策略", "规则"
+]
+
+func matchRemoteRestartTrigger(latestUserText: String, latestUserIdent: String) -> String? {
+    _ = latestUserIdent
+    guard remoteRestartEnabled else { return nil }
+    let trimmed = latestUserText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+
+    let restartReply = remoteRestartReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let reconnectReply = remoteReconnectText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let contReply = autoContinueText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if (!restartReply.isEmpty && trimmed.caseInsensitiveCompare(restartReply) == .orderedSame)
+        || (!reconnectReply.isEmpty && trimmed.caseInsensitiveCompare(reconnectReply) == .orderedSame)
+        || (!contReply.isEmpty && trimmed.caseInsensitiveCompare(contReply) == .orderedSame)
+        || trimmed.localizedCaseInsensitiveContains("Gemini 已重启")
+        || trimmed.localizedCaseInsensitiveContains("已重启")
+        || trimmed == "连接上了"
+        || trimmed == "现在连上了"
+        || trimmed == "继续" {
+        return nil
+    }
+
+    if remoteRestartMaxMsgLen > 0 && trimmed.count > remoteRestartMaxMsgLen {
+        return nil
+    }
+    if remoteRestartMetaDiscussionHints.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
+        return nil
+    }
+
+    for needle in remoteRestartNeedles {
         if trimmed.localizedCaseInsensitiveContains(needle) {
             return needle
         }
@@ -1628,7 +1700,7 @@ func scanWindow(
                     return
                 }
 
-                if (autoContinueEnabled || autoTagContinueEnabled || remoteReconnectEnabled) && ident.hasPrefix("sidebar.conversation.") {
+                if (autoContinueEnabled || autoTagContinueEnabled || remoteReconnectEnabled || remoteRestartEnabled) && ident.hasPrefix("sidebar.conversation.") {
                     let titleKey = normalizeSessionKey(name)
                     if !titleKey.isEmpty {
                         result.sidebarTitleMap[titleKey] = ident
@@ -1637,7 +1709,8 @@ func scanWindow(
                         result.inProgressConvIds.insert(ident)
                         return
                     }
-                    if remoteReconnectEnabled, isRemoteReconnectAllowedTitle(name),
+                    if ((remoteReconnectEnabled && isRemoteReconnectAllowedTitle(name))
+                        || (remoteRestartEnabled && isRemoteRestartAllowedTitle(name))),
                        let frame = copyFrame(el), frame.width > 0, frame.height > 0 {
                         result.remoteReconnectSessions.append((el, ident, name, frame.origin))
                     }
@@ -2258,6 +2331,343 @@ func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessi
     return false
 }
 
+struct PendingRestartReply: Codable, Equatable {
+    var sessionKey: String
+    var sidebarId: String?
+    var trigger: String
+    var createdAtEpoch: Double
+}
+
+struct RemoteRestartState: Codable, Equatable {
+    var lastRestartEpoch: Double
+    var handledSignatures: [String: String]
+    var pendingReply: PendingRestartReply?
+
+    init(lastRestartEpoch: Double = 0, handledSignatures: [String: String] = [:], pendingReply: PendingRestartReply? = nil) {
+        self.lastRestartEpoch = lastRestartEpoch
+        self.handledSignatures = handledSignatures
+        self.pendingReply = pendingReply
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case lastRestartEpoch, handledSignatures, pendingReply
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.lastRestartEpoch = (try? c.decode(Double.self, forKey: .lastRestartEpoch)) ?? 0
+        self.handledSignatures = (try? c.decode([String: String].self, forKey: .handledSignatures)) ?? [:]
+        self.pendingReply = try? c.decodeIfPresent(PendingRestartReply.self, forKey: .pendingReply)
+    }
+}
+
+func loadRemoteRestartState(from path: String = restartStatePath) -> RemoteRestartState {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let state = try? JSONDecoder().decode(RemoteRestartState.self, from: data) else {
+        return RemoteRestartState()
+    }
+    return state
+}
+
+func saveRemoteRestartState(_ state: RemoteRestartState, to path: String = restartStatePath) {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+    guard let data = try? encoder.encode(state) else { return }
+    try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+}
+
+func isRestartSignatureHandled(state: RemoteRestartState, sessionKey: String, sidebarId: String?, sig: String) -> Bool {
+    if state.handledSignatures[sessionKey] == sig { return true }
+    if let sid = sidebarId, !sid.isEmpty, state.handledSignatures[sid] == sig { return true }
+    return false
+}
+
+func isRestartInGlobalCooldown(state: RemoteRestartState, nowEpoch: Double = Date().timeIntervalSince1970, cooldownSec: Int = remoteRestartCooldownSec) -> Bool {
+    guard state.lastRestartEpoch > 0, cooldownSec > 0 else { return false }
+    return (nowEpoch - state.lastRestartEpoch) < Double(cooldownSec)
+}
+
+func recordRestartTriggered(
+    state: inout RemoteRestartState,
+    sessionKey: String,
+    sidebarId: String?,
+    sig: String,
+    trigger: String,
+    nowEpoch: Double = Date().timeIntervalSince1970,
+    replyText: String = remoteRestartReplyText
+) {
+    state.lastRestartEpoch = nowEpoch
+    state.handledSignatures[sessionKey] = sig
+    if let sid = sidebarId, !sid.isEmpty {
+        state.handledSignatures[sid] = sig
+    }
+    if state.handledSignatures.count > 50 {
+        var keep: [String: String] = [:]
+        keep[sessionKey] = sig
+        if let sid = sidebarId, !sid.isEmpty {
+            keep[sid] = sig
+        }
+        for (k, v) in state.handledSignatures where keep.count < 50 {
+            if keep[k] == nil { keep[k] = v }
+        }
+        state.handledSignatures = keep
+    }
+    let cleanReply = replyText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !cleanReply.isEmpty {
+        state.pendingReply = PendingRestartReply(
+            sessionKey: sessionKey,
+            sidebarId: sidebarId,
+            trigger: trigger,
+            createdAtEpoch: nowEpoch
+        )
+    } else {
+        state.pendingReply = nil
+    }
+}
+
+var remoteRestartState: RemoteRestartState = loadRemoteRestartState()
+var seenBootRestartBaseline: [String: String] = [:]
+var lastRestartCooldownLog: [String: Date] = [:]
+var previousInProgressConvIds: Set<String> = []
+
+func targetApps() -> [NSRunningApplication] {
+    var apps: [NSRunningApplication] = []
+    for bid in targetBundleIds {
+        apps.append(contentsOf: NSRunningApplication.runningApplications(withBundleIdentifier: bid))
+    }
+    return apps
+}
+
+func waitForRunningDispatchQueue(maxWaitSec: Double = 8.0) {
+    let fm = FileManager.default
+    let deadline = Date().addingTimeInterval(maxWaitSec)
+    var logged = false
+    while true {
+        let runningFiles = (try? fm.contentsOfDirectory(atPath: dispatchQueueRunningDir))?.filter { $0.hasSuffix(".json") } ?? []
+        if runningFiles.isEmpty { break }
+        if !logged {
+            log("RESTART_GEMINI[礼让] 检测到 \(runningFiles.count) 个运行中的后台派发任务，等待完成（最多 \(Int(maxWaitSec))s）")
+            logged = true
+        }
+        if Date() >= deadline {
+            log("RESTART_GEMINI[礼让超时] 仍有 \(runningFiles.count) 个任务在 running 目录，继续执行重启")
+            break
+        }
+        Thread.sleep(forTimeInterval: 0.5)
+    }
+}
+
+@discardableResult
+func restartGeminiApplication(reason: String) -> Bool {
+    waitForRunningDispatchQueue(maxWaitSec: 8.0)
+    let running = targetApps()
+    for app in running {
+        _ = app.terminate()
+    }
+    let gracefulDeadline = Date().addingTimeInterval(4.0)
+    while !targetApps().isEmpty && Date() < gracefulDeadline {
+        Thread.sleep(forTimeInterval: 0.2)
+    }
+    let remaining = targetApps()
+    if !remaining.isEmpty {
+        log("RESTART_GEMINI[强退] \(remaining.count) 个实例未在 4s 内优雅退出，执行 forceTerminate")
+        for app in remaining {
+            _ = app.forceTerminate()
+        }
+        let forceDeadline = Date().addingTimeInterval(1.5)
+        while !targetApps().isEmpty && Date() < forceDeadline {
+            Thread.sleep(forTimeInterval: 0.2)
+        }
+    }
+
+    previousInProgressConvIds.removeAll()
+    autoTagIdleSince.removeAll()
+
+    func runOpen(_ openArgs: [String]) -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = openArgs
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    var launched = runOpen(["-b", "com.google.GeminiMacOS"])
+    if !launched {
+        launched = runOpen(["-a", "/Applications/Gemini.app"])
+    }
+    if launched {
+        log("RESTART_GEMINI[执行完成] reason=\(reason) -> relaunched")
+    } else {
+        log("RESTART_GEMINI[执行失败] reason=\(reason) -> launch failed")
+    }
+    return launched
+}
+
+@discardableResult
+func tryRemoteRestart(window: AXUIElement, scan: WindowScan, pid: Int32, sessionKey: String, sidebarId: String?, tag: String) -> Bool {
+    _ = pid
+    guard remoteRestartEnabled,
+          !scan.isStreaming,
+          scan.allowButtons.isEmpty else { return false }
+
+    let liveWinTitle = str(window, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+    guard isRemoteRestartAllowedTitle(sessionKey),
+          (liveWinTitle.isEmpty || isRemoteRestartAllowedTitle(liveWinTitle)) else { return false }
+
+    let normalizedUserText = scan.latestUserText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !normalizedUserText.isEmpty else { return false }
+
+    let resolvedSid = sidebarId ?? metaObserver.titleKeyToSidebarId[sessionKey]
+    let knownMsgIdx = resolvedSid.flatMap { metaObserver.latestMsgIdxBySidebarId[$0] } ?? -1
+    let bootMaxIdx = resolvedSid.flatMap { metaObserver.bootMaxMsgIdxBySidebarId[$0] }
+    let sig = "\(scan.latestUserIdent)|\(normalizedUserText)|\(knownMsgIdx)"
+
+    let isFirstUnmappedSight = (bootMaxIdx == nil && knownMsgIdx == -1 && seenBootRestartBaseline[sessionKey] == nil)
+    if isFirstUnmappedSight {
+        seenBootRestartBaseline[sessionKey] = normalizedUserText
+        return false
+    }
+    if seenBootRestartBaseline[sessionKey] == nil {
+        seenBootRestartBaseline[sessionKey] = normalizedUserText
+    }
+
+    if let bootIdx = bootMaxIdx, knownMsgIdx <= bootIdx {
+        return false
+    }
+
+    guard let trigger = matchRemoteRestartTrigger(latestUserText: normalizedUserText, latestUserIdent: scan.latestUserIdent) else {
+        return false
+    }
+
+    if isRestartSignatureHandled(state: remoteRestartState, sessionKey: sessionKey, sidebarId: resolvedSid, sig: sig) {
+        return false
+    }
+
+    let now = Date()
+    let nowEpoch = now.timeIntervalSince1970
+    if isRestartInGlobalCooldown(state: remoteRestartState, nowEpoch: nowEpoch) {
+        let lastLog = lastRestartCooldownLog[sessionKey] ?? .distantPast
+        if now.timeIntervalSince(lastLog) >= 15.0 {
+            lastRestartCooldownLog[sessionKey] = now
+            let rem = max(1, Int(Double(remoteRestartCooldownSec) - (nowEpoch - remoteRestartState.lastRestartEpoch)))
+            log("RESTART_GEMINI[冷却跳过][\(tag)] [\(sessionKey.prefix(50))] trigger=\(trigger) 剩余冷却 \(rem)s")
+        }
+        return false
+    }
+
+    // 先原子落盘持久化状态，再执行退出重启，防止连环重启
+    recordRestartTriggered(
+        state: &remoteRestartState,
+        sessionKey: sessionKey,
+        sidebarId: resolvedSid,
+        sig: sig,
+        trigger: trigger,
+        nowEpoch: nowEpoch
+    )
+    saveRemoteRestartState(remoteRestartState)
+    seenBootRestartBaseline[sessionKey] = normalizedUserText
+    log("RESTART_GEMINI[触发][\(tag)] [\(sessionKey.prefix(50))] trigger=\(trigger) -> restarting")
+    _ = restartGeminiApplication(reason: "chat:\(tag):\(trigger)")
+    return true
+}
+
+@discardableResult
+func tryDeliverPendingRestartReply(ax: AXUIElement, window: AXUIElement, scan: WindowScan, pid: Int32, curKey: String, curSid: String?) -> Bool {
+    guard let pending = remoteRestartState.pendingReply else { return false }
+    let nowEpoch = Date().timeIntervalSince1970
+    let age = nowEpoch - pending.createdAtEpoch
+    if age > 45.0 {
+        remoteRestartState.pendingReply = nil
+        saveRemoteRestartState(remoteRestartState)
+        log("RESTART_GEMINI[回报过期] [\(pending.sessionKey.prefix(50))] age=\(Int(age))s")
+        return false
+    }
+
+    let sendText = remoteRestartReplyText.trimmingCharacters(in: .whitespacesAndNewlines)
+    if sendText.isEmpty {
+        remoteRestartState.pendingReply = nil
+        saveRemoteRestartState(remoteRestartState)
+        return false
+    }
+
+    var targetWin = window
+    var targetScan = scan
+    let isOnTarget = (curKey == pending.sessionKey) || (pending.sidebarId != nil && curSid == pending.sidebarId)
+    if !isOnTarget {
+        guard let match = scan.remoteReconnectSessions.first(where: { (_, cid, name, _) in
+            (pending.sidebarId != nil && cid == pending.sidebarId) || normalizeSessionKey(name) == pending.sessionKey
+        }) else {
+            return false
+        }
+        _ = AXUIElementPerformAction(match.0, "AXPress" as CFString)
+        let (swWin, swScan, _) = rescanAfterSwitch(
+            ax: ax,
+            fallbackWindow: window,
+            pid: pid,
+            tag: "重启回报",
+            delaysMs: [max(switchWaitMs, 450), 700, 1000],
+            deadline: Date().addingTimeInterval(3.5),
+            isRemoteSynced: false,
+            allowEarlyContinue: false,
+            stopOnContentLoaded: true
+        )
+        guard let ww = swWin, let wr = swScan else { return false }
+        targetWin = ww
+        targetScan = wr
+    }
+
+    guard !targetScan.isStreaming,
+          let inputEl = targetScan.composerInput,
+          isAttributeSettable(inputEl, "AXValue") else {
+        return false
+    }
+    let curVal = str(inputEl, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+    let placeholder = str(inputEl, "AXPlaceholderValue").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !curVal.isEmpty && curVal != placeholder {
+        return false
+    }
+
+    let setErr = AXUIElementSetAttributeValue(inputEl, "AXValue" as CFString, sendText as CFTypeRef)
+    if setErr == .success {
+        Thread.sleep(forTimeInterval: 0.15)
+        let afterVal = str(inputEl, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+        if afterVal == sendText {
+            var sendBtn: AXUIElement? = nil
+            for delay in [0.0, 0.20, 0.30] {
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                if let btn = findEnabledSendButton(in: targetWin) {
+                    sendBtn = btn
+                    break
+                }
+            }
+            if sendBtn == nil, let sb = targetScan.sendButton, isElementEnabled(sb) {
+                sendBtn = sb
+            }
+            if let sendBtn = sendBtn {
+                _ = AXUIElementPerformAction(sendBtn, "AXPress" as CFString)
+                Thread.sleep(forTimeInterval: 0.40)
+                let postSendVal = str(inputEl, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+                let startedStreaming = isStopButtonPresent(in: targetWin)
+                let delivered = (postSendVal.isEmpty || postSendVal != sendText || startedStreaming) && postSendVal != sendText
+                if delivered {
+                    remoteRestartState.pendingReply = nil
+                    saveRemoteRestartState(remoteRestartState)
+                    seenBootRestartBaseline[pending.sessionKey] = sendText
+                    log("RESTART_GEMINI[回报发送] [\(pending.sessionKey.prefix(50))] text=[\(sendText)] -> ok")
+                    return true
+                }
+            }
+        }
+        _ = AXUIElementSetAttributeValue(inputEl, "AXValue" as CFString, "" as CFTypeRef)
+    }
+    return false
+}
+
 // 离线自检：模拟 diagnostic 日志中的额度心跳，验证「限额→恢复」判定与防抖，无需等待真实限额。
 func runQuotaSelfTest() -> Bool {
     var failures: [String] = []
@@ -2365,6 +2775,53 @@ func runQuotaSelfTest() -> Bool {
         check(isAutoContinueAllowedTitle(autoTitle, filePaused: false), "I8 恢复后 [Auto] 会话恢复 autoContinue")
     }
 
+    // J. 对话关键词触发重启 Gemini 判定
+    do {
+        check(isRemoteRestartAllowedTitle("[管理] BitDance 总控"), "J1 标题前缀 [管理] 匹配")
+        check(!isRemoteRestartAllowedTitle("[进行中] 开发任务"), "J2 非 [管理] 标题被拒绝")
+        check(isRemoteRestartAllowedTitle("[进行中] 开发任务", prefixes: ["*"]), "J3 通配符 * 允许任意标题")
+
+        check(matchRemoteRestartTrigger(latestUserText: "重启 Gemini", latestUserIdent: "u1") != nil, "J4 短令「重启 Gemini」命中")
+        check(matchRemoteRestartTrigger(latestUserText: "重启客户端", latestUserIdent: "u2") != nil, "J5 短令「重启客户端」命中")
+        check(matchRemoteRestartTrigger(latestUserText: "Please restart gemini", latestUserIdent: "u3") != nil, "J6 英文短令大小写不敏感命中")
+
+        check(matchRemoteRestartTrigger(latestUserText: "Gemini 已重启并连接上了", latestUserIdent: "u4") == nil, "J7 自身回复排除")
+        check(matchRemoteRestartTrigger(latestUserText: "已重启", latestUserIdent: "u5") == nil, "J8 短自身回复排除")
+        check(matchRemoteRestartTrigger(latestUserText: "连接上了", latestUserIdent: "u6") == nil, "J9 重连回复排除")
+        check(matchRemoteRestartTrigger(latestUserText: "继续", latestUserIdent: "u7") == nil, "J10 继续回复排除")
+
+        let longMsg = String(repeating: "啊", count: 61) + "重启 Gemini"
+        check(matchRemoteRestartTrigger(latestUserText: longMsg, latestUserIdent: "u8") == nil, "J11 超长文本(>60字)排除")
+
+        let userReqMsg = "需要在 Gemini Allow 这个工具加一个重启 Gemini 的命令，就是通过对话，我可以直接通过关键词让 Gemini Allow 帮我重启 Gemini 这个应用。"
+        check(matchRemoteRestartTrigger(latestUserText: userReqMsg, latestUserIdent: "u9") == nil, "J12 用户需求原话排除")
+        check(matchRemoteRestartTrigger(latestUserText: "帮我加一个重启 Gemini 功能", latestUserIdent: "u10") == nil, "J13 短元讨论文本排除")
+        check(matchRemoteRestartTrigger(latestUserText: "测试重启 Gemini", latestUserIdent: "u11") == nil, "J14 测试元讨论文本排除")
+
+        let tmpStatePath = "/tmp/gemini-allow-selftest-restart-\(getpid()).json"
+        defer { try? FileManager.default.removeItem(atPath: tmpStatePath) }
+        var st = RemoteRestartState()
+        let baseEpoch: Double = 1_700_000_000
+        let testSig = "u1|重启 Gemini|42"
+        recordRestartTriggered(
+            state: &st,
+            sessionKey: "[管理] 总控",
+            sidebarId: "sidebar.conversation.abc",
+            sig: testSig,
+            trigger: "重启 Gemini",
+            nowEpoch: baseEpoch,
+            replyText: "Gemini 已重启并连接上了"
+        )
+        saveRemoteRestartState(st, to: tmpStatePath)
+        let loaded = loadRemoteRestartState(from: tmpStatePath)
+        check(isRestartSignatureHandled(state: loaded, sessionKey: "[管理] 总控", sidebarId: nil, sig: testSig), "J15 持久化签名按 sessionKey 去重")
+        check(isRestartSignatureHandled(state: loaded, sessionKey: "其他标题", sidebarId: "sidebar.conversation.abc", sig: testSig), "J16 持久化签名按 sidebarId 去重")
+        check(!isRestartSignatureHandled(state: loaded, sessionKey: "[管理] 总控", sidebarId: "sidebar.conversation.abc", sig: "u2|重启 Gemini|43"), "J17 新消息签名不被旧记录拦截")
+        check(isRestartInGlobalCooldown(state: loaded, nowEpoch: baseEpoch + 10, cooldownSec: 60), "J18 60s 全局冷却期内拦截")
+        check(!isRestartInGlobalCooldown(state: loaded, nowEpoch: baseEpoch + 65, cooldownSec: 60), "J19 超过 60s 全局冷却后放行")
+        check(loaded.pendingReply?.sessionKey == "[管理] 总控" && loaded.pendingReply?.sidebarId == "sidebar.conversation.abc", "J20 pendingReply 持久化读写正确")
+    }
+
     if failures.isEmpty {
         print("selftest-quota: \(checks) checks PASSED")
         return true
@@ -2448,6 +2905,17 @@ func handleAutoToggleCLI() {
 }
 handleAutoToggleCLI()
 
+func handleRestartGeminiCLI() {
+    let cliArgs = CommandLine.arguments
+    let wantsRestart = cliArgs.contains("--restart-gemini") || cliArgs.dropFirst().first == "restart-gemini"
+    guard wantsRestart else { return }
+    rotateLogIfNeeded()
+    let ok = restartGeminiApplication(reason: "cli")
+    print(ok ? "Gemini.app restarted" : "Failed to restart Gemini.app")
+    exit(ok ? 0 : 1)
+}
+handleRestartGeminiCLI()
+
 rotateLogIfNeeded()
 
 // macOS 启动/登录瞬间 TCC 可能尚未就绪，AXIsProcessTrusted() 一旦在同进程返回 false 会被缓存。
@@ -2477,15 +2945,6 @@ if !AXIsProcessTrusted() {
     try? FileManager.default.removeItem(atPath: promptMarkerPath)
 }
 
-func targetApps() -> [NSRunningApplication] {
-    var apps: [NSRunningApplication] = []
-    for bid in targetBundleIds {
-        apps.append(contentsOf: NSRunningApplication.runningApplications(withBundleIdentifier: bid))
-    }
-    return apps
-}
-
-var previousInProgressConvIds: Set<String> = []
 var pendingIdleWatchConvIds: Set<String> = []
 var inspectedIdleConv: [String: Date] = [:]
 var unloadedRetryCount: [String: Int] = [:]
@@ -2583,7 +3042,7 @@ func formatScanSummary(_ w: AXUIElement, _ scan: WindowScan) -> String {
 
 let metaObserver = ChatStoreMetaObserver()
 let diagTailer = DiagnosticLogTailer()
-if robinEventsEnabled || remoteReconnectEnabled {
+if robinEventsEnabled || remoteReconnectEnabled || remoteRestartEnabled {
     _ = metaObserver.refreshIfNeeded(seedOnly: true)
 }
 if robinEventsEnabled || limitResumeEnabled {
@@ -2755,7 +3214,7 @@ func rescanAfterSwitch(
 var lastSweepTime: Date = .distantPast
 let minSweepGapSec: TimeInterval = 2.0
 
-log("START targets=\(targetBundleIds.joined(separator: ",")) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms autoContinue=\(autoContinueEnabled ? 1 : 0)(text=\(autoContinueText),prefix=\(autoContinueTitlePrefixRaw.isEmpty ? "*" : autoContinueTitlePrefixRaw),cd=\(autoContinueCooldownSec)s,max=\(autoContinueMaxRetries),sweepTop=\(autoContinueSweepTopN)/\(autoContinueSweepCooldownSec)s,diag=\(autoContinueDiagWatchEnabled ? 1 : 0),struct=\(autoContinueStructuralEnabled ? 1 : 0)) limitResume=\(limitResumeEnabled ? 1 : 0)(prefix=\(limitResumeTitlePrefixRaw.isEmpty ? "-" : limitResumeTitlePrefixRaw),max=\(limitResumeMaxPerSession),gap=\(limitResumeGapSec)s,win=\(limitResumeWindowMin)m,probe=\(limitResumeProbeSec)s) autoTag=\(autoTagContinueEnabled ? 1 : 0)(prefix=\(autoTagTitlePrefixRaw),tag=\(autoTagNeedleRaw),settle=\(autoTagSettleSec)s,cd=\(autoTagCooldownSec)s,max=\(autoTagMaxRetries)) remoteReconnect=\(remoteReconnectEnabled ? 1 : 0)(prefix=\(remoteReconnectTitlePrefixRaw),text=\(remoteReconnectText),cd=\(remoteReconnectCooldownSec)s,sweep=\(remoteReconnectSweepSec)s)")
+log("START targets=\(targetBundleIds.joined(separator: ",")) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms autoContinue=\(autoContinueEnabled ? 1 : 0)(text=\(autoContinueText),prefix=\(autoContinueTitlePrefixRaw.isEmpty ? "*" : autoContinueTitlePrefixRaw),cd=\(autoContinueCooldownSec)s,max=\(autoContinueMaxRetries),sweepTop=\(autoContinueSweepTopN)/\(autoContinueSweepCooldownSec)s,diag=\(autoContinueDiagWatchEnabled ? 1 : 0),struct=\(autoContinueStructuralEnabled ? 1 : 0)) limitResume=\(limitResumeEnabled ? 1 : 0)(prefix=\(limitResumeTitlePrefixRaw.isEmpty ? "-" : limitResumeTitlePrefixRaw),max=\(limitResumeMaxPerSession),gap=\(limitResumeGapSec)s,win=\(limitResumeWindowMin)m,probe=\(limitResumeProbeSec)s) autoTag=\(autoTagContinueEnabled ? 1 : 0)(prefix=\(autoTagTitlePrefixRaw),tag=\(autoTagNeedleRaw),settle=\(autoTagSettleSec)s,cd=\(autoTagCooldownSec)s,max=\(autoTagMaxRetries)) remoteReconnect=\(remoteReconnectEnabled ? 1 : 0)(prefix=\(remoteReconnectTitlePrefixRaw),text=\(remoteReconnectText),cd=\(remoteReconnectCooldownSec)s,sweep=\(remoteReconnectSweepSec)s) remoteRestart=\(remoteRestartEnabled ? 1 : 0)(prefix=\(remoteRestartTitlePrefixRaw),reply=\(remoteRestartReplyText),maxLen=\(remoteRestartMaxMsgLen),cd=\(remoteRestartCooldownSec)s)")
 var ticks = 0
 var paused = false
 var autoPaused = false
@@ -2782,9 +3241,9 @@ while true {
     }
     autoreleasepool {
         let loopNow = Date()
-        let metaTriggers: Set<String> = (robinEventsEnabled || remoteReconnectEnabled) ? metaObserver.refreshIfNeeded(now: loopNow) : []
+        let metaTriggers: Set<String> = (robinEventsEnabled || remoteReconnectEnabled || remoteRestartEnabled) ? metaObserver.refreshIfNeeded(now: loopNow) : []
         let remoteActivityIds = metaObserver.takeRemoteActivityConvIds()
-        if remoteReconnectEnabled {
+        if remoteReconnectEnabled || remoteRestartEnabled {
             for cid in remoteActivityIds {
                 pendingRemoteReconnectConvIds.insert(cid)
                 lastRemoteReconnectInspect.removeValue(forKey: cid)
@@ -2843,12 +3302,14 @@ while true {
                     && ((autoContinueEnabled && isAutoContinueAllowedTitle(winTitlePre))
                         || (limitResumeEnabled && isLimitResumeAllowedTitle(winTitlePre))
                         || (isAutoTagRuntimeEnabled() && isAutoTagAllowedTitle(winTitlePre))
-                        || (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(winTitlePre)))
+                        || (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(winTitlePre))
+                        || (remoteRestartEnabled && isRemoteRestartAllowedTitle(winTitlePre)))
                 let resumeTextScan = limitResumeEnabled && limitResumePending && isLimitResumeAllowedTitle(winTitlePre)
-                let reconnectActivityNow = remoteReconnectEnabled
-                    && isRemoteReconnectAllowedTitle(winTitlePre)
+                let reconnectActivityNow = ((remoteReconnectEnabled && isRemoteReconnectAllowedTitle(winTitlePre))
+                        || (remoteRestartEnabled && isRemoteRestartAllowedTitle(winTitlePre)))
                     && (curSidPre.map { pendingRemoteReconnectConvIds.contains($0) } ?? false)
-                let checkCurrentErrorText = periodicTextScan || resumeTextScan || reconnectActivityNow
+                let pendingRestartReplyNow = (remoteRestartState.pendingReply != nil)
+                let checkCurrentErrorText = periodicTextScan || resumeTextScan || reconnectActivityNow || pendingRestartReplyNow
                 let tScan0 = Date()
                 let scan = scanWindow(w, collectFlags: true, watchedPrevInProgress: pendingIdleWatchConvIds, isRemoteSynced: isCurRemote, checkErrorText: checkCurrentErrorText)
                 if scan.isSettingsWindow { continue }
@@ -2874,7 +3335,7 @@ while true {
                 if scan.usedVisibleRows || !scan.inProgressConvIds.isEmpty {
                     let newlyIdle = previousInProgressConvIds.subtracting(scan.inProgressConvIds)
                     for cid in newlyIdle {
-                        if remoteReconnectEnabled {
+                        if remoteReconnectEnabled || remoteRestartEnabled {
                             pendingRemoteReconnectConvIds.insert(cid)
                             lastRemoteReconnectInspect.removeValue(forKey: cid)
                         }
@@ -2897,6 +3358,12 @@ while true {
                 let curKey = normTitle.isEmpty ? "window:\(pid)" : normTitle
                 let curSid = normTitle.isEmpty ? nil : metaObserver.titleKeyToSidebarId[normTitle]
 
+                // 0.5) 若存在重启后的待发送回报消息，优先切回触发会话并发送确认
+                if remoteRestartState.pendingReply != nil,
+                   tryDeliverPendingRestartReply(ax: ax, window: w, scan: scan, pid: pid, curKey: curKey, curSid: curSid) {
+                    continue
+                }
+
                 if checkCurrentErrorText { noteLimitStall(scan, key: curKey) }
 
                 // 1) 当前会话先找允许按钮。
@@ -2906,13 +3373,19 @@ while true {
                     continue
                 }
 
-                // 1.5) 当前会话无允许按钮：先查手机远程重连 [管理] Tab，再查断连/报错与 [Auto] 标签空闲自动恢复。
+                // 1.5) 当前会话无允许按钮：优先查对话触发重启 Gemini，再查手机远程重连 [管理] Tab，最后查断连/报错与 [Auto] 标签空闲自动恢复。
                 if scan.isStreaming {
                     autoTagIdleSince.removeValue(forKey: curKey)
                     if let att = continueAttempts[curKey], Date().timeIntervalSince(att.lastTime) > 120 {
                         continueAttempts.removeValue(forKey: curKey)
                     }
                 } else {
+                    if checkCurrentErrorText, remoteRestartEnabled, isRemoteRestartAllowedTitle(curKey),
+                       !hasUserDraft(scan) {
+                        if tryRemoteRestart(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: curSid, tag: "当前") {
+                            break
+                        }
+                    }
                     if checkCurrentErrorText, remoteReconnectEnabled, isRemoteReconnectAllowedTitle(curKey),
                        !scan.hasDenyError, !diagTailer.quotaMonitor.limited, !hasUserDraft(scan) {
                         if let sid = curSid {
@@ -2942,8 +3415,8 @@ while true {
                     }
                 }
 
-                // 1.8) 后台侧边栏 [管理] 会话远程重连巡检（独立于外部新建 Task 限额状态，严禁执行普通自动续命）。
-                if remoteReconnectEnabled, !diagTailer.quotaMonitor.limited, !hasUserDraft(scan) {
+                // 1.8) 后台侧边栏 [管理] 会话远程重启与远程重连巡检（独立于外部新建 Task 限额状态，严禁执行普通自动续命）。
+                if (remoteReconnectEnabled || remoteRestartEnabled), !hasUserDraft(scan) {
                     var selectedReconnect: (prio: Int, oldest: Date, el: AXUIElement, cid: String, name: String, rk: String)? = nil
                     for (el, cid, name, _) in scan.remoteReconnectSessions {
                         let rk = normalizeSessionKey(name)
@@ -2951,8 +3424,14 @@ while true {
                             pendingRemoteReconnectConvIds.remove(cid)
                             continue
                         }
-                        if let lastSent = reconnectAttempts[rk],
-                           now.timeIntervalSince(lastSent) < TimeInterval(remoteReconnectCooldownSec) {
+                        let canRestartHere = remoteRestartEnabled
+                            && isRemoteRestartAllowedTitle(name)
+                            && !isRestartInGlobalCooldown(state: remoteRestartState, nowEpoch: now.timeIntervalSince1970)
+                        let canReconnectHere = remoteReconnectEnabled
+                            && !diagTailer.quotaMonitor.limited
+                            && isRemoteReconnectAllowedTitle(name)
+                            && (reconnectAttempts[rk].map { now.timeIntervalSince($0) >= TimeInterval(remoteReconnectCooldownSec) } ?? true)
+                        guard canRestartHere || canReconnectHere else {
                             continue
                         }
                         let hasStoreActivity = pendingRemoteReconnectConvIds.contains(cid)
@@ -2998,17 +3477,26 @@ while true {
                             stopOnContentLoaded: true
                         )
                         var loadedRec = recHitAllow
+                        var didRestartApp = false
                         if !recHitAllow, let wr = recRescan, let ww = recWin {
                             loadedRec = (wr.composerInput != nil && (wr.textRowsChecked > 0 || !wr.latestUserText.isEmpty)) || wr.isStreaming || wr.hasDenyError
                             let wt = str(ww, "AXTitle").replacingOccurrences(of: "\n", with: " ")
                             log("  重连巡检结果 [\(wt.prefix(40))] streaming=\(wr.isStreaming) deny=\(wr.hasDenyError) latestUser=[\(wr.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] input=\(wr.composerInput != nil)")
-                            if !wr.isStreaming && !wr.hasDenyError && !diagTailer.quotaMonitor.limited {
-                                _ = tryRemoteReconnect(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后")
+                            if !wr.isStreaming {
+                                if remoteRestartEnabled && isRemoteRestartAllowedTitle(target.rk),
+                                   tryRemoteRestart(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后") {
+                                    didRestartApp = true
+                                } else if remoteReconnectEnabled && isRemoteReconnectAllowedTitle(target.rk) && !wr.hasDenyError && !diagTailer.quotaMonitor.limited {
+                                    _ = tryRemoteReconnect(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后")
+                                }
                             }
                         } else if !recHitAllow {
                             log("  重连巡检结果 [\(target.name.prefix(40))] rescan=nil")
                         }
                         pendingRemoteReconnectConvIds.remove(target.cid)
+                        if didRestartApp {
+                            break
+                        }
                         if loadedRec {
                             remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
                             lastRemoteReconnectInspect[target.cid] = Date()

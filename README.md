@@ -23,8 +23,9 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 - 🚩 **多会话自动跳转**：扫描 UI 树中带有「需要注意」标记的红色旗帜会话，优先处理当前会话，当前会话无待办时自动跳转至带旗会话并完成批准（具备冷却防抖，避免因用量限额导致的无效空跳）。
 - 🔕 **非侵入式执行**：纯通过 macOS Accessibility API 执行 `AXPress`，不移动鼠标指针、不抢夺系统焦点、不模拟键盘全局击键。
 - 🛡️ **持久化代码签名**：自动在本地登录钥匙串创建并配置专属自签名代码签名证书，固定 Designated Requirement。无论后续如何重编译或更新代码，辅助功能授权永久生效，绝不掉权。
-- 📊 **SwiftBar 菜单栏插件**：实时显示监控状态（运行/暂停/离线）、今日自动点击/续命/远程重连上线次数与派发队列状态，支持菜单一键暂停、恢复、重启服务与快速查阅日志。
+- 📊 **SwiftBar 菜单栏插件**：实时显示监控状态（运行/暂停/离线）、今日自动点击/续命/远程重连上线/远程重启次数与派发队列状态，支持菜单一键暂停、恢复、重启 Gemini 客户端、重启服务与快速查阅日志。
 - 📱 **手机远程指令触发 `[管理]` Tab 客户端重连上线**：在手机端向 `[管理]` 会话发送包含重连关键字（如 `重连上线`、`客户端重连`、`连上本机`）的短消息时，Mac 端自动在对应 `[管理]` 会话输入框填入并发送 `连接上了`，把本机工作区重新挂载在线；内置启动历史基线、自身消息排除、长度与元讨论保护及冷却机制，严格隔离于 `[进行中]` 自动续命通道，绝不会向 `[管理]` 会话乱发 `继续`。
+- 🔄 **对话关键词远程重启 Gemini 客户端 (`REMOTE_RESTART`) + CLI / SwiftBar 一键重启**：在 `[管理]` 会话发送短令（如 `重启 Gemini`、`重启客户端`、`restart gemini`）时，守护进程礼让运行中的派发队列后优雅退出并重新拉起 `Gemini.app`，窗口就绪后自动切回触发会话回复 `Gemini 已重启并连接上了`；内置落盘持久化签名去重与全局冷却（`~/.gemini-allow.restart-state.json`）、启动历史基线保护与严格元讨论/长度过滤三层防连环重启机制，同时支持 `gemini-allow --restart-gemini` 与 SwiftBar 菜单一键重启。
 - 🩺 **iOS 真机崩溃与 Jetsam 沙盒外桥接 (`ios-crash-bridge`)**：通过宿主机 LaunchAgent (`local.ios-crash-bridge`) 监听 `/tmp/ios-crash-bridge/requests/`，支持 `pymobiledevice3` / `idevicecrashreport -k` / `xcrun devicectl` / `CrashReporter/MobileDevice` 多后端增量拉取，同时解析 `bug_type 309` Crash 与 `bug_type 298` Jetsam 内存强杀，并经 `dwarfdump --uuid` 严格校验后调用 `xcrun atos` 输出 LLM 友好的 `/tmp/ios-crash-bridge/latest/summary.md`。
 - ⚙️ **外部配置解耦**：匹配规则、会话重试间隔、心跳频率与远程重连策略均保存在 `~/.gemini-allow.conf`，热修改免重编译。
 
@@ -129,6 +130,10 @@ cd gemini-allow
 - **查看实时日志**：
   ```bash
   tail -f ~/Library/Logs/gemini-allow.log
+  ```
+- **重启 Gemini 客户端**（CLI / SwiftBar 一键重启）：
+  ```bash
+  gemini-allow --restart-gemini   # 或: gemini-allow restart-gemini
   ```
 - **重启服务**：
   ```bash

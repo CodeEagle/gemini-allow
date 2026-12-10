@@ -63,6 +63,10 @@ case "$1" in
         /bin/launchctl kickstart -k "gui/$(/usr/bin/id -u)/$LABEL"
         exit 0
         ;;
+    restart-gemini)
+        [ -x "$BIN" ] && "$BIN" --restart-gemini >/dev/null 2>&1 || true
+        exit 0
+        ;;
     log)
         /usr/bin/open "$LOG"
         exit 0
@@ -136,6 +140,7 @@ COUNT=0
 CONTINUE_COUNT=0
 AUTO_CONTINUE_COUNT=0
 RECONNECT_COUNT=0
+RESTART_GEMINI_COUNT=0
 if [ -f "$LOG" ]; then
     COUNT=$(/usr/bin/grep -c "^$TODAY.*PRESS" "$LOG" 2>/dev/null)
     [ -n "$COUNT" ] || COUNT=0
@@ -145,6 +150,8 @@ if [ -f "$LOG" ]; then
     [ -n "$AUTO_CONTINUE_COUNT" ] || AUTO_CONTINUE_COUNT=0
     RECONNECT_COUNT=$(/usr/bin/grep -c "^$TODAY.*RECONNECT\[" "$LOG" 2>/dev/null)
     [ -n "$RECONNECT_COUNT" ] || RECONNECT_COUNT=0
+    RESTART_GEMINI_COUNT=$(/usr/bin/grep -c "^$TODAY.*RESTART_GEMINI\[" "$LOG" 2>/dev/null)
+    [ -n "$RESTART_GEMINI_COUNT" ] || RESTART_GEMINI_COUNT=0
 fi
 
 # 限额(5h limit)状态与限额恢复续命统计（需 AUTO_RESUME_AFTER_LIMIT=1）
@@ -359,6 +366,9 @@ fi
 printf '今日已自动点 %s 次 | size=11\n' "$COUNT"
 printf '今日已自动续命 %s 次 | size=11\n' "$CONTINUE_COUNT"
 printf '今日远程重连上线 %s 次 | size=11\n' "$RECONNECT_COUNT"
+if [ "$RESTART_GEMINI_COUNT" -gt 0 ] 2>/dev/null; then
+    printf '今日远程重启 Gemini %s 次 | size=11\n' "$RESTART_GEMINI_COUNT"
+fi
 if [ "$LIMITED" = 1 ]; then
     printf '额度限额中：恢复后将自动续命 [进行中] 会话 | size=11 color=orange\n'
 fi
@@ -395,6 +405,7 @@ if [ "$PAUSED" = 1 ]; then
 else
     printf '暂停监控 | bash="%s" param1=toggle terminal=false refresh=true\n' "$SELF"
 fi
+printf '重启 Gemini 客户端 | bash="%s" param1=restart-gemini terminal=false refresh=true\n' "$SELF"
 printf '重启服务 | bash="%s" param1=restart terminal=false refresh=true\n' "$SELF"
 printf '查看日志 | bash="%s" param1=log terminal=false refresh=true\n' "$SELF"
 printf -- '---\n'
