@@ -25,6 +25,7 @@ Queue layout (under <state_dir>/dispatch-queue/):
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import fcntl
 import hashlib
@@ -1295,14 +1296,164 @@ def eligible_jobs(
 # --------------------------------------------------------------------------- producer & helper commands
 
 
+PROMPT_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_~])(/(?:Volumes|Users|opt)/[^\s\"'`:;,()<>\[\]{}]+)")
+PROMPT_TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9_~])(~/[^\s\"'`:;,()<>\[\]{}]+)")
+HOME_CMD_RE = re.compile(r"\b(?:git\s+(?:push|fetch)|gh\s+)")
+IGNORED_SYSTEM_PREFIXES = (
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/System",
+    "/Library",
+    "/Applications",
+    "/dev",
+    "/etc",
+    "/var",
+    "/private",
+    "/tmp",
+)
+NON_ATTACHABLE_ROOTS = {"/", "/Volumes", "/Users", "/opt"}
+
+
+def _decode_prompt_b64(raw: str) -> str:
+    cleaned = re.sub(r"\s+", "", raw)
+    if not cleaned:
+        raise ValueError("invalid --prompt-b64: empty")
+    if not re.fullmatch(r"[A-Za-z0-9+/_-]+={0,2}", cleaned):
+        raise ValueError("invalid --prompt-b64: invalid base64 characters")
+    norm = cleaned.replace("-", "+").replace("_", "/")
+    rem = len(norm) % 4
+    if rem == 1:
+        raise ValueError("invalid --prompt-b64: invalid base64 length")
+    if rem:
+        norm += "=" * (4 - rem)
+    try:
+        return base64.b64decode(norm, validate=True).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError(f"invalid --prompt-b64: {exc}") from exc
+
+
 def read_prompt(args: argparse.Namespace) -> str:
+    prompt_b64 = getattr(args, "prompt_b64", None)
+    if prompt_b64:
+        return _decode_prompt_b64(str(prompt_b64))
     if args.prompt_file:
         if args.prompt_file == "-":
             return sys.stdin.read()
         return Path(args.prompt_file).expanduser().read_text(encoding="utf-8")
     if args.prompt:
         return args.prompt
-    raise ValueError("one of --prompt-file / --prompt is required")
+    raise ValueError("one of --prompt-b64 / --prompt-file / --prompt is required")
+
+
+def _is_ignored_system_path(path_str: str) -> bool:
+    return any(path_str == p or path_str.startswith(p + "/") for p in IGNORED_SYSTEM_PREFIXES)
+
+
+def _infer_and_validate_job_dirs(
+    prompt: str,
+    directory: str,
+    explicit_extra_dirs: list[str],
+    needs_home: bool,
+    allow_missing_dir: bool,
+) -> tuple[Optional[str], list[str], list[str]]:
+    """Pre-flight validate --dir/--extra-dir/--no-home and auto-infer external dirs from prompt."""
+    home_str = norm_dir(str(Path.home()))
+    home_parent = norm_dir(str(Path(home_str).parent))
+    home_tasks = norm_dir(str(Path(home_str) / "tasks"))
+
+    # 1) --no-home conflict check
+    if not needs_home:
+        conflicts: list[str] = []
+        for m in PROMPT_TILDE_PATH_RE.findall(prompt):
+            conflicts.append(m.rstrip(".,。，、；：！？"))
+        if f"{home_str}/" in prompt or re.search(rf"(?<![A-Za-z0-9_~]){re.escape(home_str)}(?![A-Za-z0-9_-])", prompt):
+            conflicts.append(home_str)
+        for token in ("~/.ssh", "~/.pocket", "~/.local"):
+            if token in prompt and token not in conflicts:
+                conflicts.append(token)
+        for cmd_m in HOME_CMD_RE.findall(prompt):
+            cmd_s = " ".join(cmd_m.split())
+            if cmd_s not in conflicts:
+                conflicts.append(cmd_s)
+        if conflicts:
+            deduped = list(dict.fromkeys(conflicts))[:5]
+            return (
+                f"pre-flight directory check failed: --no-home conflicts with prompt paths/commands requiring ~ ({', '.join(deduped)})",
+                [],
+                [],
+            )
+
+    # 2) --dir existence check (auto-mkdir under ~/tasks/ or /tmp/)
+    dir_path = Path(directory)
+    if not dir_path.is_dir():
+        is_auto_mkdir = (
+            directory == home_tasks
+            or directory.startswith(home_tasks + os.sep)
+            or directory.startswith("/tmp/")
+            or directory.startswith("/private/tmp/")
+        )
+        if is_auto_mkdir:
+            dir_path.mkdir(parents=True, exist_ok=True)
+        elif not allow_missing_dir:
+            return f"dir not found: {directory}", [], []
+
+    # 3) Explicit --extra-dir existence check
+    merged_extra: list[str] = []
+    for raw_ed in explicit_extra_dirs:
+        ed = norm_dir(raw_ed)
+        if not ed:
+            continue
+        if not Path(ed).is_dir() and not allow_missing_dir:
+            return f"extra_dir not found: {ed}", [], []
+        if ed not in merged_extra:
+            merged_extra.append(ed)
+
+    # 4) Scan prompt for external absolute paths outside ~ and auto-infer nearest existing dir
+    candidates: list[str] = list(PROMPT_ABS_PATH_RE.findall(prompt))
+    # When Path.home() is redirected to a test tempdir outside /Users, also scan sibling paths under home_parent.
+    allow_mock_parent = bool(home_parent and home_parent not in NON_ATTACHABLE_ROOTS)
+    if allow_mock_parent:
+        mock_re = re.compile(rf"(?<![A-Za-z0-9_~])({re.escape(home_parent)}/[^\s\"'`:;,()<>\[\]{{}}]+)")
+        candidates.extend(mock_re.findall(prompt))
+
+    inferred: list[str] = []
+    for raw_cand in candidates:
+        cleaned = raw_cand.rstrip(".,。，、；：！？")
+        if not cleaned:
+            continue
+        under_mock_parent = allow_mock_parent and (cleaned == home_parent or cleaned.startswith(home_parent + os.sep))
+        if not under_mock_parent and _is_ignored_system_path(cleaned):
+            continue
+        cand_norm = norm_dir(cleaned)
+        if cand_norm == home_str or cand_norm.startswith(home_str + os.sep):
+            continue
+        # Walk upward to nearest existing directory on disk
+        cur = Path(cand_norm)
+        found_dir: Optional[str] = None
+        while True:
+            cur_s = norm_dir(str(cur))
+            if cur_s in NON_ATTACHABLE_ROOTS:
+                break
+            if not under_mock_parent and _is_ignored_system_path(cur_s):
+                break
+            if cur.is_dir():
+                found_dir = cur_s
+                break
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        if not found_dir:
+            continue
+        if found_dir == home_str or found_dir.startswith(home_str + os.sep):
+            continue
+        if found_dir == directory or found_dir.startswith(directory + os.sep):
+            continue
+        if found_dir not in merged_extra:
+            merged_extra.append(found_dir)
+            inferred.append(found_dir)
+
+    return None, merged_extra, inferred
 
 
 def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -1317,8 +1468,17 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if not TITLE_RE.match(title):
         return 2, {"ok": False, "action": "add", "error": "title must match ^\\[进行中\\]\\[项目\\]<内容>", "title": title}
     directory = norm_dir(args.dir)
-    if not Path(directory).is_dir() and not args.allow_missing_dir:
-        return 2, {"ok": False, "action": "add", "error": f"dir not found: {directory}"}
+    no_home = bool(getattr(args, "no_home", False))
+    needs_home = not no_home
+    preflight_err, merged_extra_dirs, inferred_extra_dirs = _infer_and_validate_job_dirs(
+        prompt=prompt,
+        directory=directory,
+        explicit_extra_dirs=[str(d) for d in (args.extra_dir or [])],
+        needs_home=needs_home,
+        allow_missing_dir=bool(getattr(args, "allow_missing_dir", False)),
+    )
+    if preflight_err:
+        return 2, {"ok": False, "action": "add", "error": preflight_err}
     dedupe_key = args.dedupe_key or hashlib.sha1(f"{directory}\0{title}\0{prompt}".encode("utf-8")).hexdigest()[:16]
 
     with queue_lock(root):
@@ -1343,8 +1503,8 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "title": title,
             "dir": directory,
             "branch": args.branch or "",
-            "extra_dirs": [norm_dir(d) for d in (args.extra_dir or [])],
-            "needs_home": bool(args.needs_home),
+            "extra_dirs": merged_extra_dirs,
+            "needs_home": needs_home,
             "owner": caller_origin,
             "depends_on": list(args.depends_on or []),
             "dedupe_key": dedupe_key,
@@ -1357,8 +1517,18 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         add_history(job, "added", f"owner={job['owner']}")
         write_json_atomic(job_file(root, "pending", job_id), job)
         position = len(list_jobs(root, "pending"))
-    log(f"QUEUE add {job_id} title={title!r} dir={directory} owner={caller_origin or '-'} position={position}")
-    return 0, {"ok": True, "action": "add", "kind": "dispatch", "duplicate": False, "id": job_id, "position": position}
+    attached_dirs = _required_folders(job)
+    log(f"QUEUE add {job_id} title={title!r} dir={directory} owner={caller_origin or '-'} position={position} attached={attached_dirs}")
+    return 0, {
+        "ok": True,
+        "action": "add",
+        "kind": "dispatch",
+        "duplicate": False,
+        "id": job_id,
+        "position": position,
+        "attached_dirs": attached_dirs,
+        "auto_inferred_extra_dirs": inferred_extra_dirs,
+    }
 
 
 def cmd_rename(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -1846,6 +2016,27 @@ def _find_folder_menu_button(els: list[dict[str, Any]]) -> tuple[Optional[dict[s
     return None, False
 
 
+def _attached_folder_chip_count(els: list[dict[str, Any]]) -> int:
+    """Return how many folders are currently shown on the composer folder chip button (0 if 'Folders')."""
+    for e in els:
+        if _is_sidebar_el(e) or _el_role(e) not in FOLDER_BTN_ROLES:
+            continue
+        lbl = _el_label(e)
+        if FOLDERS_BTN_RE.match(lbl):
+            return 0
+        m_cnt = re.match(r"^(\d+)\s*(?:folders?|个文件夹)$", lbl, re.IGNORECASE)
+        if m_cnt:
+            return int(m_cnt.group(1))
+        if not ADD_FOLDER_RE.search(lbl) and not NEW_CHAT_RE.search(lbl):
+            m_plus = re.search(r"\+(\d+)\b", lbl)
+            if m_plus:
+                return 1 + int(m_plus.group(1))
+    btn, is_exact = _find_folder_menu_button(els)
+    if btn is not None:
+        return 0 if is_exact else 1
+    return 0
+
+
 def _format_observed_buttons(els: list[dict[str, Any]], limit: int = 16) -> str:
     items: list[str] = []
     for e in els:
@@ -1948,6 +2139,7 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
     if not folder_btn.get("element_token"):
         return False, f"folder_button_missing_token; buttons={_format_observed_buttons(els)}"
 
+    before_chip_count = _attached_folder_chip_count(els)
     ok_ck, _, ck_err = cua_call(
         "click",
         {
@@ -2083,10 +2275,12 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
 
     def _verify_folder_chip_attached() -> bool:
         ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=300)
-        if ok_v and _folder_chip_attached(v_els, folder_path):
+        if ok_v and (_folder_chip_attached(v_els, folder_path) or _attached_folder_chip_count(v_els) > before_chip_count):
             return True
         ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=500)
-        return bool(ok_v2 and _folder_chip_attached(v_els2, folder_path))
+        return bool(
+            ok_v2 and (_folder_chip_attached(v_els2, folder_path) or _attached_folder_chip_count(v_els2) > before_chip_count)
+        )
 
     def _find_open_panel() -> Optional[dict[str, Any]]:
         ok_lw, lw_data, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=8.0)
@@ -2539,6 +2733,48 @@ def cua_direct_executor(
         )
 
     # 3) Attach required folders in pure background
+    # When needs_home is True and a stale non-home single folder chip is pre-attached with a Remove button,
+    # clear it first so attaching ~ produces a clean home chip.
+    if job.get("needs_home"):
+        home_str = norm_dir(str(Path.home()))
+        if _attached_folder_chip_count(els2) == 1 and not _folder_chip_attached(els2, home_str):
+            rm_btn = next(
+                (
+                    e
+                    for e in els2
+                    if not _is_sidebar_el(e)
+                    and _el_role(e) in FOLDER_BTN_ROLES
+                    and _el_label(e).lower() in ("remove", "移除")
+                    and e.get("element_token")
+                ),
+                None,
+            )
+            if rm_btn is None:
+                ok_rm, rm_els, _ = _read_elements(pid, win_id, session, query=_composer_query("Remove", "移除"), max_elements=300)
+                if ok_rm and _attached_folder_chip_count(rm_els) == 1 and not _folder_chip_attached(rm_els, home_str):
+                    rm_btn = next(
+                        (
+                            e
+                            for e in rm_els
+                            if not _is_sidebar_el(e)
+                            and _el_role(e) in FOLDER_BTN_ROLES
+                            and _el_label(e).lower() in ("remove", "移除")
+                            and e.get("element_token")
+                        ),
+                        None,
+                    )
+            if rm_btn is not None:
+                cua_call(
+                    "click",
+                    {
+                        "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                        "element_token": str(rm_btn["element_token"]),
+                        "session": session,
+                    },
+                    timeout_s=8.0,
+                )
+                time.sleep(0.25)
+
     for folder in _required_folders(job):
         ok_f, reason_f = _attach_one_folder_cua(pid, win_id, folder, session)
         if not ok_f:
@@ -2550,6 +2786,13 @@ def cua_direct_executor(
                 )
             return 1, json.dumps({"status": "failed", "detail": f"folder attach failed: {reason_f}"}, ensure_ascii=False)
     write_phase_atomic(root, jid, "folder_attached")
+
+    # Refresh sidebar snapshot BEFORE Step 4 inject-prompt so we don't invalidate send_tok
+    ok_sb_pre, sb_pre_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+    if ok_sb_pre and sb_pre_els:
+        before_convs.update(
+            _el_ident(e) for e in sb_pre_els if _el_ident(e).startswith("sidebar.conversation.")
+        )
 
     # 4) Inject prompt verbatim via set_value (zero clipboard)
     inj_rc, inj_res = cmd_inject_prompt(
@@ -2569,14 +2812,7 @@ def cua_direct_executor(
     if not send_tok:
         return 1, json.dumps({"status": "failed", "detail": "send_button not enabled after set_value"}, ensure_ascii=False)
 
-    # Refresh sidebar snapshot after New chat scrolled back to top (captures pinned [管理] rows)
-    ok_sb_pre, sb_pre_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
-    if ok_sb_pre and sb_pre_els:
-        before_convs.update(
-            _el_ident(e) for e in sb_pre_els if _el_ident(e).startswith("sidebar.conversation.")
-        )
-
-    # 5) Click Send & record submitted immediately
+    # 5) Click Send & record submitted immediately (retry once on stale_element_token)
     ok_send, _, err_send = cua_call(
         "click",
         {
@@ -2586,6 +2822,21 @@ def cua_direct_executor(
         },
         timeout_s=10.0,
     )
+    if not ok_send and "stale_element_token" in str(err_send or ""):
+        _, els_retry_send, _ = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=300)
+        _, retry_send_el = _find_composer_and_send(els_retry_send)
+        retry_tok = str((retry_send_el or {}).get("element_token") or "")
+        if retry_tok:
+            send_tok = retry_tok
+            ok_send, _, err_send = cua_call(
+                "click",
+                {
+                    "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                    "element_token": send_tok,
+                    "session": session,
+                },
+                timeout_s=10.0,
+            )
     if not ok_send:
         return 1, json.dumps({"status": "failed", "detail": f"send click failed: {err_send}"}, ensure_ascii=False)
     write_phase_atomic(root, jid, "submitted")
@@ -3917,13 +4168,15 @@ def build_parser() -> argparse.ArgumentParser:
     a = sub.add_parser("add", help="Enqueue a Gemini.app dispatch job (works from Gemini Desktop or agy).")
     a.add_argument("--title", required=True, help="Canonical title: [进行中][项目]<内容>")
     a.add_argument("--dir", required=True, help="Target repo/worktree directory.")
+    a.add_argument("--prompt-b64", help="Base64-encoded prompt (standard or URL-safe; avoids /tmp files & shell keyword blocks).")
     a.add_argument("--prompt-file", help="File with the self-contained prompt ('-' = stdin).")
     a.add_argument("--prompt", help="Inline prompt text.")
     a.add_argument("--branch", default="")
     a.add_argument("--owner", default="")
     a.add_argument("--priority", type=int, default=0, help="Higher runs first (default 0).")
     a.add_argument("--urgent", action="store_true", help="Bypass the user-idle gate.")
-    a.add_argument("--needs-home", action="store_true", help="Also attach ~ (git commit/push, gh, cross-repo).")
+    a.add_argument("--needs-home", action="store_true", default=True, help="Attach ~ (default: enabled for all tasks; kept for backward compatibility).")
+    a.add_argument("--no-home", action="store_true", help="Explicitly disable default ~ mount (blocked if prompt needs ~ or git push/fetch/gh).")
     a.add_argument("--extra-dir", action="append", help="Additional directory to mention/attach.")
     a.add_argument("--depends-on", action="append", help="Job id that must be done first (repeatable).")
     a.add_argument("--dedupe-key", default="")

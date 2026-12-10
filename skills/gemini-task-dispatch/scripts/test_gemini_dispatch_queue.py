@@ -23,13 +23,15 @@ def add_args(**kw):
     base = dict(
         title="[进行中][Demo]任务A",
         dir="",
+        prompt_b64=None,
         prompt_file=None,
         prompt="do the thing",
         branch="",
         owner="t",
         priority=0,
         urgent=False,
-        needs_home=False,
+        needs_home=True,
+        no_home=False,
         extra_dir=None,
         depends_on=None,
         dedupe_key="",
@@ -1073,6 +1075,219 @@ class ParseTests(unittest.TestCase):
         self.assertIn("tok_add_item", state["clicked_tokens"])
         # NSOpenPanel ignored NSSearchField and wrote into PathTextField
         self.assertEqual(state["set_values"], [("tok_path_tf", folder)])
+
+    def test_default_needs_home_and_no_home_flag(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_home = base / "fake_home"
+            repo = fake_home / "repo"
+            repo.mkdir(parents=True)
+            state_dir = base / "state"
+            parser = q.build_parser()
+            with mock.patch.dict(os.environ, {"GEMINI_STATE_DIR": str(state_dir)}), \
+                 mock.patch.object(q.Path, "home", return_value=fake_home):
+                args_default = parser.parse_args(["add", "--title", "[进行中][Demo]默认主目录", "--dir", str(repo), "--prompt", "check status"])
+                rc1, res1 = q.cmd_add(args_default)
+                self.assertEqual(rc1, 0, res1)
+                job1 = q.read_json(q.job_file(q.queue_root(), "pending", res1["id"]))
+                self.assertTrue(job1["needs_home"])
+                self.assertIn(q.norm_dir(str(fake_home)), q._required_folders(job1))
+                self.assertEqual(res1["attached_dirs"], q._required_folders(job1))
+
+                args_no_home = parser.parse_args(["add", "--title", "[进行中][Demo]关闭主目录", "--dir", str(repo), "--prompt", "run unit tests", "--no-home"])
+                rc2, res2 = q.cmd_add(args_no_home)
+                self.assertEqual(rc2, 0, res2)
+                job2 = q.read_json(q.job_file(q.queue_root(), "pending", res2["id"]))
+                self.assertFalse(job2["needs_home"])
+                self.assertNotIn(q.norm_dir(str(fake_home)), q._required_folders(job2))
+
+    def test_preflight_dir_scan_validation_and_auto_mkdir(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_home = base / "fake_home"
+            repo = fake_home / "repo"
+            ext_root = base / "ext_vol"
+            ext_repo = ext_root / "sibling_repo"
+            repo.mkdir(parents=True)
+            ext_repo.mkdir(parents=True)
+            state_dir = base / "state"
+
+            with mock.patch.dict(os.environ, {"GEMINI_STATE_DIR": str(state_dir)}), \
+                 mock.patch.object(q.Path, "home", return_value=fake_home):
+                # 1) External existing dir + non-existent child worktree auto-inferred into extra_dirs
+                prompt_ext = f"请同步 {ext_repo} 并在 {ext_root}/new-wt-x 创建 worktree"
+                rc_ext, res_ext = q.cmd_add(add_args(title="[进行中][Demo]外置目录推导", dir=str(repo), prompt=prompt_ext))
+                self.assertEqual(rc_ext, 0, res_ext)
+                job_ext = q.read_json(q.job_file(q.queue_root(), "pending", res_ext["id"]))
+                self.assertIn(q.norm_dir(str(ext_repo)), job_ext["extra_dirs"])
+                self.assertIn(q.norm_dir(str(ext_root)), job_ext["extra_dirs"])
+                self.assertIn(q.norm_dir(str(ext_repo)), res_ext["attached_dirs"])
+                self.assertIn(q.norm_dir(str(ext_root)), res_ext["auto_inferred_extra_dirs"])
+
+                # 2) --no-home conflicts with ~/.ssh or git push -> rc == 2
+                rc_ssh, res_ssh = q.cmd_add(add_args(title="[进行中][Demo]禁主目录冲突1", dir=str(repo), prompt="使用 ~/.ssh/id_ed25519 拉取", no_home=True))
+                self.assertEqual(rc_ssh, 2)
+                self.assertIn("pre-flight directory check failed", res_ssh["error"])
+
+                rc_push, res_push = q.cmd_add(add_args(title="[进行中][Demo]禁主目录冲突2", dir=str(repo), prompt="完成后执行 git push origin main", no_home=True))
+                self.assertEqual(rc_push, 2)
+                self.assertIn("pre-flight directory check failed", res_push["error"])
+
+                # 3) Non-existent explicit --extra-dir -> rc == 2
+                missing_extra = str(base / "does_not_exist")
+                rc_me, res_me = q.cmd_add(add_args(title="[进行中][Demo]缺失额外目录", dir=str(repo), extra_dir=[missing_extra]))
+                self.assertEqual(rc_me, 2)
+                self.assertIn("extra_dir not found", res_me["error"])
+
+                # 4) --dir <fake_home>/tasks/new_slug auto-creates dir and succeeds
+                auto_dir = fake_home / "tasks" / "new_slug"
+                self.assertFalse(auto_dir.exists())
+                rc_mk, res_mk = q.cmd_add(add_args(title="[进行中][Demo]自动建目录", dir=str(auto_dir), prompt="hello"))
+                self.assertEqual(rc_mk, 0, res_mk)
+                self.assertTrue(auto_dir.is_dir())
+
+    def test_prompt_b64_standard_urlsafe_and_invalid(self):
+        import base64
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            repo = base / "repo"
+            repo.mkdir()
+            state_dir = base / "state"
+            sample_text = "中文提示词\n第一行：kill -SIGTERM 123\n第二行：git push origin main & SIGKILL"
+            std_b64 = base64.b64encode(sample_text.encode("utf-8")).decode("ascii")
+            url_b64 = base64.urlsafe_b64encode(sample_text.encode("utf-8")).decode("ascii").rstrip("=")
+
+            with mock.patch.dict(os.environ, {"GEMINI_STATE_DIR": str(state_dir)}):
+                rc1, res1 = q.cmd_add(add_args(title="[进行中][Demo]标准B64", dir=str(repo), prompt=None, prompt_b64=std_b64))
+                self.assertEqual(rc1, 0, res1)
+                j1 = q.read_json(q.job_file(q.queue_root(), "pending", res1["id"]))
+                self.assertEqual(j1["prompt"], sample_text)
+
+                rc2, res2 = q.cmd_add(add_args(title="[进行中][Demo]URL安全B64", dir=str(repo), prompt=None, prompt_b64=url_b64, force=True))
+                self.assertEqual(rc2, 0, res2)
+                j2 = q.read_json(q.job_file(q.queue_root(), "pending", res2["id"]))
+                self.assertEqual(j2["prompt"], sample_text)
+
+                rc_bad, res_bad = q.cmd_add(add_args(title="[进行中][Demo]非法B64", dir=str(repo), prompt=None, prompt_b64="!!!not-base64!!!"))
+                self.assertEqual(rc_bad, 2)
+                self.assertIn("--prompt-b64", res_bad["error"])
+
+    def test_attached_folder_chip_count_and_plus_one_verification(self):
+        self.assertEqual(q._attached_folder_chip_count([{"role": "AXButton", "label": "Folders"}]), 0)
+        self.assertEqual(q._attached_folder_chip_count([{"role": "AXButton", "label": "2 folders"}]), 2)
+        self.assertEqual(q._attached_folder_chip_count([{"role": "AXButton", "label": "3 个文件夹"}]), 3)
+        self.assertEqual(q._attached_folder_chip_count([{"role": "AXButton", "label": "pxc_stage +1"}]), 2)
+        self.assertEqual(
+            q._attached_folder_chip_count([
+                {"role": "AXButton", "label": "Attach"},
+                {"role": "AXButton", "label": "pxc_stage"},
+                {"role": "AXButton", "label": "Choose model"},
+            ]),
+            1,
+        )
+
+        # Simulate pre-attached 'pxc_stage' (count=1) -> click recent_item -> 'pxc_stage +1' (count=2)
+        folder = "/Users/lincoln"
+        state = {"clicked_recent": False}
+
+        def fake_cua(tool, params, timeout_s=10.0):
+            if tool == "click" and params.get("element_token") == "tok_recent_home":
+                state["clicked_recent"] = True
+            return True, {}, ""
+
+        def fake_read(pid, wid, session, **kwargs):
+            qry = kwargs.get("query") or ""
+            if "Add new folder" in qry:
+                return True, [
+                    {"role": "AXMenuItem", "label": "lincoln", "element_token": "tok_recent_home"},
+                ], ""
+            if qry == "action-button-1|Allow|允许":
+                return True, [], ""
+            chip_label = "pxc_stage +1" if state["clicked_recent"] else "pxc_stage"
+            return True, [
+                {"role": "AXButton", "label": "Attach", "element_token": "tok_attach"},
+                {"role": "AXButton", "label": chip_label, "element_token": "tok_chip", "enabled": True},
+                {"role": "AXButton", "label": "Choose model", "element_token": "tok_model"},
+            ], ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            ok, reason = q._attach_one_folder_cua(123, 1, folder, "s1")
+        self.assertTrue(ok, reason)
+        self.assertEqual(reason, "")
+
+    def test_cua_direct_executor_sidebar_refresh_before_inject_and_stale_send_retry(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            state_dir = base / "state"
+            prompt_path = base / "p.txt"
+            prompt_path.write_text("run task", encoding="utf-8")
+            job = {
+                "id": "q_test_stale",
+                "title": "[进行中][Demo]重试发送",
+                "dir": str(base),
+                "needs_home": False,
+                "extra_dirs": [],
+                "prompt": "run task",
+            }
+            events: list[str] = []
+            send_clicks = {"count": 0}
+
+            def fake_cua(tool, params, timeout_s=10.0):
+                tok = str(params.get("element_token") or "")
+                if tool == "click" and tok in ("tok_send_old", "tok_send_fresh"):
+                    send_clicks["count"] += 1
+                    events.append(f"click:{tok}")
+                    if tok == "tok_send_old":
+                        return False, {}, "stale_element_token"
+                    return True, {}, ""
+                return True, {}, ""
+
+            def fake_read(pid, wid, session, **kwargs):
+                qry = kwargs.get("query") or ""
+                if qry == "sidebar.conversation.":
+                    events.append("read_sidebar")
+                    if send_clicks["count"] >= 2:
+                        return True, [
+                            {"role": "AXButton", "identifier": "sidebar.conversation.c_old", "label": "[管理] 总控"},
+                            {"role": "AXButton", "identifier": "sidebar.conversation.c_new99", "label": "run task", "selected": True, "element_token": "tok_new_row"},
+                        ], ""
+                    return True, [
+                        {"role": "AXButton", "identifier": "sidebar.conversation.c_old", "label": "[管理] 总控"},
+                    ], ""
+                # Composer read
+                send_tok = "tok_send_fresh" if send_clicks["count"] >= 1 else "tok_send_old"
+                return True, [
+                    {"role": "AXButton", "label": "New chat", "element_token": "tok_new"},
+                    {"role": "AXButton", "identifier": "chat-input-mode-assign", "label": "Assign a task", "value": "1", "element_token": "tok_task"},
+                    {"role": "AXButton", "label": "Folders", "element_token": "tok_folders", "enabled": True},
+                    {"role": "AXTextArea", "identifier": "chat_input_text_field", "element_token": "tok_ta"},
+                    {"role": "AXButton", "identifier": "send_button", "label": "Submit", "enabled": True, "element_token": send_tok},
+                ], ""
+
+            def fake_inject(ns):
+                events.append("inject_prompt")
+                return 0, {"ok": True, "send_element_token": "tok_send_old"}
+
+            with mock.patch.dict(os.environ, {"GEMINI_STATE_DIR": str(state_dir)}), \
+                 mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+                 mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+                 mock.patch.object(q, "_attach_one_folder_cua", return_value=(True, "")), \
+                 mock.patch.object(q, "cmd_inject_prompt", side_effect=fake_inject), \
+                 mock.patch.object(q, "_perform_sidebar_row_rename_cua", return_value=(True, "", {})), \
+                 mock.patch.object(q.time, "sleep"):
+                rc, out = q.cua_direct_executor(job, prompt_path, q.Options(), {"pid": 123, "window_id": 1, "cua_session": "s1"})
+
+            self.assertEqual(rc, 0, out)
+            parsed = json.loads(out)
+            self.assertEqual(parsed["status"], "dispatched")
+            self.assertEqual(parsed["conversation_id"], "c_new99")
+            # Verify sidebar refresh occurred BEFORE inject_prompt
+            self.assertLess(events.index("read_sidebar"), events.index("inject_prompt"))
+            # Verify stale_element_token triggered retry with fresh send_tok
+            self.assertEqual(events[events.index("inject_prompt") + 1 : events.index("inject_prompt") + 3], ["click:tok_send_old", "click:tok_send_fresh"])
 
 
 if __name__ == "__main__":

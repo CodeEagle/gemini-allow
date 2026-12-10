@@ -120,7 +120,7 @@ REMOTE_RECONNECT_ENABLED=1
 REMOTE_RECONNECT_TITLE_PREFIX=[管理]
 
 # 手机端用户消息触发重连的关键字（支持 | 分隔，不区分大小写）。
-REMOTE_RECONNECT_NEEDLE=重新连接上线|重连上线|客户端重新连接|客户端重连|客户端上线|重新连接客户端|连接上线|恢复本机连接|恢复本地连接|连上本机|连接本机|桌面端上线|桌面端重连|本机上线|Mac上线|reconnect client|client reconnect
+REMOTE_RECONNECT_NEEDLE=重新连接上线|重连上线|重新上线|客户端重新连接|客户端重连|客户端上线|重新连接客户端|连接上线|恢复本机连接|恢复本地连接|连上本机|连接本机|桌面端上线|桌面端重连|本机上线|Mac上线|reconnect client|client reconnect
 
 # 检测到重连关键字后，由 Mac 客户端自动填入并发送的文本。
 REMOTE_RECONNECT_TEXT=连接上了
