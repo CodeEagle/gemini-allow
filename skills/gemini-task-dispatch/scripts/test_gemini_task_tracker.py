@@ -321,6 +321,43 @@ class GeminiTaskTrackerTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(qcheck2["available"])
 
+    def test_register_rejects_mgmt_title_and_patrol_excludes_mgmt(self) -> None:
+        import argparse
+        from unittest import mock
+
+        sys.path.insert(0, str(SCRIPT_DIR))
+        import gemini_task_tracker as tracker
+
+        with mock.patch.dict(os.environ, self.env):
+            with self.assertRaises(ValueError):
+                tracker.register_task_entry(conversation_id="c_mgmt_1", title="[管理] Gemini Allow")
+
+            probe = {
+                "ok": True,
+                "pid": 1234,
+                "window_id": 1,
+                "rows": {
+                    "c_mgmt_1": {
+                        "conversation_id": "c_mgmt_1",
+                        "title": "[管理] Gemini Allow",
+                        "title_status": None,
+                        "ui_state": "in_progress",
+                    },
+                    "c_real_1": {
+                        "conversation_id": "c_real_1",
+                        "title": "[进行中][Demo]真实任务",
+                        "title_status": "进行中",
+                        "ui_state": "in_progress",
+                    },
+                },
+            }
+            with mock.patch.object(tracker, "probe_sidebar", return_value=probe):
+                code, payload = tracker.cmd_patrol(argparse.Namespace(fixture=None))
+            self.assertEqual(code, tracker.EXIT_ALL_TERMINAL)
+            untracked_ids = [r["conversation_id"] for r in payload["untracked_active"]]
+            self.assertNotIn("c_mgmt_1", untracked_ids)
+            self.assertIn("c_real_1", untracked_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

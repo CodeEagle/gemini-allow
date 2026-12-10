@@ -72,8 +72,9 @@ except Exception:  # pragma: no cover
 STATES = ("pending", "running", "done", "failed", "review")
 TITLE_RE = re.compile(r"^\[进行中\]\[[^\]]+\].+$")
 RENAME_TITLE_RE = re.compile(
-    r"^(\[(待开始|进行中|已完成|已完结|阻塞|已废弃)\]\[[^\]]+\].+|\[管理\](\s*\S+|\[[^\]]+\].+))$"
+    r"^(\[(待开始|进行中|已完成|已完结|阻塞|已废弃)\]\[[^\]]+\].+|\[管理\](\s*\S.*|\[[^\]]+\].+))$"
 )
+PROTECTED_MGMT_RE = re.compile(r"^\[管理\]")
 TERMINAL_STATUS_RE = re.compile(r"^\[(已完成|已完结|已废弃|阻塞)\]")
 PHASES = ("composer_ready", "folder_attached", "pasted", "submitted", "renamed")
 POST_SEND_PHASES = ("submitted", "renamed")
@@ -1407,6 +1408,7 @@ def cmd_rename(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "title": title,
             "conversation_id": conv_id,
             "match_title": match_title,
+            "allow_mgmt_rename": bool(getattr(args, "allow_mgmt_rename", False)),
             "close_tracker": bool(args.close_tracker),
             "summary": (args.summary or "").strip(),
             "dir": "",
@@ -1962,29 +1964,35 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
         return False, "cannot read Folders menu"
 
     def _find_menu_targets(items: list[dict[str, Any]], *, is_popup_win: bool = False) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-        allowed_roles = (
-            ("button", "axbutton", "checkbox", "axcheckbox", "statictext", "axstatictext", "group", "axgroup", "row", "axrow", "cell", "axcell")
-            if is_popup_win
-            else ("button", "axbutton", "checkbox", "axcheckbox")
-        )
-        r_item = next(
-            (
-                e
-                for e in items
-                if (
-                    "menuitem" in _el_role(e)
-                    or (
-                        _el_role(e) in allowed_roles
-                        and not _is_sidebar_el(e)
-                        and str(e.get("element_token") or "") != str(folder_btn.get("element_token") or "")
+        interactive_roles = ("menuitem", "axmenuitem", "checkbox", "axcheckbox", "button", "axbutton")
+        fallback_roles = ("row", "axrow", "cell", "axcell", "group", "axgroup", "statictext", "axstatictext")
+        folder_btn_tok = str(folder_btn.get("element_token") or "")
+        home_str = str(Path.home())
+
+        def _match_recent(roles: tuple[str, ...]) -> Optional[dict[str, Any]]:
+            return next(
+                (
+                    e
+                    for e in items
+                    if (
+                        "menuitem" in _el_role(e)
+                        or (
+                            _el_role(e) in roles
+                            and not _is_sidebar_el(e)
+                            and str(e.get("element_token") or "") != folder_btn_tok
+                        )
                     )
-                )
-                and _menu_item_matches_folder(_el_label(e), folder_path, str(Path.home()))
-                and not ADD_FOLDER_RE.search(_el_label(e))
-                and e.get("element_token")
-            ),
-            None,
-        )
+                    and _menu_item_matches_folder(_el_label(e), folder_path, home_str)
+                    and not ADD_FOLDER_RE.search(_el_label(e))
+                    and e.get("element_token")
+                ),
+                None,
+            )
+
+        # Two-pass priority: interactive controls first; fallback to non-interactive containers only in popup win
+        r_item = _match_recent(interactive_roles)
+        if r_item is None and is_popup_win:
+            r_item = _match_recent(fallback_roles)
         a_item = next(
             (
                 e
@@ -2047,18 +2055,38 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
             menu_els, menu_md = menu_els3, menu_md3
             recent_item, add_item = _find_menu_targets(menu_els)
 
-    if recent_item and recent_item.get("element_token"):
-        cua_call(
-            "click",
-            {
-                "target": {"kind": "window", "pid": pid, "window_id": target_menu_wid},
-                "element_token": str(recent_item["element_token"]),
-                "session": session,
-            },
-            timeout_s=10.0,
+    def _click_allow_if_present() -> None:
+        _, allow_els, _ = _read_elements(pid, win_id, session, query="action-button-1|Allow|允许", max_elements=200)
+        allow_btn = next(
+            (
+                e
+                for e in allow_els
+                if (
+                    _el_ident(e) == "action-button-1"
+                    or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in ("Allow", "允许"))
+                )
+                and e.get("element_token")
+            ),
+            None,
         )
-        time.sleep(0.35)
-        return True, ""
+        if allow_btn:
+            cua_call(
+                "click",
+                {
+                    "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                    "element_token": str(allow_btn["element_token"]),
+                    "session": session,
+                },
+                timeout_s=8.0,
+            )
+            time.sleep(0.3)
+
+    def _verify_folder_chip_attached() -> bool:
+        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=300)
+        if ok_v and _folder_chip_attached(v_els, folder_path):
+            return True
+        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=500)
+        return bool(ok_v2 and _folder_chip_attached(v_els2, folder_path))
 
     def _find_open_panel() -> Optional[dict[str, Any]]:
         ok_lw, lw_data, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=8.0)
@@ -2113,6 +2141,42 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
             if isinstance(w, dict) and int(w.get("layer") or 0) == 101 and w.get("is_on_screen") is not False:
                 return w
         return None
+
+    if recent_item and recent_item.get("element_token"):
+        cua_call(
+            "click",
+            {
+                "target": {"kind": "window", "pid": pid, "window_id": target_menu_wid},
+                "element_token": str(recent_item["element_token"]),
+                "session": session,
+            },
+            timeout_s=10.0,
+        )
+        time.sleep(0.35)
+        _click_allow_if_present()
+        cua_call(
+            "press_key",
+            {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session},
+            timeout_s=5.0,
+        )
+        time.sleep(0.2)
+        if _verify_folder_chip_attached():
+            return True, ""
+        # recent_item click did not attach the folder chip; reopen Folders popup and fall through to NSOpenPanel
+        add_item = None
+        reopened_pop = _reopen_folders_if_closed()
+        if reopened_pop is not None:
+            popup_win = reopened_pop
+            target_menu_wid = int(reopened_pop["window_id"])
+            ok_rp, rp_els, _ = _read_elements(pid, target_menu_wid, session, max_elements=300)
+            if ok_rp and rp_els:
+                _, add_item = _find_menu_targets(rp_els, is_popup_win=True)
+        if add_item is None:
+            ok_rm, rm_els, _ = _read_elements(pid, win_id, session, query=menu_q, max_elements=2000, timeout_ms=10000)
+            if ok_rm and rm_els:
+                _, add_item = _find_menu_targets(rm_els)
+                if add_item is not None:
+                    target_menu_wid = win_id
 
     # Fallback: Add new folder... -> NSOpenPanel (either via AX token or layer-101 Folders popup strategies)
     pop_click_ok, pop_click_err = True, ""
@@ -2275,36 +2339,50 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
                     },
                 )
         return False, f"NSOpenPanel window did not appear (pop_ok={pop_click_ok}, pop_err={pop_click_err[:80]!r}, wins={win_summary[:5]})"
-    open_pid = int(open_win.get("pid") or pid)
-    open_wid = int(open_win["window_id"])
-    cua_call(
-        "press_key",
-        {"target": {"kind": "window", "pid": open_pid, "window_id": open_wid}, "key": "/", "session": session},
-        timeout_s=8.0,
-    )
-    time.sleep(0.35)
-    ok_op, op_els, _ = _read_elements(open_pid, open_wid, session, max_elements=500)
-    path_field = next(
-        (e for e in op_els if _el_ident(e) == "PathTextField" or _el_role(e) in ("textfield", "axtextfield")),
-        None,
-    )
-    if not path_field:
-        cua_call(
-            "press_key",
-            {
-                "target": {"kind": "window", "pid": open_pid, "window_id": open_wid},
-                "key": "/",
-                "delivery_mode": "foreground",
-                "session": session,
-            },
-            timeout_s=8.0,
-        )
-        time.sleep(0.35)
-        ok_op, op_els, _ = _read_elements(open_pid, open_wid, session, max_elements=500)
-        path_field = next(
-            (e for e in op_els if _el_ident(e) == "PathTextField" or _el_role(e) in ("textfield", "axtextfield")),
+    def _is_search_field(el: dict[str, Any]) -> bool:
+        role = _el_role(el)
+        if role in ("searchfield", "axsearchfield") or "search" in role:
+            return True
+        ident = _el_ident(el).lower()
+        subrole = str(el.get("subrole") or el.get("ax_subrole") or "").lower()
+        label = _el_label(el).lower()
+        placeholder = str(el.get("placeholder") or el.get("placeholder_value") or "").lower()
+        desc = str(el.get("description") or el.get("help") or "").lower()
+        for field in (ident, subrole, label, placeholder, desc):
+            if "search" in field or "搜索" in field:
+                return True
+        return False
+
+    def _find_path_field(els_list: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        exact = next((e for e in els_list if _el_ident(e) == "PathTextField" and e.get("element_token")), None)
+        if exact:
+            return exact
+        return next(
+            (
+                e
+                for e in els_list
+                if _el_role(e) in ("textfield", "axtextfield", "combobox", "axcombobox")
+                and not _is_search_field(e)
+                and e.get("element_token")
+            ),
             None,
         )
+
+    open_pid = int(open_win.get("pid") or pid)
+    open_wid = int(open_win["window_id"])
+    path_field: Optional[dict[str, Any]] = None
+    goto_attempts = [
+        ("hotkey", {"target": {"kind": "window", "pid": open_pid, "window_id": open_wid}, "keys": ["cmd", "shift", "g"], "session": session}),
+        ("hotkey", {"target": {"kind": "window", "pid": open_pid, "window_id": open_wid}, "keys": ["cmd", "shift", "g"], "delivery_mode": "foreground", "session": session}),
+        ("press_key", {"target": {"kind": "window", "pid": open_pid, "window_id": open_wid}, "key": "/", "delivery_mode": "foreground", "session": session}),
+    ]
+    for tool_name, payload in goto_attempts:
+        cua_call(tool_name, payload, timeout_s=8.0)
+        time.sleep(0.35)
+        _, op_els, _ = _read_elements(open_pid, open_wid, session, max_elements=500)
+        path_field = _find_path_field(op_els)
+        if path_field:
+            break
     if not path_field or not path_field.get("element_token"):
         return False, "PathTextField not reachable in NSOpenPanel"
 
@@ -2318,7 +2396,7 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
         {"target": {"kind": "window", "pid": open_pid, "window_id": open_wid}, "key": "return", "session": session},
         timeout_s=8.0,
     )
-    time.sleep(0.4)
+    time.sleep(0.5)
     _, op_els2, _ = _read_elements(open_pid, open_wid, session, max_elements=500)
     ok_btn = next((e for e in op_els2 if _el_ident(e) == "OKButton" and e.get("element_token")), None)
     if ok_btn:
@@ -2332,20 +2410,10 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
             timeout_s=8.0,
         )
     time.sleep(0.4)
-    _, post_els, _ = _read_elements(pid, win_id, session, query="action-button-1|Allow|允许", max_elements=200)
-    allow_btn = next((e for e in post_els if _el_ident(e) == "action-button-1" and e.get("element_token")), None)
-    if allow_btn:
-        cua_call(
-            "click",
-            {
-                "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                "element_token": str(allow_btn["element_token"]),
-                "session": session,
-            },
-            timeout_s=8.0,
-        )
-        time.sleep(0.3)
-    return True, ""
+    _click_allow_if_present()
+    if _verify_folder_chip_attached():
+        return True, ""
+    return False, f"folder_chip_verify_failed:{folder_path}"
 
 
 def cua_direct_executor(
@@ -2501,6 +2569,13 @@ def cua_direct_executor(
     if not send_tok:
         return 1, json.dumps({"status": "failed", "detail": "send_button not enabled after set_value"}, ensure_ascii=False)
 
+    # Refresh sidebar snapshot after New chat scrolled back to top (captures pinned [管理] rows)
+    ok_sb_pre, sb_pre_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
+    if ok_sb_pre and sb_pre_els:
+        before_convs.update(
+            _el_ident(e) for e in sb_pre_els if _el_ident(e).startswith("sidebar.conversation.")
+        )
+
     # 5) Click Send & record submitted immediately
     ok_send, _, err_send = cua_call(
         "click",
@@ -2516,6 +2591,7 @@ def cua_direct_executor(
     write_phase_atomic(root, jid, "submitted")
 
     # 6) Wait for new sidebar.conversation.c_* row, then background right-click -> Rename
+    parent_conv_ident = str(wctx.get("parent_conv_ident") or "")
     new_conv_ident = ""
     new_conv_row: Optional[dict[str, Any]] = None
     for _ in range(8):
@@ -2523,13 +2599,11 @@ def cua_direct_executor(
         ok_sb, sb_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=400)
         if not ok_sb:
             continue
-        for el in sb_els:
-            ident = _el_ident(el)
-            if ident.startswith("sidebar.conversation.") and ident not in before_convs and el.get("element_token"):
-                new_conv_ident = ident
-                new_conv_row = el
-                break
-        if new_conv_row is not None:
+        candidates = [el for el in sb_els if _is_eligible_new_conv_row(el, before_convs, parent_conv_ident)]
+        if candidates:
+            selected_cand = next((el for el in candidates if el.get("selected") is True), None)
+            new_conv_row = selected_cand or candidates[0]
+            new_conv_ident = _el_ident(new_conv_row)
             break
 
     if new_conv_row is None:
@@ -2850,6 +2924,30 @@ def cmd_resume_limit(_: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 _LEADING_STATUS_RE = re.compile(r"^\[(?:待开始|进行中|已完成|已完结|阻塞|已废弃)\]")
 
 
+def _is_protected_mgmt_label(raw_label: str) -> bool:
+    return bool(PROTECTED_MGMT_RE.match(_clean_sidebar_label(raw_label or "")))
+
+
+def _is_eligible_new_conv_row(
+    el: dict[str, Any],
+    before_convs: set[str],
+    parent_conv_ident: str = "",
+) -> bool:
+    ident = _el_ident(el)
+    if not ident.startswith("sidebar.conversation.") or not el.get("element_token"):
+        return False
+    if ident in before_convs:
+        return False
+    if parent_conv_ident and ident == parent_conv_ident:
+        return False
+    clean = _clean_sidebar_label(_el_label(el))
+    if PROTECTED_MGMT_RE.match(clean):
+        return False
+    if TERMINAL_STATUS_RE.match(clean) or _LEADING_STATUS_RE.match(clean):
+        return False
+    return True
+
+
 def _strip_status_prefix(title: str) -> str:
     return _LEADING_STATUS_RE.sub("", (title or "").strip(), count=1).strip()
 
@@ -2872,6 +2970,8 @@ def _find_sidebar_target_row(
     conv_id: str,
     match_title: str,
     target_title: str,
+    *,
+    allow_mgmt_rename: bool = False,
 ) -> Optional[dict[str, Any]]:
     want_ident = f"sidebar.conversation.{conv_id}" if conv_id and not conv_id.startswith("sidebar.conversation.") else conv_id
     want_body = _strip_status_prefix(target_title) if target_title else ""
@@ -2886,9 +2986,14 @@ def _find_sidebar_target_row(
         ident = _el_ident(el)
         if not ident.startswith("sidebar.conversation.") or not el.get("element_token"):
             continue
+        clean = _clean_sidebar_label(_el_label(el))
+        if _is_protected_mgmt_label(clean):
+            if not (target_title or "").startswith("[管理]"):
+                continue
+            if clean != target_title and not allow_mgmt_rename:
+                continue
         if want_ident and ident == want_ident:
             return el
-        clean = _clean_sidebar_label(_el_label(el))
         if match_title:
             if clean == match_title:
                 return el
@@ -2921,11 +3026,26 @@ def _perform_sidebar_row_rename_cua(
     target_row: dict[str, Any],
     target_title: str,
     session: str,
+    *,
+    allow_mgmt_rename: bool = False,
 ) -> tuple[bool, str, str]:
-    """Shared pure-background single-row sidebar rename with 3-tier right-click & independent popup scan."""
+    """Shared pure-background single-row sidebar rename with immutability guard, off-viewport scroll retry & popup scan."""
     found_ident = _el_ident(target_row)
     found_conv_id = found_ident.replace("sidebar.conversation.", "", 1)
     current_clean = _clean_sidebar_label(_el_label(target_row))
+    if _is_protected_mgmt_label(current_clean):
+        if not (target_title or "").startswith("[管理]"):
+            return (
+                False,
+                f"refused_protected_mgmt: cannot rename protected [管理] row {current_clean!r} ({found_conv_id}) to non-[管理] title {target_title!r}",
+                "",
+            )
+        if current_clean != target_title and not allow_mgmt_rename:
+            return (
+                False,
+                f"refused_protected_mgmt: protected [管理] row {current_clean!r} ({found_conv_id}) requires --allow-mgmt-rename",
+                "",
+            )
     if current_clean == target_title:
         return True, "already renamed", ""
 
@@ -2933,19 +3053,60 @@ def _perform_sidebar_row_rename_cua(
     if not tok:
         return False, "target_row missing element_token", ""
 
-    rc_attempts = [
-        ("click", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": tok, "button": "right", "session": session}),
-        ("right_click", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": tok, "session": session}),
-        ("perform_action", {"pid": pid, "element_token": tok, "action": "AXShowMenu", "session": session}),
-    ]
-    ok_rc, rc_data, err_rc = False, {}, ""
+    def _try_right_click(cur_tok: str) -> tuple[bool, dict[str, Any], str]:
+        attempts = [
+            ("click", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": cur_tok, "button": "right", "session": session}),
+            ("right_click", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": cur_tok, "session": session}),
+        ]
+        ok_r, r_data, r_err = False, {}, ""
+        for rc_tool, rc_payload in attempts:
+            ok_r, r_data, r_err = cua_call(rc_tool, rc_payload, timeout_s=8.0)
+            rc_trace.append({"tool": rc_tool, "keys": sorted(rc_payload.keys()), "ok": ok_r, "err": r_err[:120]})
+            if ok_r or "-25204" in r_err:
+                return True, r_data, r_err
+        return False, r_data, r_err
+
     rc_trace: list[dict[str, Any]] = []
-    for rc_tool, rc_payload in rc_attempts:
-        ok_rc, rc_data, err_rc = cua_call(rc_tool, rc_payload, timeout_s=8.0)
-        rc_trace.append({"tool": rc_tool, "keys": sorted(rc_payload.keys()), "ok": ok_rc, "err": err_rc[:120]})
-        if ok_rc or "-25204" in err_rc:
-            ok_rc = True
-            break
+    ok_rc, rc_data, err_rc = _try_right_click(tok)
+    if not ok_rc and ("element_outside_target_window" in err_rc or "stale_element_token" in err_rc):
+        for direction, steps, amount in (("down", 6, 8), ("up", 10, 8)):
+            for _ in range(steps):
+                ok_sb_s, sb_s_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=200)
+                anchor_tok = ""
+                if ok_sb_s and sb_s_els:
+                    vis_toks = [
+                        str(e["element_token"])
+                        for e in sb_s_els
+                        if _el_ident(e).startswith("sidebar.conversation.") and e.get("element_token")
+                    ]
+                    if vis_toks:
+                        anchor_tok = vis_toks[-1] if direction == "down" else vis_toks[0]
+                scroll_args: dict[str, Any] = {
+                    "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                    "direction": direction,
+                    "amount": amount,
+                    "session": session,
+                }
+                if anchor_tok:
+                    scroll_args["element_token"] = anchor_tok
+                cua_call("scroll", scroll_args, timeout_s=8.0)
+                time.sleep(0.2)
+                refreshed_tok = ""
+                if found_ident:
+                    ok_ref, ref_els, _ = _read_elements(pid, win_id, session, query=found_ident, max_elements=50)
+                    if ok_ref and ref_els:
+                        hit_ref = next((e for e in ref_els if _el_ident(e) == found_ident and e.get("element_token")), None)
+                        if hit_ref:
+                            refreshed_tok = str(hit_ref["element_token"])
+                if refreshed_tok:
+                    tok = refreshed_tok
+                    ok_rc, rc_data, err_rc = _try_right_click(tok)
+                    if ok_rc:
+                        break
+                    if "element_outside_target_window" not in err_rc and "stale_element_token" not in err_rc:
+                        break
+            if ok_rc:
+                break
     if not ok_rc:
         if os.environ.get("GEMINI_QUEUE_DEBUG_STATE") == "1":
             with contextlib.suppress(Exception):
@@ -3179,6 +3340,7 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
     conv_id = str(job.get("conversation_id") or "").strip()
     match_title = str(job.get("match_title") or "").strip()
     target_title = str(job.get("title") or "").strip()
+    allow_mgmt_rename = bool(job.get("allow_mgmt_rename", False))
 
     pid: Optional[int] = None
     win_id: Optional[int] = None
@@ -3209,15 +3371,15 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
                 parent_conv_ident = ident
                 break
 
-        target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title)
+        target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
         if target_row is None and want_ident:
             ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=want_ident, max_elements=100)
             if ok_d and direct_els:
-                target_row = _find_sidebar_target_row(direct_els, conv_id, match_title, target_title)
+                target_row = _find_sidebar_target_row(direct_els, conv_id, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
         if target_row is None and match_title:
             ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=re.escape(match_title[:40]), max_elements=100)
             if ok_d and direct_els:
-                target_row = _find_sidebar_target_row(direct_els, conv_id, match_title, target_title)
+                target_row = _find_sidebar_target_row(direct_els, conv_id, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
         if target_row is None:
             # Scroll using the bottom-most visible conversation row (avoids pinned top rows)
             for direction, steps, amount in (("down", 12, 10), ("up", 6, 15)):
@@ -3241,13 +3403,13 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
                     if want_ident:
                         ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=want_ident, max_elements=100)
                         if ok_d and direct_els:
-                            target_row = _find_sidebar_target_row(direct_els, conv_id, match_title, target_title)
+                            target_row = _find_sidebar_target_row(direct_els, conv_id, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
                             if target_row is not None:
                                 break
                     ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
                     if not ok_sb:
                         continue
-                    target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title)
+                    target_row = _find_sidebar_target_row(sb_els, conv_id, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
                     if target_row is not None:
                         break
                 if target_row is not None:
@@ -3278,7 +3440,9 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
 
         found_ident = _el_ident(target_row)
         found_conv_id = found_ident.replace("sidebar.conversation.", "", 1)
-        ok_ren, detail, cur_selected = _perform_sidebar_row_rename_cua(pid, win_id, target_row, target_title, session)
+        ok_ren, detail, cur_selected = _perform_sidebar_row_rename_cua(
+            pid, win_id, target_row, target_title, session, allow_mgmt_rename=allow_mgmt_rename
+        )
         if parent_conv_ident and cur_selected and cur_selected != parent_conv_ident:
             _restore_selected_conversation(pid, win_id, parent_conv_ident, session)
         if not ok_ren:
@@ -3393,6 +3557,15 @@ def run_rename_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
 
     err_msg = extract_executor_error(out)
     detail = str((result or {}).get("detail") or (f"rc={rc}: {err_msg}" if err_msg else f"rc={rc}, unparseable output"))[:300]
+    if "refused_protected_mgmt:" in detail:
+        with queue_lock(root):
+            job["finished_at"] = time.time()
+            job["last_error"] = detail
+            add_history(job, "failed", detail)
+            move_job(root, job, "running", "failed")
+            cleanup_sidecars(root, jid)
+        log(f"QUEUE rename-refused {jid} detail={detail}")
+        return {"id": jid, "kind": "rename", "outcome": "failed", "detail": detail}
     to = fail_or_retry(root, job, "running", detail)
     return {"id": jid, "kind": "rename", "outcome": to}
 
@@ -3754,6 +3927,7 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--conversation-id", default="", help="Target sidebar conversation ID (e.g. c_644a3590ff0941e5).")
     rn.add_argument("--match-title", default="", help="Existing sidebar title prefix to match when conversation-id is unknown.")
     rn.add_argument("--title", required=True, help="New canonical title: [已完成][项目]<内容> or [管理]...")
+    rn.add_argument("--allow-mgmt-rename", action="store_true", help="Allow renaming a [管理] row to another [管理] title (never to non-[管理]).")
     rn.add_argument("--close-tracker", action="store_true", help="Also close the conversation in gemini-task-tracker.")
     rn.add_argument("--summary", default="", help="Optional close summary for gemini-task-tracker.")
     rn.add_argument("--owner", default="")

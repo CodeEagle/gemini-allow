@@ -859,6 +859,219 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(out2["outcome"], "renamed")
         self.assertEqual(q.list_jobs(root, "pending"), [])
 
+    def test_rename_title_regex_supports_spaced_mgmt_and_cli_flag(self) -> None:
+        self.assertIsNotNone(q.RENAME_TITLE_RE.match("[管理] Gemini Allow"))
+        self.assertIsNotNone(q.RENAME_TITLE_RE.match("[管理][项目]总控"))
+        self.assertIsNone(q.RENAME_TITLE_RE.match("[管理]"))
+        self.assertIsNone(q.RENAME_TITLE_RE.match("[管理]   "))
+
+        parser = q.build_parser()
+        ns_default = parser.parse_args(["rename", "--conversation-id", "c_1", "--title", "[管理] Gemini Allow"])
+        self.assertFalse(ns_default.allow_mgmt_rename)
+        ns_allow = parser.parse_args(["rename", "--conversation-id", "c_1", "--title", "[管理] Gemini Allow", "--allow-mgmt-rename"])
+        self.assertTrue(ns_allow.allow_mgmt_rename)
+
+    def test_mgmt_immutability_firewall_across_layers(self) -> None:
+        mgmt_row = {
+            "identifier": "sidebar.conversation.c_d45a0b656b82eeaa",
+            "label": "[管理] Gemini Allow",
+            "element_token": "tok_mgmt",
+        }
+        misnamed_row = {
+            "identifier": "sidebar.conversation.c_d45a0b656b82eeaa",
+            "label": "[进行中][Demo]误改",
+            "element_token": "tok_mis",
+        }
+        # Layer 3a: _find_sidebar_target_row never matches [管理] for non-[管理] target, even by exact conv_id or allow_mgmt_rename=True
+        self.assertIsNone(
+            q._find_sidebar_target_row([mgmt_row], "c_d45a0b656b82eeaa", "", "[进行中][Demo]Foo", allow_mgmt_rename=True)
+        )
+        # [管理] -> [管理] B requires allow_mgmt_rename=True
+        self.assertIsNone(
+            q._find_sidebar_target_row([mgmt_row], "c_d45a0b656b82eeaa", "", "[管理] Gemini Allow v2", allow_mgmt_rename=False)
+        )
+        self.assertIs(
+            q._find_sidebar_target_row([mgmt_row], "c_d45a0b656b82eeaa", "", "[管理] Gemini Allow v2", allow_mgmt_rename=True),
+            mgmt_row,
+        )
+        # Restoring a misnamed non-[管理] row back to [管理] Gemini Allow is allowed
+        self.assertIs(
+            q._find_sidebar_target_row([misnamed_row], "c_d45a0b656b82eeaa", "", "[管理] Gemini Allow", allow_mgmt_rename=False),
+            misnamed_row,
+        )
+
+        # Layer 3b: _perform_sidebar_row_rename_cua hard-refuses without calling cua_call
+        with mock.patch.object(q, "cua_call") as m_cua:
+            ok1, det1, _ = q._perform_sidebar_row_rename_cua(123, 1, mgmt_row, "[进行中][Demo]Foo", "s1", allow_mgmt_rename=True)
+            self.assertFalse(ok1)
+            self.assertIn("refused_protected_mgmt:", det1)
+            ok2, det2, _ = q._perform_sidebar_row_rename_cua(123, 1, mgmt_row, "[管理] New", "s1", allow_mgmt_rename=False)
+            self.assertFalse(ok2)
+            self.assertIn("refused_protected_mgmt:", det2)
+            m_cua.assert_not_called()
+
+        # Layer 3c: run_rename_job moves refused_protected_mgmt directly to failed without retry
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": td.name}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            rc, added = q.cmd_rename(
+                argparse.Namespace(
+                    conversation_id="c_d45a0b656b82eeaa",
+                    match_title="",
+                    title="[进行中][Demo]Foo",
+                    allow_mgmt_rename=False,
+                    close_tracker=False,
+                    summary="",
+                    owner="tester",
+                    priority=50,
+                    urgent=False,
+                    depends_on=[],
+                    dedupe_key="",
+                    max_attempts=3,
+                    force=True,
+                )
+            )
+            self.assertEqual(rc, 0, added)
+            job = q.read_json(q.job_file(root, "pending", added["id"]))
+            opts = q.Options(
+                use_guard=False,
+                use_agent_display=False,
+                executor=lambda j, p, o: (1, json.dumps({"status": "failed", "detail": "refused_protected_mgmt: blocked"})),
+            )
+            out = q.run_rename_job(root, job, opts)
+            self.assertEqual(out["outcome"], "failed")
+            self.assertEqual(q.list_jobs(root, "pending"), [])
+            self.assertEqual(len(q.list_jobs(root, "failed")), 1)
+
+    def test_is_eligible_new_conv_row_rejects_mgmt_and_tagged_rows(self) -> None:
+        before = {"sidebar.conversation.c_old"}
+        cases = [
+            ({"identifier": "sidebar.conversation.c_old", "label": "fresh", "element_token": "t1"}, False),
+            ({"identifier": "sidebar.conversation.c_parent", "label": "fresh", "element_token": "t2"}, False),
+            ({"identifier": "sidebar.conversation.c_m", "label": "[管理] Gemini Allow", "element_token": "t3"}, False),
+            ({"identifier": "sidebar.conversation.c_a", "label": "[进行中][P]Task", "element_token": "t4"}, False),
+            ({"identifier": "sidebar.conversation.c_d", "label": "[已完成][P]Done", "element_token": "t5"}, False),
+            ({"identifier": "sidebar.conversation.c_new", "label": "请帮我检查最新改动", "element_token": "t6"}, True),
+        ]
+        for el, expected in cases:
+            self.assertEqual(
+                q._is_eligible_new_conv_row(el, before, parent_conv_ident="sidebar.conversation.c_parent"),
+                expected,
+                msg=f"el={el}",
+            )
+
+    def test_perform_sidebar_row_rename_off_viewport_scroll_retry_and_no_perform_action(self) -> None:
+        row = {
+            "identifier": "sidebar.conversation.c_off1",
+            "label": "BitDance Pocket R45B Optimization",
+            "element_token": "tok_old",
+        }
+        called_tools: list[str] = []
+        row_state = {"label": "BitDance Pocket R45B Optimization"}
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 10.0):
+            called_tools.append(tool)
+            if tool in ("click", "right_click") and payload.get("element_token") == "tok_old":
+                return False, {}, "element_outside_target_window"
+            if tool == "scroll":
+                return True, {}, ""
+            if tool == "click" and payload.get("element_token") == "tok_new" and payload.get("button") == "right":
+                return True, {}, ""
+            if tool == "click" and payload.get("element_token") == "tok_rename_item":
+                return True, {}, ""
+            if tool == "set_value":
+                row_state["label"] = str(payload.get("value") or row_state["label"])
+                return True, {}, ""
+            if tool == "press_key":
+                return True, {}, ""
+            return True, {}, ""
+
+        def fake_read(pid, wid, session, **kwargs):
+            qry = kwargs.get("query") or ""
+            if qry == "sidebar.conversation.c_off1":
+                return True, [{"identifier": "sidebar.conversation.c_off1", "label": row_state["label"], "element_token": "tok_new"}], ""
+            if qry == "sidebar.conversation.":
+                return True, [
+                    {"identifier": "sidebar.conversation.c_vis", "label": "Visible", "element_token": "tok_vis"},
+                    {"identifier": "sidebar.conversation.c_off1", "label": row_state["label"], "element_token": "tok_new"},
+                ], ""
+            if "Rename" in qry:
+                return True, [{"role": "AXMenuItem", "label": "Rename", "element_token": "tok_rename_item"}], ""
+            return True, [{"role": "AXTextField", "element_token": "tok_tf"}], ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            ok, detail, _ = q._perform_sidebar_row_rename_cua(123, 1, row, "[已废弃][BitDance]R45B首轮漏挂目录中断", "s1")
+
+        self.assertTrue(ok, detail)
+        self.assertNotIn("perform_action", called_tools)
+        self.assertIn("scroll", called_tools)
+
+    def test_attach_folder_two_pass_role_priority_and_fallback_to_nsopenpanel(self) -> None:
+        folder = "/Users/lincoln/myproj"
+        state = {"attached": False, "clicked_tokens": [], "set_values": [], "got_cmd_shift_g": False}
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 10.0):
+            if tool == "click":
+                tok = payload.get("element_token")
+                state["clicked_tokens"].append(tok)
+                if tok == "tok_ok_btn":
+                    state["attached"] = True
+                return True, {}, ""
+            if tool == "list_windows":
+                if "tok_add_item" in state["clicked_tokens"]:
+                    return True, {"windows": [{"window_id": 999, "pid": 123, "title": "Open", "identifier": "open-panel"}]}, ""
+                return True, {"windows": [{"window_id": 200, "pid": 123, "layer": 101, "is_on_screen": True, "bounds": {"width": 400, "height": 500}}]}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                state["got_cmd_shift_g"] = True
+                return True, {}, ""
+            if tool == "set_value":
+                state["set_values"].append((payload.get("element_token"), payload.get("value")))
+                return True, {}, ""
+            return True, {}, ""
+
+        def fake_read(pid, wid, session, **kwargs):
+            if wid == 999:
+                # NSOpenPanel has a SearchField BEFORE PathTextField — must skip SearchField!
+                els = [
+                    {"role": "AXTextField", "identifier": "NSSearchField", "placeholder": "Search", "element_token": "tok_search"},
+                    {"role": "AXButton", "identifier": "OKButton", "label": "Open", "element_token": "tok_ok_btn"},
+                ]
+                if state["got_cmd_shift_g"]:
+                    els.append({"role": "AXTextField", "identifier": "PathTextField", "element_token": "tok_path_tf"})
+                return True, els, ""
+            if wid == 200:
+                # Popup has AXStaticText BEFORE AXButton for same folder — Pass 1 must pick AXButton!
+                return True, [
+                    {"role": "AXStaticText", "label": "myproj", "element_token": "tok_static_recent"},
+                    {"role": "AXButton", "label": "myproj", "element_token": "tok_btn_recent"},
+                    {"role": "AXButton", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add_item"},
+                ], ""
+            if kwargs.get("query") == "action-button-1|Allow|允许":
+                return True, [], ""
+            # Main window composer read
+            els = [{"role": "AXButton", "label": "Folders", "element_token": "tok_folders_btn", "enabled": True}]
+            if state["attached"]:
+                els.append({"role": "AXButton", "label": "myproj", "element_token": "tok_chip_myproj"})
+            return True, els, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            ok, reason = q._attach_one_folder_cua(123, 1, folder, "s1")
+
+        self.assertTrue(ok, reason)
+        # Pass 1 picked interactive AXButton, NOT AXStaticText
+        self.assertIn("tok_btn_recent", state["clicked_tokens"])
+        self.assertNotIn("tok_static_recent", state["clicked_tokens"])
+        # Because recent_item didn't attach chip, it fell through to Add new folder -> NSOpenPanel
+        self.assertIn("tok_add_item", state["clicked_tokens"])
+        # NSOpenPanel ignored NSSearchField and wrote into PathTextField
+        self.assertEqual(state["set_values"], [("tok_path_tf", folder)])
+
 
 if __name__ == "__main__":
     unittest.main()
