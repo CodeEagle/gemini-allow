@@ -228,6 +228,30 @@ EOF
 
 `launchd` (`local.gemini-dispatch-queue`) wakes immediately on `WatchPaths`, protects any unsent draft or active parent chat in `Gemini.app`, dispatches in pure background (`--backend cua` native Python or `agy`), registers the `c_*` conversation, and moves jobs after `submitted` failure to `review/` (never auto-retrying post-send jobs).
 
+### Workflow E: Single-Wave Zero-History Atomic Relay (`gemini-dispatch-queue relay`)
+
+For long-running multi-wave engineering tracks, avoid 20+ turn `[Auto]` context explosion by running **one wave per conversation** with `[进行中][Relay][项目]<内容>` titles (`[Relay]` keeps `gemini-allow` auto-`Allow` & reconnect recovery while preventing in-place `"继续"` injection). Once a wave is committed & pushed cleanly (`git status --porcelain` empty), call `relay` to atomically close the tracker lock, schedule delayed archiving of the current window, auto-prune older completed windows (`--keep-history 1`), and enqueue the next fresh zero-history conversation:
+
+```bash
+GEMINI_DISPATCH_STATE_DIR=/Users/lincoln/.local/state/gemini-dispatch \
+~/.local/bin/gemini-dispatch-queue relay \
+  --track "<track-slug>" \
+  --wave 21 \
+  --current-match-title "[进行中][Relay][EndlessInvok]素材工坊A W21 紫穹天凤与归墟祖鲲扩库" \
+  --completed-title "[已完成][Relay][EndlessInvok]素材工坊A W21 紫穹天凤与归墟祖鲲扩库" \
+  --next-title "[进行中][Relay][EndlessInvok]素材工坊A W22 <下一波主题>" \
+  --dir "/abs/path/to/isolated-worktree" \
+  --branch "feat/iter-track" \
+  --base-contract "/Users/lincoln/tasks/endless_relay/<track-slug>/base_contract.md" \
+  --handoff-json "/Users/lincoln/tasks/endless_relay/<track-slug>/handoff.json" \
+  --next-spec "/Users/lincoln/tasks/endless_relay/<track-slug>/next_wave_spec.md" \
+  --keep-history 1 \
+  --delay-sec 20 \
+  --priority 22
+```
+
+- **Pause / Brake Valve**: `touch ~/tasks/endless_relay/PAUSE` (global) or `touch ~/tasks/endless_relay/<track>/PAUSE` (single track) gracefully archives the finishing wave without enqueuing the next wave (`"paused": true`).
+
 ## 4. Safety Guardrails
 
 1. **Seatbelt Path Requirement for Gemini Desktop**: Physical scripts and state files must reside under `~/.local/share/gemini-task-dispatch/` and `~/.local/state/gemini-dispatch/` (with symlinks at `~/.gemini/...`), because Gemini Desktop's Seatbelt blocks `~/.gemini/**`.

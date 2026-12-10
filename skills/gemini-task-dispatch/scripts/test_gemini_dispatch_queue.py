@@ -1913,30 +1913,34 @@ class ParseTests(unittest.TestCase):
             self.assertEqual(shown["state"], "done")
             self.assertEqual(shown["job"]["result"]["deleted_count"], 2)
 
-    def test_web_gemini_window_filtered_and_native_window_prioritized(self) -> None:
-        """Bug Fix 1: Web Gemini window (New chat + New notebook/Students/Scheduled, no native AXIdentifiers) is rejected."""
-        web_els = [
+    def test_native_window_with_sidebar_nav_not_rejected_and_priority_identifiers_win(self) -> None:
+        """Native Gemini.app 1.153+ window with New chat + Scheduled/Students/New notebook is NEVER rejected, while sidebar.conversation./chat_input_text_field/chat-input-mode-assign take top priority."""
+        collapsed_native_els = [
             {"role": "AXButton", "label": "New chat", "element_token": "w1"},
             {"role": "AXButton", "label": "Library", "element_token": "w2"},
             {"role": "AXButton", "label": "Scheduled", "element_token": "w3"},
             {"role": "AXButton", "label": "Students", "element_token": "w4"},
             {"role": "AXButton", "label": "New notebook", "element_token": "w5"},
         ]
-        self.assertFalse(q._window_has_gemini_ui(web_els))
+        self.assertTrue(q._window_has_gemini_ui(collapsed_native_els))
+        self.assertIn("sidebar.conversation.", q._composer_query())
         for nav_word in ("New notebook", "Students", "Scheduled"):
             self.assertIn(nav_word, q._composer_query())
 
         wins = [
             {"window_id": 41255, "pid": 777, "layer": 0, "is_on_screen": True},
-            {"window_id": 41001, "pid": 777, "layer": 0, "is_on_screen": True},
+            {"window_id": 41099, "pid": 777, "layer": 0, "is_on_screen": True},
             {"window_id": 41002, "pid": 777, "layer": 0, "is_on_screen": True},
         ]
 
         def fake_read(pid, wid, session, **kwargs):
+            qry = str(kwargs.get("query") or "")
             if wid == 41255:
-                return True, web_els, "web"
-            if wid == 41001:
-                return True, [{"role": "AXButton", "label": "New chat", "element_token": "n1"}], "weak"
+                if qry == "sidebar.conversation.|chat_input_text_field|chat-input-mode-assign":
+                    return True, [], ""
+                return True, collapsed_native_els, "collapsed_streaming"
+            if wid == 41099:
+                return True, [{"role": "AXTextField", "identifier": "settings_search_field", "element_token": "s1"}], "settings"
             if wid == 41002:
                 return True, [
                     {"role": "AXButton", "label": "New chat", "element_token": "m1"},
@@ -1946,8 +1950,14 @@ class ParseTests(unittest.TestCase):
             return False, [], "unknown"
 
         with mock.patch.object(q, "_read_elements", side_effect=fake_read):
-            sec_wid, _, _ = q._pick_verified_gemini_window(777, [wins[0]], "s-web", require_gemini_ui=True)
-            self.assertIsNone(sec_wid)
+            # Sole native window 41255 with Scheduled/Students/New notebook MUST succeed (not false-positive rejected!)
+            sole_wid, _, sole_err = q._pick_verified_gemini_window(777, [wins[0], wins[1]], "s-sole", require_gemini_ui=True)
+            self.assertEqual(sole_wid, 41255, sole_err)
+            # Settings window alone is still rejected
+            set_wid, _, set_err = q._pick_verified_gemini_window(777, [wins[1]], "s-set", require_gemini_ui=True)
+            self.assertIsNone(set_wid)
+            self.assertIn("Settings", set_err)
+            # When another window exposes sidebar.conversation.* / chat-input-mode-assign, it is prioritized over New chat only
             best_wid, _, _ = q._pick_verified_gemini_window(777, wins, "s-multi", require_gemini_ui=True)
             self.assertEqual(best_wid, 41002)
 
@@ -2121,7 +2131,6 @@ class ParseTests(unittest.TestCase):
             self.assertEqual(rc_ex, 1)
             self.assertIn("0 conversation rows", out_ex)
 
-
     def test_native_window_in_chat_mode_with_scheduled_nav_still_probes_sidebar_and_succeeds(self) -> None:
         """Regression for win=41255: native Gemini.app has Scheduled/Students/New notebook in _composer_query(), so sidebar probe MUST still run."""
         wins = [{"window_id": 41255, "pid": 45058, "layer": 0, "is_on_screen": True}]
@@ -2143,6 +2152,260 @@ class ParseTests(unittest.TestCase):
             wid, els, err = q._pick_verified_gemini_window(45058, wins, "s-41255", require_gemini_ui=True)
         self.assertEqual(wid, 41255, err)
         self.assertTrue(any(q._el_ident(e) == "sidebar.conversation.c_real1" for e in els))
+
+    def test_multi_tag_relay_title_regexes_and_seatbelt_home_unwrap(self) -> None:
+        """Verify TITLE_RE, RENAME_TITLE_RE, DELETE_PREFIX_GATE_RE, RELAY_*_RE, and Seatbelt ~/.gemini/users/userN unwrap."""
+        active_relay = "[进行中][Relay][EndlessInvok]素材工坊A W21 紫穹天凤与归墟祖鲲扩库"
+        done_relay = "[已完成][Relay][EndlessInvok]素材工坊A W21 紫穹天凤与归墟祖鲲扩库"
+        active_std = "[进行中][EndlessInvok]形态切换专项"
+        done_std = "[已完成][EndlessInvok]形态切换专项"
+
+        self.assertIsNotNone(q.TITLE_RE.match(active_relay))
+        self.assertIsNotNone(q.TITLE_RE.match(active_std))
+        self.assertIsNotNone(q.RELAY_NEXT_TITLE_RE.match(active_relay))
+        self.assertIsNone(q.RELAY_NEXT_TITLE_RE.match(active_std))
+        self.assertIsNone(q.RELAY_NEXT_TITLE_RE.match("[进行中][Auto][EndlessInvok]旧长会话"))
+
+        for t in (active_relay, done_relay, active_std, done_std):
+            self.assertIsNotNone(q.RENAME_TITLE_RE.match(t), t)
+            if q.tracker is not None:
+                self.assertIsNotNone(q.tracker.TITLE_RE.match(t), t)
+
+        self.assertIsNotNone(q.RELAY_COMPLETED_TITLE_RE.match(done_relay))
+        self.assertIsNotNone(q.DELETE_PREFIX_GATE_RE.match("[已完成][Relay][EndlessInvok]"))
+        self.assertIsNotNone(q.DELETE_PREFIX_GATE_RE.match("[已废弃][EndlessInvok]旧Auto长会话归档-"))
+
+        with mock.patch.object(q.Path, "home", return_value=Path("/Users/lincoln/.gemini/users/user2")):
+            self.assertEqual(q._real_user_home(), Path("/Users/lincoln"))
+
+    def _init_git_repo(self, path: Path) -> None:
+        import subprocess
+
+        path.mkdir(parents=True, exist_ok=True)
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+        subprocess.run(["git", "-C", str(path), "init"], env=env, check=True, capture_output=True)
+        (path / "README.md").write_text("# clean baseline\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(path), "add", "README.md"], env=env, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-C", str(path), "commit", "-m", "init"],
+            env=env,
+            check=True,
+            capture_output=True,
+        )
+
+    def test_cmd_relay_dirty_worktree_refused_and_pause_brake(self) -> None:
+        """Step 1 & Step 4: Dirty git worktree returns rc=2; PAUSE file or --max-wave archives current wave only without next dispatch."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_home = base / "fake_home"
+            state_dir = base / "state"
+            wt = fake_home / "Develop" / "EndlessInvok-wt-sky"
+            self._init_git_repo(wt)
+
+            relay_dir = fake_home / "tasks" / "endless_relay" / "sky-ocean"
+            relay_dir.mkdir(parents=True)
+            base_contract = relay_dir / "base_contract.md"
+            next_spec = relay_dir / "next_wave_spec.md"
+            base_contract.write_text("# 固定红线底模\n1. 单轮仅执行一个 Wave。", encoding="utf-8")
+            next_spec.write_text(
+                "# Wave 22 增量规格书\n请完成苍穹瀚海第 22 波部件扩库，严格控制 SHPK 64 桶体积门禁并在提交推送干净后执行 relay 原子接力。" * 2,
+                encoding="utf-8",
+            )
+
+            # Make worktree dirty -> must refuse with rc=2
+            (wt / "untracked_wip.ts").write_text("export const wip = 1;\n", encoding="utf-8")
+            parser = q.build_parser()
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}), \
+                 mock.patch.object(q.Path, "home", return_value=fake_home):
+                ns_dirty = parser.parse_args([
+                    "relay",
+                    "--track", "sky-ocean",
+                    "--wave", "21",
+                    "--current-conv-id", "c_sky_w21",
+                    "--completed-title", "[已完成][Relay][EndlessInvok]素材工坊A W21 紫穹天凤与归墟祖鲲扩库",
+                    "--next-title", "[进行中][Relay][EndlessInvok]素材工坊A W22 太虚鲲鹏扩库",
+                    "--dir", str(wt),
+                    "--base-contract", str(base_contract),
+                    "--next-spec", str(next_spec),
+                ])
+                rc_dirty, res_dirty = q.cmd_relay(ns_dirty)
+                self.assertEqual(rc_dirty, 2)
+                self.assertIn("dirty_worktree_refused", res_dirty["error"])
+                self.assertEqual(len(q.list_jobs(q.queue_root(), "pending")), 0)
+
+                # Clean worktree, then touch PAUSE -> archives current wave (rename only), paused=True, no dispatch!
+                (wt / "untracked_wip.ts").unlink()
+                pause_file = fake_home / "tasks" / "endless_relay" / "PAUSE"
+                pause_file.write_text("paused by user\n", encoding="utf-8")
+
+                rc_pause, res_pause = q.cmd_relay(ns_dirty)
+                self.assertEqual(rc_pause, 0, res_pause)
+                self.assertTrue(res_pause["paused"])
+                self.assertEqual(res_pause["paused_after_wave"], 21)
+                self.assertIsNone(res_pause["next_job_id"])
+                pending = q.list_jobs(q.queue_root(), "pending")
+                self.assertEqual(len(pending), 1)
+                self.assertEqual(q.job_kind(pending[0]), "rename")
+                self.assertEqual(pending[0]["priority"], 88)
+                self.assertTrue(pending[0]["close_tracker"])
+
+                st = q.read_json(relay_dir / "relay_state.json")
+                self.assertTrue(st["paused"])
+                self.assertEqual(st["paused_after_wave"], 21)
+
+                # Remove PAUSE and test --max-wave 21 -> also pauses cleanly after wave 21
+                pause_file.unlink()
+                ns_max = parser.parse_args([
+                    "relay",
+                    "--track", "sky-ocean",
+                    "--wave", "21",
+                    "--max-wave", "21",
+                    "--current-match-title", "[进行中][Relay][EndlessInvok]素材工坊A W21",
+                    "--completed-title", "[已完成][Relay][EndlessInvok]素材工坊A W21 紫穹天凤与归墟祖鲲扩库",
+                    "--next-title", "[进行中][Relay][EndlessInvok]素材工坊A W22 太虚鲲鹏扩库",
+                    "--dir", str(wt),
+                    "--base-contract", str(base_contract),
+                    "--next-spec", str(next_spec),
+                ])
+                rc_max, res_max = q.cmd_relay(ns_max)
+                self.assertEqual(rc_max, 0, res_max)
+                self.assertTrue(res_max["paused"])
+                self.assertIn("max_wave_reached", res_max["pause_reason"])
+
+    def test_cmd_relay_unlocks_tracker_assembles_prompt_and_chains_rename_delete_dispatch(self) -> None:
+        """Steps 2, 3, 5, 6: Pre-emptive tracker close releases open_cap/worktree_busy, assembles base+handoff+spec, and chains rename -> dispatch + auto-deletes W<N-1>."""
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_home = base / "fake_home"
+            state_dir = base / "state"
+            wt_target = fake_home / "Develop" / "EndlessInvok-wt-myth"
+            wt_other1 = fake_home / "Develop" / "Other1"
+            wt_other2 = fake_home / "Develop" / "Other2"
+            self._init_git_repo(wt_target)
+            wt_other1.mkdir(parents=True)
+            wt_other2.mkdir(parents=True)
+
+            relay_dir = fake_home / "tasks" / "endless_relay" / "myth-fauna"
+            relay_dir.mkdir(parents=True)
+            base_contract = relay_dir / "base_contract.md"
+            handoff_json = relay_dir / "handoff.json"
+            next_spec = relay_dir / "next_wave_spec.md"
+            base_contract.write_text("## 固定红线\n严禁修改独占边界外文件，单轮仅做 1 个 Wave。", encoding="utf-8")
+            handoff_json.write_text(json.dumps({"wave": 24, "true_forms": 499, "head_torso": "595:597"}, ensure_ascii=False), encoding="utf-8")
+            next_spec.write_text(
+                "## Wave 25 增量目标\n在 499 真形基线上新增 10 尊远古与神话真形冲击 509 真形，跑通 check_pocket_compliance 与 run_unit_suite。",
+                encoding="utf-8",
+            )
+
+            parser = q.build_parser()
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}), \
+                 mock.patch.object(q.Path, "home", return_value=fake_home), \
+                 mock.patch.object(q, "probe_gemini_running", return_value=True), \
+                 mock.patch.object(q, "probe_screen_locked", return_value=False):
+                # Seed 3 open tasks in tracker (hitting max_open=3 AND locking wt_target!)
+                q.tracker.register_task_entry(conversation_id="c_other1", title="[进行中][Other]任务1", worktree=str(wt_other1), status="进行中")
+                q.tracker.register_task_entry(conversation_id="c_other2", title="[进行中][Other]任务2", worktree=str(wt_other2), status="进行中")
+                q.tracker.register_task_entry(
+                    conversation_id="c_myth_w24",
+                    title="[进行中][Relay][EndlessInvok]素材工坊B W24 万界神话扩库",
+                    worktree=str(wt_target),
+                    branch="feat/iter-assets-myth-fauna",
+                    status="进行中",
+                )
+                gates_before = q.evaluate_global_gates(q.Options(max_open=3))
+                self.assertIn("open_cap(3/3)", gates_before["dispatch_blocked_by"])
+                self.assertIn(q.norm_dir(str(wt_target)), gates_before["open_dirs"])
+
+                # Wave 24 finishes and calls relay (keep_history=1 -> no delete yet on first wave)
+                t0 = time.time()
+                ns_w24 = parser.parse_args([
+                    "relay",
+                    "--track", "myth-fauna",
+                    "--wave", "24",
+                    "--current-match-title", "[进行中][Relay][EndlessInvok]素材工坊B W24",
+                    "--completed-title", "[已完成][Relay][EndlessInvok]素材工坊B W24 万界神话扩库",
+                    "--next-title", "[进行中][Relay][EndlessInvok]素材工坊B W25 五百真形里程碑",
+                    "--dir", str(wt_target),
+                    "--branch", "feat/iter-assets-myth-fauna",
+                    "--base-contract", str(base_contract),
+                    "--handoff-json", str(handoff_json),
+                    "--next-spec", str(next_spec),
+                    "--keep-history", "1",
+                    "--delay-sec", "20",
+                    "--priority", "24",
+                ])
+                rc24, res24 = q.cmd_relay(ns_w24)
+                self.assertEqual(rc24, 0, res24)
+                self.assertFalse(res24["paused"])
+                # Step 3 closed c_myth_w24 by matching worktree even when --current-conv-id was omitted!
+                self.assertEqual(res24["closed_tracker_ids"], ["c_myth_w24"])
+                gates_after = q.evaluate_global_gates(q.Options(max_open=3))
+                self.assertEqual(gates_after["dispatch_blocked_by"], [])
+                self.assertNotIn(q.norm_dir(str(wt_target)), gates_after["open_dirs"])
+
+                # First relay with keep_history=1 has 0 delete jobs
+                self.assertEqual(res24["delete_job_ids"], [])
+                ren24 = q.read_json(q.job_file(q.queue_root(), "pending", res24["rename_job_id"]))
+                disp25 = q.read_json(q.job_file(q.queue_root(), "pending", res24["next_job_id"]))
+                self.assertEqual(ren24["priority"], 88)
+                self.assertGreaterEqual(ren24["not_before"], t0 + 19.5)
+                self.assertEqual(disp25["depends_on"], [res24["rename_job_id"]])
+                self.assertAlmostEqual(disp25["not_before"] - ren24["not_before"], 4.0, places=2)
+                self.assertTrue(disp25["needs_home"])
+                self.assertEqual(disp25["priority"], 24)
+                self.assertEqual(disp25["owner"], "relay:myth-fauna")
+                # Two-layer + handoff prompt order check
+                p_txt = disp25["prompt"]
+                idx_base = p_txt.index("## 固定红线")
+                idx_json = p_txt.index('"true_forms": 499')
+                idx_spec = p_txt.index("## Wave 25 增量目标")
+                self.assertLess(idx_base, idx_json)
+                self.assertLess(idx_json, idx_spec)
+
+                # Now simulate Wave 25 finishing -> keep_history=1 MUST auto-enqueue delete for Wave 24 completed title!
+                ns_w25 = parser.parse_args([
+                    "relay",
+                    "--track", "myth-fauna",
+                    "--wave", "25",
+                    "--current-conv-id", "c_myth_w25",
+                    "--completed-title", "[已完成][Relay][EndlessInvok]素材工坊B W25 五百真形里程碑",
+                    "--next-title", "[进行中][Relay][EndlessInvok]素材工坊B W26 太古神系扩库",
+                    "--dir", str(wt_target),
+                    "--branch", "feat/iter-assets-myth-fauna",
+                    "--base-contract", str(base_contract),
+                    "--next-spec", str(next_spec),
+                    "--keep-history", "1",
+                    "--delay-sec", "15",
+                ])
+                rc25, res25 = q.cmd_relay(ns_w25)
+                self.assertEqual(rc25, 0, res25)
+                self.assertEqual(len(res25["delete_job_ids"]), 1)
+                del_w24 = q.read_json(q.job_file(q.queue_root(), "pending", res25["delete_job_ids"][0]))
+                ren25 = q.read_json(q.job_file(q.queue_root(), "pending", res25["rename_job_id"]))
+                self.assertEqual(del_w24["match_title"], "[已完成][Relay][EndlessInvok]素材工坊B W24 万界神话扩库")
+                self.assertAlmostEqual(del_w24["not_before"] - ren25["not_before"], 10.0, places=2)
+
+                # And keep_history=0 also schedules delete for current wave depending on its rename job!
+                ns_w26 = parser.parse_args([
+                    "relay",
+                    "--track", "myth-fauna",
+                    "--wave", "26",
+                    "--current-conv-id", "c_myth_w26",
+                    "--completed-title", "[已完成][Relay][EndlessInvok]素材工坊B W26 太古神系扩库",
+                    "--next-title", "[进行中][Relay][EndlessInvok]素材工坊B W27 沧海神系扩库",
+                    "--dir", str(wt_target),
+                    "--base-contract", str(base_contract),
+                    "--next-spec", str(next_spec),
+                    "--keep-history", "0",
+                    "--delay-sec", "10",
+                ])
+                rc26, res26 = q.cmd_relay(ns_w26)
+                self.assertEqual(rc26, 0, res26)
+                self.assertEqual(len(res26["delete_job_ids"]), 2)
+                del_jobs = [q.read_json(q.job_file(q.queue_root(), "pending", did)) for did in res26["delete_job_ids"]]
+                cur_del = next(d for d in del_jobs if "W26" in d["match_title"])
+                self.assertEqual(cur_del["depends_on"], [res26["rename_job_id"]])
+
 
 if __name__ == "__main__":
     unittest.main()

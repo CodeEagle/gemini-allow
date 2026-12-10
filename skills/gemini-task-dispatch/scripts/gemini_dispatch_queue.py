@@ -43,15 +43,35 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 
+def _real_user_home() -> Path:
+    """Unwrap Gemini Desktop Seatbelt home (/Users/<user>/.gemini/users/<slot>) to /Users/<user>."""
+    h = Path.home()
+    parts = h.parts
+    for i in range(len(parts) - 3):
+        if len(parts) == i + 4 and parts[i + 1] == ".gemini" and parts[i + 2] == "users":
+            return Path(*parts[: i + 1])
+    return h
+
+
+def _expand_user_path(raw: str | Path) -> Path:
+    s = str(raw)
+    if s == "~":
+        return _real_user_home()
+    if s.startswith("~/"):
+        return _real_user_home() / s[2:]
+    return Path(s).expanduser()
+
+
 def _default_state_dir() -> Path:
     """Prefer XDG ~/.local/state/gemini-dispatch when present (accessible inside Gemini Desktop Seatbelt)."""
     env_val = os.environ.get("GEMINI_DISPATCH_STATE_DIR")
     if env_val:
-        return Path(env_val).expanduser()
-    xdg_dir = Path.home() / ".local" / "state" / "gemini-dispatch"
+        return _expand_user_path(env_val)
+    real_home = _real_user_home()
+    xdg_dir = real_home / ".local" / "state" / "gemini-dispatch"
     if xdg_dir.exists():
         return xdg_dir
-    return Path.home() / ".gemini" / "state"
+    return real_home / ".gemini" / "state"
 
 
 _INITIAL_STATE_DIR = _default_state_dir()
@@ -75,6 +95,8 @@ TITLE_RE = re.compile(r"^\[进行中\]\[[^\]]+\].+$")
 RENAME_TITLE_RE = re.compile(
     r"^(\[(待开始|进行中|已完成|已完结|阻塞|已废弃)\]\[[^\]]+\].+|\[管理\](\s*\S.*|\[[^\]]+\].+))$"
 )
+RELAY_COMPLETED_TITLE_RE = re.compile(r"^\[(已完成|已完结)\]\[[^\]]+\].+$")
+RELAY_NEXT_TITLE_RE = re.compile(r"^\[进行中\]\[Relay\]\[[^\]]+\].+$")
 PROTECTED_MGMT_RE = re.compile(r"^\[管理\]")
 TERMINAL_STATUS_RE = re.compile(r"^\[(已完成|已完结|完结|已废弃|阻塞)\]")
 TERMINAL_DELETE_PREFIX_RE = re.compile(r"^\[(已完成|已完结|完结|已废弃)\]")
@@ -88,7 +110,6 @@ GEMINI_BUNDLE_ID = "com.google.GeminiMacOS"
 SETTINGS_TITLE_RE = re.compile(r"^(设置|Settings)\b", re.IGNORECASE)
 SEND_LABEL_RE = re.compile(r"^(提交|发送|Submit|Send)(\s*[（(]Return[)）])?$", re.IGNORECASE)
 NEW_CHAT_RE = re.compile(r"^(New chat|发起新对话|新对话)\b", re.IGNORECASE)
-WEB_GEMINI_NAV_RE = re.compile(r"^(New notebook|Students|Scheduled)$", re.IGNORECASE)
 TASK_MODE_RE = re.compile(r"^(Task|分配任务)$", re.IGNORECASE)
 FOLDERS_BTN_RE = re.compile(r"^(Folders|文件夹)$", re.IGNORECASE)
 CHIP_COUNT_RE = re.compile(r"\+\d+\b")
@@ -169,14 +190,31 @@ def state_dir_path() -> Path:
     return _default_state_dir()
 
 
+@contextlib.contextmanager
+def _with_tracker_state_dir():
+    """Point gemini_task_tracker at state_dir_path() even when Seatbelt remaps $HOME."""
+    prev = os.environ.get("GEMINI_DISPATCH_STATE_DIR")
+    target = str(state_dir_path())
+    if prev != target:
+        os.environ["GEMINI_DISPATCH_STATE_DIR"] = target
+    try:
+        yield
+    finally:
+        if prev is None:
+            os.environ.pop("GEMINI_DISPATCH_STATE_DIR", None)
+        else:
+            os.environ["GEMINI_DISPATCH_STATE_DIR"] = prev
+
+
 def skill_md_path() -> Path:
     local_candidate = SCRIPT_DIR.parent / "SKILL.md"
     if local_candidate.exists():
         return local_candidate
-    xdg_candidate = Path.home() / ".local" / "share" / "gemini-task-dispatch" / "SKILL.md"
+    real_home = _real_user_home()
+    xdg_candidate = real_home / ".local" / "share" / "gemini-task-dispatch" / "SKILL.md"
     if xdg_candidate.exists():
         return xdg_candidate
-    return Path.home() / ".gemini" / "config" / "skills" / "gemini-task-dispatch" / "SKILL.md"
+    return real_home / ".gemini" / "config" / "skills" / "gemini-task-dispatch" / "SKILL.md"
 
 
 def queue_root() -> Path:
@@ -483,7 +521,7 @@ def move_job(root: Path, job: dict[str, Any], src: str, dst: str) -> None:
 
 def norm_dir(path: str) -> str:
     try:
-        return str(Path(path).expanduser().resolve())
+        return str(_expand_user_path(path).resolve())
     except OSError:
         return str(path)
 
@@ -1096,6 +1134,7 @@ def _read_elements(
 def _composer_query(*extra: str) -> str:
     """Strict composer/toolbar AX query (avoids broad words like Task/Send/Gemini that match sidebar titles)."""
     parts = [
+        "sidebar.conversation.",
         "chat_input_text_field",
         "chat-input-mode-assign",
         "Folders",
@@ -1134,22 +1173,13 @@ def _window_has_native_gemini_ident(els: list[dict[str, Any]]) -> bool:
 
 
 def _window_has_priority_native_ui(els: list[dict[str, Any]]) -> bool:
-    return any(
-        _el_ident(el).startswith("sidebar.conversation.")
-        or _el_ident(el) == "chat-input-mode-assign"
-        for el in els
-    )
-
-
-def _window_has_web_gemini_nav(els: list[dict[str, Any]]) -> bool:
-    return any(WEB_GEMINI_NAV_RE.match(_el_label(el).strip()) for el in els if _el_label(el))
+    return _window_has_native_gemini_ident(els)
 
 
 def _window_has_gemini_ui(els: list[dict[str, Any]]) -> bool:
+    """Return True when a native com.google.GeminiMacOS window shows conversation/composer UI or New chat."""
     if _window_has_native_gemini_ident(els):
         return True
-    if _window_has_web_gemini_nav(els):
-        return False
     for el in els:
         if _el_role(el) in ("button", "axbutton") and NEW_CHAT_RE.search(_el_label(el)):
             return True
@@ -1159,7 +1189,16 @@ def _window_has_gemini_ui(els: list[dict[str, Any]]) -> bool:
 def _pick_verified_gemini_window(
     pid: int, wins: list[dict[str, Any]], session: str, *, require_gemini_ui: bool = False
 ) -> tuple[Optional[int], list[dict[str, Any]], str]:
-    """Choose an on-screen Gemini.app window whose AX tree is non-empty (preferring native sidebar/assign UI)."""
+    """Choose an on-screen native Gemini.app window whose AX tree is non-empty.
+
+    Note: `wins` is already strictly filtered by `/Gemini.app/Contents/MacOS/Gemini` PID (`com.google.GeminiMacOS`).
+    Native Gemini.app 1.153+ left sidebar natively includes `Library`, `Images`, `Scheduled`, `Students`, and
+    `New notebook` nav buttons, so those labels MUST NEVER cause a native window to be rejected.
+    Priority order:
+      1) Non-Settings layer==0 window with `sidebar.conversation.*`, `chat_input_text_field`, or `chat-input-mode-assign`;
+      2) Non-Settings layer==0 window with `New chat`;
+      3) Non-Settings layer==0 window with any non-empty AX tree (when `require_gemini_ui=False`).
+    """
     ui_fallback_wid: Optional[int] = None
     ui_fallback_els: list[dict[str, Any]] = []
     fallback_wid: Optional[int] = None
@@ -1197,19 +1236,18 @@ def _pick_verified_gemini_window(
             )
             if ok_sb and sb_probe:
                 els = list(els) + [e for e in sb_probe if e not in els]
+        if _window_has_priority_native_ui(els):
+            return wid, els, ""
         if _window_has_gemini_ui(els):
-            if _window_has_priority_native_ui(els):
-                return wid, els, ""
             if ui_fallback_wid is None:
                 ui_fallback_wid = wid
                 ui_fallback_els = els
             continue
-        if _window_has_web_gemini_nav(els):
-            last_err = f"win={wid} is non-native Web Gemini window"
-            continue
         if not require_gemini_ui and fallback_wid is None:
             fallback_wid = wid
             fallback_els = els
+        elif require_gemini_ui:
+            last_err = f"win={wid} lacks Gemini conversation/New chat UI"
     if ui_fallback_wid is not None:
         return ui_fallback_wid, ui_fallback_els, ""
     if fallback_wid is not None:
@@ -1559,7 +1597,7 @@ def probe_idle_seconds() -> float:
 
 def probe_quota_available() -> dict[str, Any]:
     if tracker is not None:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception), _with_tracker_state_dir():
             return tracker.check_quota_availability()
     qfile = state_dir_path() / "gemini-quota-state.json"
     qdata = read_json(qfile) or {}
@@ -1573,7 +1611,7 @@ def probe_quota_available() -> dict[str, Any]:
 def open_task_worktrees() -> tuple[int, set[str]]:
     ledger: Optional[dict[str, Any]] = None
     if tracker is not None:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception), _with_tracker_state_dir():
             paths = tracker.get_paths()
             ledger = tracker.load_ledger(paths["ledger_file"])
     if ledger is None:
@@ -1766,7 +1804,7 @@ def _infer_and_validate_job_dirs(
     allow_missing_dir: bool,
 ) -> tuple[Optional[str], list[str], list[str]]:
     """Pre-flight validate --dir/--extra-dir/--no-home and auto-infer external dirs from prompt."""
-    home_str = norm_dir(str(Path.home()))
+    home_str = norm_dir(str(_real_user_home()))
     home_parent = norm_dir(str(Path(home_str).parent))
     home_tasks = norm_dir(str(Path(home_str) / "tasks"))
 
@@ -1995,7 +2033,9 @@ def cmd_rename(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "dedupe_key": dedupe_key,
             "attempts": 0,
             "max_attempts": int(args.max_attempts),
-            "not_before": 0,
+            "not_before": (time.time() + float(getattr(args, "delay_sec", 0.0) or 0.0))
+            if float(getattr(args, "delay_sec", 0.0) or 0.0) > 0
+            else 0,
             "history": [],
         }
         add_history(job, "added", f"rename target={conv_id or match_title}")
@@ -2128,7 +2168,9 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "dedupe_key": dedupe_key,
             "attempts": 0,
             "max_attempts": int(args.max_attempts),
-            "not_before": 0,
+            "not_before": (time.time() + float(getattr(args, "delay_sec", 0.0) or 0.0))
+            if float(getattr(args, "delay_sec", 0.0) or 0.0) > 0
+            else 0,
             "history": [],
         }
         add_history(job, "added", f"delete target={target_desc}")
@@ -2136,6 +2178,432 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         position = len(list_jobs(root, "pending"))
     log(f"QUEUE delete-add {job_id} target={target_desc!r} position={position}")
     return 0, {"ok": True, "action": "delete", "kind": "delete", "duplicate": False, "id": job_id, "position": position}
+
+
+def _new_unique_job_id(reserved: set[str]) -> str:
+    while True:
+        cand = f"q_{int(time.time() * 1000)}_{secrets.token_hex(2)}"
+        if cand not in reserved:
+            reserved.add(cand)
+            return cand
+
+
+def _detect_relay_pause_reason(state_file: Path, directory: str, wave: int, max_wave: int) -> str:
+    real_home = _real_user_home()
+    candidates: list[Path] = [
+        state_file.parent / "PAUSE",
+    ]
+    if state_file.parent.parent.name == "endless_relay":
+        candidates.append(state_file.parent.parent / "PAUSE")
+    home_relay_pause = real_home / "tasks" / "endless_relay" / "PAUSE"
+    real_home_str = norm_dir(str(real_home))
+    state_str = norm_dir(str(state_file))
+    if state_str.startswith(real_home_str + os.sep) or directory.startswith(real_home_str + os.sep):
+        candidates.append(home_relay_pause)
+    lincoln_pause = Path("/Users/lincoln/tasks/endless_relay/PAUSE")
+    if state_str.startswith("/Users/lincoln/") or directory.startswith("/Users/lincoln/"):
+        candidates.append(lincoln_pause)
+    seen: set[str] = set()
+    for p in candidates:
+        ps = str(p)
+        if ps in seen:
+            continue
+        seen.add(ps)
+        if p.exists():
+            return f"pause_file:{ps}"
+    if max_wave > 0 and wave >= max_wave:
+        return f"max_wave_reached:{wave}>={max_wave}"
+    return ""
+
+
+def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Single-wave zero-history atomic relay: clean-check -> assemble -> close-tracker -> archive/prune -> dispatch next."""
+    root = queue_root()
+    track = str(getattr(args, "track", "") or "").strip()
+    if not track or not re.fullmatch(r"[A-Za-z0-9._-]+", track):
+        return 2, {"ok": False, "action": "relay", "error": f"invalid --track slug: {track!r}"}
+    try:
+        wave = int(args.wave)
+    except (TypeError, ValueError):
+        return 2, {"ok": False, "action": "relay", "error": "invalid --wave integer"}
+    if wave < 0:
+        return 2, {"ok": False, "action": "relay", "error": f"--wave must be >= 0 (got {wave})"}
+
+    current_conv_id = str(getattr(args, "current_conv_id", "") or "").strip()
+    if current_conv_id.startswith("sidebar.conversation."):
+        current_conv_id = current_conv_id.replace("sidebar.conversation.", "", 1)
+    current_match_title = str(getattr(args, "current_match_title", "") or "").strip()
+    if not current_conv_id and not current_match_title:
+        return 2, {
+            "ok": False,
+            "action": "relay",
+            "error": "at least one of --current-conv-id or --current-match-title is required",
+        }
+
+    completed_title = str(getattr(args, "completed_title", "") or "").strip()
+    if not RELAY_COMPLETED_TITLE_RE.match(completed_title) or not RENAME_TITLE_RE.match(completed_title):
+        return 2, {
+            "ok": False,
+            "action": "relay",
+            "error": "--completed-title must match ^\\[(已完成|已完结)\\]\\[项目\\]<内容>",
+            "completed_title": completed_title,
+        }
+
+    next_title = str(getattr(args, "next_title", "") or "").strip()
+    if not RELAY_NEXT_TITLE_RE.match(next_title):
+        return 2, {
+            "ok": False,
+            "action": "relay",
+            "error": "--next-title must match ^\\[进行中\\]\\[Relay\\]\\[[^\\]]+\\].+$",
+            "next_title": next_title,
+        }
+
+    keep_history = int(getattr(args, "keep_history", 1) if getattr(args, "keep_history", None) is not None else 1)
+    if keep_history < 0:
+        return 2, {"ok": False, "action": "relay", "error": "--keep-history must be >= 0"}
+    max_wave = int(getattr(args, "max_wave", 0) or 0)
+    delay_sec = max(0.0, float(getattr(args, "delay_sec", 20.0) if getattr(args, "delay_sec", None) is not None else 20.0))
+    priority = int(getattr(args, "priority", 20) if getattr(args, "priority", None) is not None else 20)
+    owner = str(getattr(args, "owner", "") or "").strip() or f"relay:{track}"
+    branch = str(getattr(args, "branch", "") or "").strip()
+    allow_dirty = bool(getattr(args, "allow_dirty", False))
+
+    raw_dir = str(getattr(args, "dir", "") or "").strip()
+    if not raw_dir:
+        return 2, {"ok": False, "action": "relay", "error": "--dir is required"}
+    directory = norm_dir(raw_dir)
+    if not Path(directory).is_dir():
+        return 2, {"ok": False, "action": "relay", "error": f"dir not found: {directory}"}
+
+    raw_state_file = str(getattr(args, "state_file", "") or "").strip()
+    if raw_state_file:
+        state_file = _expand_user_path(raw_state_file).resolve()
+    else:
+        state_file = (_real_user_home() / "tasks" / "endless_relay" / track / "relay_state.json").resolve()
+
+    # Step 1: Dirty worktree hard gate
+    if not allow_dirty:
+        git_env = dict(os.environ)
+        git_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        try:
+            git_res = subprocess.run(
+                ["git", "-C", directory, "status", "--porcelain"],
+                env=git_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return 2, {"ok": False, "action": "relay", "error": f"dirty_worktree_refused: git status error: {exc}"}
+        if git_res.returncode != 0:
+            err_tail = (git_res.stderr or git_res.stdout or "").strip()[:200]
+            return 2, {
+                "ok": False,
+                "action": "relay",
+                "error": f"dirty_worktree_refused: git status exited {git_res.returncode}: {err_tail}",
+            }
+        if git_res.stdout.strip():
+            dirty_lines = [ln.rstrip() for ln in git_res.stdout.strip().splitlines() if ln.strip()]
+            preview = " | ".join(dirty_lines[:8])
+            return 2, {
+                "ok": False,
+                "action": "relay",
+                "error": f"dirty_worktree_refused: {preview}",
+                "dirty_files": dirty_lines,
+            }
+
+    # Step 2: Two-layer lossless prompt assembly
+    base_contract_path = _expand_user_path(str(getattr(args, "base_contract", "") or "").strip())
+    if not base_contract_path.is_file():
+        return 2, {"ok": False, "action": "relay", "error": f"base_contract not found: {base_contract_path}"}
+    base_contract_text = base_contract_path.read_text(encoding="utf-8").strip()
+    if not base_contract_text:
+        return 2, {"ok": False, "action": "relay", "error": f"base_contract is empty: {base_contract_path}"}
+
+    next_spec_path = _expand_user_path(str(getattr(args, "next_spec", "") or "").strip())
+    if not next_spec_path.is_file():
+        return 2, {"ok": False, "action": "relay", "error": f"next_spec not found: {next_spec_path}"}
+    next_spec_text = next_spec_path.read_text(encoding="utf-8").strip()
+    if len(next_spec_text) < 80:
+        return 2, {
+            "ok": False,
+            "action": "relay",
+            "error": f"next_spec too short ({len(next_spec_text)} < 80 chars): {next_spec_path}",
+        }
+
+    handoff_header = ""
+    raw_handoff = str(getattr(args, "handoff_json", "") or "").strip()
+    if raw_handoff:
+        handoff_path = _expand_user_path(raw_handoff)
+        if not handoff_path.is_file():
+            return 2, {"ok": False, "action": "relay", "error": f"handoff_json not found: {handoff_path}"}
+        try:
+            handoff_obj = json.loads(handoff_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            return 2, {"ok": False, "action": "relay", "error": f"invalid handoff_json ({handoff_path}): {exc}"}
+        handoff_pretty = json.dumps(handoff_obj, ensure_ascii=False, indent=2)
+        handoff_header = f"## 结构化接力基线 (Handoff Baseline JSON)\n```json\n{handoff_pretty}\n```\n\n"
+
+    assembled_prompt = f"{base_contract_text}\n\n{handoff_header}{next_spec_text}\n"
+    preflight_err, merged_extra_dirs, inferred_extra_dirs = _infer_and_validate_job_dirs(
+        prompt=assembled_prompt,
+        directory=directory,
+        explicit_extra_dirs=[],
+        needs_home=True,
+        allow_missing_dir=False,
+    )
+    if preflight_err:
+        return 2, {"ok": False, "action": "relay", "error": preflight_err}
+
+    # Step 3: Pre-emptive atomic tracker close (releases worktree_busy & open_cap immediately)
+    closed_tracker_ids: list[str] = []
+    if tracker is not None:
+        with contextlib.suppress(Exception), _with_tracker_state_dir():
+            t_paths = tracker.get_paths()
+            ledger = tracker.load_ledger(t_paths["ledger_file"])
+            to_close: list[str] = []
+            for entry in ledger.get("tasks", []):
+                if not isinstance(entry, dict) or entry.get("closed"):
+                    continue
+                eid = str(entry.get("conversation_id") or entry.get("id") or "").strip()
+                ewt = norm_dir(str(entry.get("worktree") or "").strip()) if entry.get("worktree") else ""
+                match_conv = bool(
+                    current_conv_id
+                    and (entry.get("id") == current_conv_id or entry.get("conversation_id") == current_conv_id)
+                )
+                match_wt = bool(ewt and ewt == directory)
+                if (match_conv or match_wt) and eid and eid not in to_close:
+                    to_close.append(eid)
+            for cid in to_close:
+                rc_c, _ = tracker.cmd_close(
+                    argparse.Namespace(
+                        id=cid,
+                        status="已完成",
+                        summary=f"relay {track} W{wave} completed ({completed_title})",
+                        verify_sidebar=False,
+                        fixture=None,
+                    )
+                )
+                if rc_c == 0:
+                    closed_tracker_ids.append(cid)
+
+    # Step 4: Circuit breaker (PAUSE file & --max-wave)
+    pause_reason = _detect_relay_pause_reason(state_file, directory, wave, max_wave)
+    prev_state = read_json(state_file) or {}
+    raw_hist = prev_state.get("completed_history")
+    completed_history: list[dict[str, Any]] = [
+        dict(item) for item in (raw_hist if isinstance(raw_hist, list) else []) if isinstance(item, dict)
+    ]
+
+    now = time.time()
+    reserved_ids: set[str] = set()
+    delete_job_ids: list[str] = []
+    next_job_id = ""
+
+    with queue_lock(root):
+        for st_name in STATES:
+            for existing_j in list_jobs(root, st_name):
+                reserved_ids.add(str(existing_j["id"]))
+
+        # Enqueue current wave delayed rename (used in both Step 4 paused & Step 5 active relay)
+        rename_job_id = _new_unique_job_id(reserved_ids)
+        rename_dedupe = hashlib.sha1(
+            f"relay-rename\0{track}\0{wave}\0{current_conv_id}\0{current_match_title}\0{completed_title}".encode("utf-8")
+        ).hexdigest()[:16]
+        rename_job: dict[str, Any] = {
+            "version": 1,
+            "kind": "rename",
+            "id": rename_job_id,
+            "created_at": now,
+            "priority": 88,
+            "urgent": True,
+            "title": completed_title,
+            "conversation_id": current_conv_id,
+            "match_title": current_match_title,
+            "allow_mgmt_rename": False,
+            "close_tracker": True,
+            "summary": f"relay {track} W{wave} archived",
+            "dir": "",
+            "owner": owner,
+            "depends_on": [],
+            "dedupe_key": rename_dedupe,
+            "attempts": 0,
+            "max_attempts": DEFAULT_MAX_ATTEMPTS,
+            "not_before": now + delay_sec,
+            "history": [],
+        }
+        add_history(rename_job, "added", f"relay {track} W{wave} rename")
+        write_json_atomic(job_file(root, "pending", rename_job_id), rename_job)
+
+        # Record current wave in completed_history
+        existing_entry = next(
+            (it for it in completed_history if it.get("wave") == wave and it.get("title") == completed_title),
+            None,
+        )
+        if existing_entry is not None:
+            existing_entry["conv_id"] = current_conv_id or existing_entry.get("conv_id", "")
+            existing_entry["rename_job_id"] = rename_job_id
+            existing_entry["updated_at"] = now
+        else:
+            completed_history.append(
+                {
+                    "wave": wave,
+                    "title": completed_title,
+                    "conv_id": current_conv_id,
+                    "rename_job_id": rename_job_id,
+                    "recorded_at": now,
+                }
+            )
+
+        if pause_reason:
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            paused_state: dict[str, Any] = {
+                "track": track,
+                "wave": wave,
+                "paused": True,
+                "paused_after_wave": wave,
+                "pause_reason": pause_reason,
+                "rename_job_id": rename_job_id,
+                "completed_title": completed_title,
+                "pending_next_title": next_title,
+                "dir": directory,
+                "branch": branch,
+                "closed_tracker_ids": closed_tracker_ids,
+                "completed_history": completed_history,
+                "updated_at": now,
+            }
+            write_json_atomic(state_file, paused_state)
+            log(f"QUEUE relay-paused {track} W{wave} reason={pause_reason} rename={rename_job_id}")
+            return 0, {
+                "ok": True,
+                "action": "relay",
+                "paused": True,
+                "pause_reason": pause_reason,
+                "paused_after_wave": wave,
+                "track": track,
+                "wave": wave,
+                "closed_tracker_ids": closed_tracker_ids,
+                "rename_job_id": rename_job_id,
+                "delete_job_ids": [],
+                "next_job_id": None,
+                "state_file": str(state_file),
+            }
+
+        # Step 5: Auto-delete older completed waves beyond --keep-history
+        retained = [it for it in completed_history if not it.get("delete_job_id")]
+        prune_count = max(0, len(retained) - keep_history)
+        to_prune = retained[:prune_count]
+        for old_item in to_prune:
+            old_title = str(old_item.get("title") or "").strip()
+            if not old_title or not DELETABLE_TERMINAL_RE.match(old_title) or _is_protected_mgmt_label(old_title):
+                continue
+            del_job_id = _new_unique_job_id(reserved_ids)
+            del_deps: list[str] = []
+            if old_item.get("rename_job_id") == rename_job_id:
+                del_deps.append(rename_job_id)
+            del_dedupe = hashlib.sha1(f"relay-delete\0{track}\0{old_item.get('wave')}\0{old_title}".encode("utf-8")).hexdigest()[:16]
+            del_job: dict[str, Any] = {
+                "version": 1,
+                "kind": "delete",
+                "id": del_job_id,
+                "created_at": now,
+                "priority": DEFAULT_DELETE_PRIORITY,
+                "urgent": False,
+                "title": f"delete:{old_title}",
+                "conversation_id": "",
+                "match_title": old_title,
+                "prefix": "",
+                "prefixes": [],
+                "max_delete": 1,
+                "allow_global_prefix": False,
+                "allow_untagged": False,
+                "close_tracker": True,
+                "summary": f"relay {track} auto-prune W{old_item.get('wave')}",
+                "dir": "",
+                "owner": owner,
+                "depends_on": del_deps,
+                "dedupe_key": del_dedupe,
+                "attempts": 0,
+                "max_attempts": DEFAULT_MAX_ATTEMPTS,
+                "not_before": now + delay_sec + 10.0,
+                "history": [],
+            }
+            add_history(del_job, "added", f"relay {track} prune W{old_item.get('wave')}")
+            write_json_atomic(job_file(root, "pending", del_job_id), del_job)
+            old_item["delete_job_id"] = del_job_id
+            old_item["pruned_at"] = now
+            delete_job_ids.append(del_job_id)
+
+        # Step 6: Enqueue next wave zero-history dispatch
+        next_job_id = _new_unique_job_id(reserved_ids)
+        next_dedupe = hashlib.sha1(
+            f"relay-dispatch\0{track}\0{wave + 1}\0{directory}\0{next_title}".encode("utf-8")
+        ).hexdigest()[:16]
+        next_job: dict[str, Any] = {
+            "version": 1,
+            "kind": "dispatch",
+            "id": next_job_id,
+            "created_at": now,
+            "priority": priority,
+            "urgent": False,
+            "title": next_title,
+            "dir": directory,
+            "branch": branch,
+            "extra_dirs": merged_extra_dirs,
+            "needs_home": True,
+            "owner": owner,
+            "depends_on": [rename_job_id],
+            "dedupe_key": next_dedupe,
+            "prompt": assembled_prompt,
+            "attempts": 0,
+            "max_attempts": DEFAULT_MAX_ATTEMPTS,
+            "not_before": now + delay_sec + 4.0,
+            "history": [],
+        }
+        add_history(next_job, "added", f"relay {track} W{wave}->W{wave + 1}")
+        write_json_atomic(job_file(root, "pending", next_job_id), next_job)
+
+    attached_dirs = _required_folders(next_job)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    active_state: dict[str, Any] = {
+        "track": track,
+        "wave": wave,
+        "next_wave": wave + 1,
+        "paused": False,
+        "paused_after_wave": None,
+        "rename_job_id": rename_job_id,
+        "delete_job_ids": delete_job_ids,
+        "next_job_id": next_job_id,
+        "completed_title": completed_title,
+        "next_title": next_title,
+        "dir": directory,
+        "branch": branch,
+        "closed_tracker_ids": closed_tracker_ids,
+        "completed_history": completed_history,
+        "updated_at": now,
+    }
+    write_json_atomic(state_file, active_state)
+    log(
+        f"QUEUE relay {track} W{wave}->W{wave + 1} closed={closed_tracker_ids} "
+        f"rename={rename_job_id} delete={delete_job_ids} next={next_job_id}"
+    )
+    return 0, {
+        "ok": True,
+        "action": "relay",
+        "paused": False,
+        "track": track,
+        "wave": wave,
+        "next_wave": wave + 1,
+        "closed_tracker_ids": closed_tracker_ids,
+        "rename_job_id": rename_job_id,
+        "delete_job_ids": delete_job_ids,
+        "next_job_id": next_job_id,
+        "attached_dirs": attached_dirs,
+        "auto_inferred_extra_dirs": inferred_extra_dirs,
+        "prompt_chars": len(assembled_prompt),
+        "state_file": str(state_file),
+    }
 
 
 def _summarize_job(j: dict[str, Any], *, state: Optional[str] = None) -> dict[str, Any]:
@@ -2397,7 +2865,7 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 def _required_folders(job: dict[str, Any]) -> list[str]:
     dirs: list[str] = []
-    home_str = norm_dir(str(Path.home()))
+    home_str = norm_dir(str(_real_user_home()))
     target_str = norm_dir(str(job["dir"]))
     if job.get("needs_home"):
         dirs.append(home_str)
@@ -2413,7 +2881,7 @@ def _required_folders(job: dict[str, Any]) -> list[str]:
 
 
 def _is_under_home(folder_path: str) -> bool:
-    home_str = norm_dir(str(Path.home()))
+    home_str = norm_dir(str(_real_user_home()))
     target_str = norm_dir(folder_path)
     return target_str == home_str or target_str.startswith(home_str + os.sep)
 
@@ -4399,21 +4867,22 @@ def recover_orphans(root: Path) -> list[dict[str, str]]:
 def register_in_tracker(job: dict[str, Any], conversation_id: str, title: str) -> dict[str, Any]:
     if tracker is None:
         raise RuntimeError("gemini_task_tracker module unavailable")
-    return tracker.register_task_entry(
-        conversation_id=conversation_id,
-        title=title,
-        worktree=job.get("dir", ""),
-        branch=job.get("branch", ""),
-        owner=job.get("owner") or "dispatch-queue",
-        status="进行中",
-        notes=f"queue:{job['id']}",
-    )
+    with _with_tracker_state_dir():
+        return tracker.register_task_entry(
+            conversation_id=conversation_id,
+            title=title,
+            worktree=job.get("dir", ""),
+            branch=job.get("branch", ""),
+            owner=job.get("owner") or "dispatch-queue",
+            status="进行中",
+            notes=f"queue:{job['id']}",
+        )
 
 
 def mark_quota(reason: str, reset_hint: str) -> None:
     marked = False
     if tracker is not None:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception), _with_tracker_state_dir():
             tracker.mark_quota_exhausted(reason=reason, source="dispatch_queue", reset_at="", cooldown_minutes=240.0)
             marked = True
     if not marked:
@@ -4436,7 +4905,7 @@ def mark_quota(reason: str, reset_hint: str) -> None:
 
 def clear_quota(reason: str = "manual resume-limit") -> None:
     if tracker is not None:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception), _with_tracker_state_dir():
             if hasattr(tracker, "clear_quota_state"):
                 tracker.clear_quota_state()
     qfile = state_dir_path() / "gemini-quota-state.json"
@@ -5246,7 +5715,7 @@ def _close_in_tracker_if_needed(job: dict[str, Any], conv_id: str, final_title: 
     terminal_status = "已完结" if raw_terminal == "完结" else raw_terminal
     should_close = bool(job.get("close_tracker"))
     if not should_close and terminal_status:
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(Exception), _with_tracker_state_dir():
             paths = tracker.get_paths()
             ledger = tracker.load_ledger(paths["ledger_file"])
             idx = tracker.find_task_index(ledger["tasks"], conv_id)
@@ -5255,15 +5724,16 @@ def _close_in_tracker_if_needed(job: dict[str, Any], conv_id: str, final_title: 
     if not should_close or not terminal_status:
         return False, ""
     try:
-        rc, res = tracker.cmd_close(
-            argparse.Namespace(
-                id=conv_id,
-                status=terminal_status,
-                summary=str(job.get("summary") or f"renamed via queue:{job['id']}"),
-                verify_sidebar=False,
-                fixture=None,
+        with _with_tracker_state_dir():
+            rc, res = tracker.cmd_close(
+                argparse.Namespace(
+                    id=conv_id,
+                    status=terminal_status,
+                    summary=str(job.get("summary") or f"renamed via queue:{job['id']}"),
+                    verify_sidebar=False,
+                    fixture=None,
+                )
             )
-        )
         if rc == 0:
             return True, ""
         err = str(res.get("error") or "")
@@ -6677,6 +7147,7 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--summary", default="", help="Optional close summary for gemini-task-tracker.")
     rn.add_argument("--owner", default="")
     rn.add_argument("--priority", type=int, default=50, help="Higher runs first (default 50).")
+    rn.add_argument("--delay-sec", type=float, default=0.0, help="Delay execution by N seconds (sets not_before).")
     rn.add_argument("--urgent", action="store_true", help="Bypass the user-idle gate (rename already bypasses idle).")
     rn.add_argument("--depends-on", action="append", help="Job id that must be done first (repeatable).")
     rn.add_argument("--dedupe-key", default="")
@@ -6701,11 +7172,35 @@ def build_parser() -> argparse.ArgumentParser:
     dl.add_argument("--summary", default="", help="Optional close summary for gemini-task-tracker.")
     dl.add_argument("--owner", default="")
     dl.add_argument("--priority", type=int, default=DEFAULT_DELETE_PRIORITY, help="Lowest scheduling tier (default -100; always yields to reconnect & dispatch).")
+    dl.add_argument("--delay-sec", type=float, default=0.0, help="Delay execution by N seconds (sets not_before).")
     dl.add_argument("--urgent", action="store_true", help="Bypass user-idle gate (delete already bypasses idle).")
     dl.add_argument("--depends-on", action="append", help="Job id that must be done first (repeatable).")
     dl.add_argument("--dedupe-key", default="")
     dl.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     dl.add_argument("--force", action="store_true", help="Skip duplicate detection.")
+
+    rl = sub.add_parser(
+        "relay",
+        help="Atomic single-wave zero-history relay: verify clean worktree, release tracker lock, archive current window, prune old completed history, and enqueue next [Relay] window.",
+    )
+    rl.add_argument("--track", required=True, help="Unique track slug (e.g. sky-ocean).")
+    rl.add_argument("--wave", type=int, required=True, help="Wave integer just completed (e.g. 21).")
+    rl.add_argument("--state-file", default="", help="Path to relay_state.json (default ~/tasks/endless_relay/<track>/relay_state.json).")
+    rl.add_argument("--current-conv-id", default="", help="Current conversation ID (e.g. c_...).")
+    rl.add_argument("--current-match-title", default="", help="Current sidebar title or prefix (at least one of --current-conv-id / --current-match-title required).")
+    rl.add_argument("--completed-title", required=True, help="Archive title matching ^[(已完成|已完结)][项目]<内容>.")
+    rl.add_argument("--next-title", required=True, help="Next-wave title matching ^[进行中][Relay][项目]<内容>.")
+    rl.add_argument("--dir", required=True, help="Isolated git worktree absolute path.")
+    rl.add_argument("--branch", default="", help="Git branch name.")
+    rl.add_argument("--base-contract", required=True, help="Read-only fixed track redline .md file path.")
+    rl.add_argument("--next-spec", required=True, help="Next-wave incremental spec .md file path (>=80 chars).")
+    rl.add_argument("--handoff-json", default="", help="Optional structured baseline JSON file path.")
+    rl.add_argument("--max-wave", type=int, default=0, help="Optional max wave cap (default 0 = controlled by PAUSE file).")
+    rl.add_argument("--keep-history", type=int, default=1, help="Keep at most N recent completed conversations in sidebar (default 1; 0 also deletes current after rename).")
+    rl.add_argument("--delay-sec", type=float, default=20.0, help="Seconds before rename runs (default 20.0; next dispatch at +4s, old delete at +10s).")
+    rl.add_argument("--priority", type=int, default=20, help="Priority for next-wave dispatch job (default 20).")
+    rl.add_argument("--owner", default="", help="Owner label (default relay:<track>).")
+    rl.add_argument("--allow-dirty", action="store_true", default=False, help="Bypass git status --porcelain clean check (tests/emergency only).")
 
     l = sub.add_parser("list", help="List queued jobs.")
     l.add_argument("--all", action="store_true", help="Include done/failed.")
@@ -6807,6 +7302,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[int, dict[str, Any]]]] 
     "add": cmd_add,
     "rename": cmd_rename,
     "delete": cmd_delete,
+    "relay": cmd_relay,
     "list": cmd_list,
     "show": cmd_show,
     "cancel": cmd_cancel,
