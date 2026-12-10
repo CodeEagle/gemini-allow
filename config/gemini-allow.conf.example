@@ -20,6 +20,10 @@ SWITCH_WAIT_MS=800
 # 日志心跳频率（tick 数 × 0.4s）。25 约为 10 秒（实际因 AX 遍历耗时可能略长）。
 HEARTBEAT_TICKS=25
 
+# 专用后台副窗口路由（1 开启，0 关闭）：开启后主窗口（Window #0）仅在当前对话原地点击「允许」，
+# 所有跨会话切换巡检/重连/续命均路由到常驻后台副窗口（不存在时尝试通过菜单栏静默新建一次），彻底杜绝抢切用户前台窗口。
+DEDICATED_WORKER_WINDOW=1
+
 # === 断连 / 管道关闭自动回复继续 ===
 # 开关：1/true/yes 开启，0/false/no 关闭。仅在检测到断连或异常报错提示时触发。
 AUTO_CONTINUE_ENABLED=1
@@ -39,8 +43,8 @@ AUTO_CONTINUE_WATCH_BADGE=未读|Unread|准备就绪|Ready|将在恢复联网后
 # 可选：需要额外定时巡检的背景会话名称关键字（| 分隔，默认留空以避免无谓切换普通历史会话）。
 AUTO_CONTINUE_WATCH_SESSIONS=
 
-# 启动及周期性巡检侧栏前 N 个最近普通空闲会话（针对已被点开已读、无红旗/未读角标的卡死对话，设为 0 关闭）。
-AUTO_CONTINUE_SWEEP_TOP_N=15
+# 启动及周期性巡检侧栏前 N 个最近普通空闲会话（默认设为 0 彻底废除定时盲扫切屏，完全由 ChatInfo2.store 水位线与 diagnostic.log 事件驱动）。
+AUTO_CONTINUE_SWEEP_TOP_N=0
 
 # 对最近前 N 个普通空闲会话做负向巡检后的冷却时间（秒，默认 1800s = 30 分钟）。
 AUTO_CONTINUE_SWEEP_COOLDOWN_SEC=1800
@@ -111,13 +115,13 @@ AUTO_TAG_COOLDOWN_SEC=60
 # 同一 [Auto] 会话最多自动继续次数（0 表示只要仍是 [进行中] 就不限次数）。
 AUTO_TAG_MAX_RETRIES=0
 
-# === 手机远程指令触发管理 Tab 客户端重新连接上线 ===
+# === 手机远程指令触发任意对话客户端重新连接上线 ===
 # 开关：1/true/yes 开启，0/false/no 关闭。
-# 当用户在手机端向 [管理] 会话发送包含重连关键字的消息时，Mac 端 gemini-allow 自动在该会话输入框发送「连接上了」，使管理 Tab 重新挂载本机工作区保持在线。
+# 当用户在手机端向任意对话发送包含重连关键字（如「重新上线」「重连上线」）的短消息时，Mac 端 gemini-allow 基于 SQLite 新用户短回合事件自动在该会话发送「连接上了」，重新挂载本机工作区保持在线。
 REMOTE_RECONNECT_ENABLED=1
 
-# 生效的会话标题前缀（支持 | 分隔，默认仅对 [管理] 会话生效）。
-REMOTE_RECONNECT_TITLE_PREFIX=[管理]
+# 生效的会话标题前缀（设为 * / all / any 表示任意对话均可触发；亦支持 | 分隔指定前缀）。
+REMOTE_RECONNECT_TITLE_PREFIX=*
 
 # 手机端用户消息触发重连的关键字（支持 | 分隔，不区分大小写）。
 REMOTE_RECONNECT_NEEDLE=重新连接上线|重连上线|重新上线|客户端重新连接|客户端重连|客户端上线|重新连接客户端|连接上线|恢复本机连接|恢复本地连接|连上本机|连接本机|桌面端上线|桌面端重连|本机上线|Mac上线|reconnect client|client reconnect

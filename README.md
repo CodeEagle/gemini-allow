@@ -24,7 +24,8 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 - 🔕 **非侵入式执行**：纯通过 macOS Accessibility API 执行 `AXPress`，不移动鼠标指针、不抢夺系统焦点、不模拟键盘全局击键。
 - 🛡️ **持久化代码签名**：自动在本地登录钥匙串创建并配置专属自签名代码签名证书，固定 Designated Requirement。无论后续如何重编译或更新代码，辅助功能授权永久生效，绝不掉权。
 - 📊 **SwiftBar 菜单栏插件**：实时显示监控状态（运行/暂停/离线）、今日自动点击/续命/远程重连上线/远程重启次数与派发队列状态，支持菜单一键暂停、恢复、重启 Gemini 客户端、重启服务与快速查阅日志。
-- 📱 **手机远程指令触发 `[管理]` Tab 客户端重连上线**：在手机端向 `[管理]` 会话发送包含重连关键字（如 `重连上线`、`客户端重连`、`连上本机`）的短消息时，Mac 端自动在对应 `[管理]` 会话输入框填入并发送 `连接上了`，把本机工作区重新挂载在线；内置启动历史基线、自身消息排除、长度与元讨论保护及冷却机制，严格隔离于 `[进行中]` 自动续命通道，绝不会向 `[管理]` 会话乱发 `继续`。
+- 📱 **手机远程指令触发任意对话重新连接上线 (`REMOTE_RECONNECT_TITLE_PREFIX=*`)**：在手机端向任意会话（默认 `*` 全会话，亦可按前缀限定）发送包含重连关键字（如 `重新上线`、`重连上线`、`连上本机`）的短消息时，Mac 端通过只读监听 `ChatInfo2.store` SQLite 新用户短回合水位线与未读角标事件，自动在对应会话发送 `连接上了` 把本机工作区重新挂载在线；内置启动历史基线、自身消息排除、长度与元讨论保护及冷却机制，严格隔离于 `[进行中]` 自动续命通道。
+- ⚡ **SQLite + 诊断日志事件驱动（零定时盲扫切屏）与专用后台副窗口路由 (`DEDICATED_WORKER_WINDOW=1`)**：默认 `AUTO_CONTINUE_SWEEP_TOP_N=0` 彻底废除定时切 Tab 盲扫，后台跨会话巡检严格由 `ChatInfo2.store` 消息水位线（`ZMESSAGEINDEX` / `ZISUSERTURN` / `ZBYTESIZE` / `ZLASTUPDATEDTIME`）与 `diagnostic*.log` 协议事件驱动；所有后台派发、重命名与跨会话巡检自动路由至常驻后台副窗口，主窗口（Window #0）仅原地点击当前对话「允许」按钮，彻底零打扰。
 - 🔄 **对话关键词远程重启 Gemini 客户端 (`REMOTE_RESTART`) + CLI / SwiftBar 一键重启**：在 `[管理]` 会话发送短令（如 `重启 Gemini`、`重启客户端`、`restart gemini`）时，守护进程礼让运行中的派发队列后优雅退出并重新拉起 `Gemini.app`，窗口就绪后自动切回触发会话回复 `Gemini 已重启并连接上了`；内置落盘持久化签名去重与全局冷却（`~/.gemini-allow.restart-state.json`）、启动历史基线保护与严格元讨论/长度过滤三层防连环重启机制，同时支持 `gemini-allow --restart-gemini` 与 SwiftBar 菜单一键重启。
 - 🩺 **iOS 真机崩溃与 Jetsam 沙盒外桥接 (`ios-crash-bridge`)**：通过宿主机 LaunchAgent (`local.ios-crash-bridge`) 监听 `/tmp/ios-crash-bridge/requests/`，支持 `pymobiledevice3` / `idevicecrashreport -k` / `xcrun devicectl` / `CrashReporter/MobileDevice` 多后端增量拉取，同时解析 `bug_type 309` Crash 与 `bug_type 298` Jetsam 内存强杀，并经 `dwarfdump --uuid` 严格校验后调用 `xcrun atos` 输出 LLM 友好的 `/tmp/ios-crash-bridge/latest/summary.md`。
 - ⚙️ **外部配置解耦**：匹配规则、会话重试间隔、心跳频率与远程重连策略均保存在 `~/.gemini-allow.conf`，热修改免重编译。

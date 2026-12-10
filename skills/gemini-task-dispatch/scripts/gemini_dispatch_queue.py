@@ -993,7 +993,7 @@ def _restore_selected_conversation(pid: int, window_id: int, conv_ident: str, se
 
 @contextlib.contextmanager
 def offscreen_gemini_workspace(job_id: str, *, enabled: bool = True):
-    """Prepare Gemini.app target window in-place pure-background mode (no offscreen parking / secondary window by default)."""
+    """Prepare Gemini.app target window in background mode, preferring any resident secondary window."""
     ctx: dict[str, Any] = {
         "cua_session": f"qdisp-{job_id}-{secrets.token_hex(3)}",
         "pid": None,
@@ -1001,6 +1001,7 @@ def offscreen_gemini_workspace(job_id: str, *, enabled: bool = True):
         "display_id": None,
         "parked": False,
         "secondary_window": False,
+        "keep_secondary": False,
         "has_user_draft": False,
         "parent_conv_ident": "",
         "existing_conv_ids": set(),
@@ -1010,7 +1011,9 @@ def offscreen_gemini_workspace(job_id: str, *, enabled: bool = True):
         return
 
     use_agent_display = os.environ.get("GEMINI_QUEUE_AGENT_DISPLAY", "0") == "1"
-    try_new_window = os.environ.get("GEMINI_QUEUE_TRY_NEW_WINDOW", "0") == "1"
+    is_launchd_worker = os.environ.get("XPC_SERVICE_NAME") == LAUNCHD_LABEL or os.getppid() == 1
+    try_new_window = os.environ.get("GEMINI_QUEUE_TRY_NEW_WINDOW", "1" if is_launchd_worker else "0") == "1"
+    keep_secondary = os.environ.get("GEMINI_QUEUE_KEEP_SECONDARY_WINDOW", "1") != "0"
     session = ctx["cua_session"]
     orig_geom: Optional[dict[str, int]] = None
     gemini_frontmost = False
@@ -1019,25 +1022,40 @@ def offscreen_gemini_workspace(job_id: str, *, enabled: bool = True):
         if isinstance(pid, int) and pid > 0:
             ctx["pid"] = pid
             if valid_wins:
-                verified_wid, verified_els, _ = _pick_verified_gemini_window(pid, valid_wins, session)
-                primary = next((w for w in valid_wins if int(w["window_id"]) == verified_wid), valid_wins[0])
-                primary_id = int(primary["window_id"])
+                on_screen_wins = [w for w in valid_wins if w.get("is_on_screen") is not False]
                 existing_ids = {int(w["window_id"]) for w in valid_wins}
-                if try_new_window or use_agent_display:
+                if use_agent_display:
                     gemini_frontmost = _is_gemini_frontmost(session)
-                if try_new_window and gemini_frontmost:
-                    sec_id = _try_open_secondary_gemini_window(pid, primary_id, existing_ids, session)
-                    if sec_id is not None:
-                        ctx["window_id"] = sec_id
-                        ctx["secondary_window"] = True
-                        verified_els = []
-                        log(f"QUEUE secondary-window {job_id} opened dedicated win={sec_id} while Gemini Desktop frontmost")
+
+                # 1) Reuse an already-open resident secondary window so Window #0 never switches tabs
+                reused_sec_wid: Optional[int] = None
+                if len(on_screen_wins) >= 2:
+                    sec_wid_cand, _, _ = _pick_verified_gemini_window(pid, on_screen_wins[1:], session)
+                    if sec_wid_cand is not None:
+                        reused_sec_wid = sec_wid_cand
+
+                if reused_sec_wid is not None:
+                    ctx["window_id"] = reused_sec_wid
+                    ctx["secondary_window"] = True
+                    ctx["keep_secondary"] = True
+                    log(f"QUEUE secondary-window {job_id} reusing resident background win={reused_sec_wid}")
+                else:
+                    verified_wid, _, _ = _pick_verified_gemini_window(pid, valid_wins, session)
+                    primary = next((w for w in valid_wins if int(w["window_id"]) == verified_wid), valid_wins[0])
+                    primary_id = int(primary["window_id"])
+                    if try_new_window:
+                        sec_id = _try_open_secondary_gemini_window(pid, primary_id, existing_ids, session)
+                        if sec_id is not None:
+                            ctx["window_id"] = sec_id
+                            ctx["secondary_window"] = True
+                            ctx["keep_secondary"] = keep_secondary
+                            log(f"QUEUE secondary-window {job_id} opened dedicated win={sec_id} (keep={keep_secondary})")
+                        else:
+                            ctx["window_id"] = primary_id
+                            orig_geom = _extract_window_geometry(primary)
                     else:
                         ctx["window_id"] = primary_id
                         orig_geom = _extract_window_geometry(primary)
-                else:
-                    ctx["window_id"] = primary_id
-                    orig_geom = _extract_window_geometry(primary)
 
                 if ctx["window_id"]:
                     has_draft, parent_conv, conv_ids = _inspect_window_draft_and_selected_conv(pid, ctx["window_id"], session)
@@ -1092,15 +1110,16 @@ def offscreen_gemini_workspace(job_id: str, *, enabled: bool = True):
     finally:
         with contextlib.suppress(Exception):
             if ctx["secondary_window"] and ctx["pid"] and ctx["window_id"]:
-                cua_call(
-                    "hotkey",
-                    {
-                        "target": {"kind": "window", "pid": ctx["pid"], "window_id": ctx["window_id"]},
-                        "keys": ["cmd", "w"],
-                        "session": session,
-                    },
-                    timeout_s=6.0,
-                )
+                if not ctx.get("keep_secondary"):
+                    cua_call(
+                        "hotkey",
+                        {
+                            "target": {"kind": "window", "pid": ctx["pid"], "window_id": ctx["window_id"]},
+                            "keys": ["cmd", "w"],
+                            "session": session,
+                        },
+                        timeout_s=6.0,
+                    )
             else:
                 if ctx["parent_conv_ident"] and ctx["pid"] and ctx["window_id"]:
                     _restore_selected_conversation(ctx["pid"], ctx["window_id"], ctx["parent_conv_ident"], session)
@@ -2149,9 +2168,12 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
         },
         timeout_s=10.0,
     )
-    time.sleep(0.45)
-    menu_q = f"Add new folder|添加新文件夹|performAction|{re.escape(basename)}"
-    ok_m, menu_els, menu_md = _read_elements(pid, win_id, session, query=menu_q, max_elements=2000, timeout_ms=10000)
+    time.sleep(0.25)
+    home_norm = norm_dir(str(Path.home()))
+    target_norm = norm_dir(folder_path)
+    home_terms = "|~|Home|主目录" if target_norm == home_norm else ""
+    menu_q = f"Add new folder|添加新文件夹|performAction|{re.escape(basename)}{home_terms}"
+    ok_m, menu_els, menu_md = _read_elements(pid, win_id, session, query=menu_q, max_elements=400, timeout_ms=2500)
     if not ok_m:
         return False, "cannot read Folders menu"
 
@@ -2195,12 +2217,21 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
         )
         return r_item, a_item
 
+    def _is_menu_item_checked(item: dict[str, Any]) -> bool:
+        if item.get("selected") is True:
+            return True
+        val = str(item.get("value") or "").strip()
+        if val in ("1", "true", "True", "✓", "✔"):
+            return True
+        lbl = _el_label(item)
+        return "✓" in lbl or "✔" in lbl
+
     target_menu_wid = win_id
     popup_win: Optional[dict[str, Any]] = None
     popup_debug: list[dict[str, Any]] = []
     recent_item, add_item = _find_menu_targets(menu_els)
     if not recent_item and not add_item:
-        # macOS NSMenu / SwiftUI Popover often lives in a separate layer-101 popup window
+        # macOS NSMenu / SwiftUI Popover lives in a separate layer-101 popup window
         ok_lw_m, lw_m, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=8.0)
         if ok_lw_m and isinstance(lw_m.get("windows"), list):
             for w in lw_m["windows"]:
@@ -2212,7 +2243,7 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
                 b = w.get("bounds") if isinstance(w.get("bounds"), dict) else w.get("frame") if isinstance(w.get("frame"), dict) else {}
                 if popup_win is None and int(w.get("layer") or 0) == 101 and float(b.get("width") or 0) >= 200 and float(b.get("height") or 0) >= 100:
                     popup_win = w
-                ok_pw, pw_els, pw_md = _read_elements(pid, cand_wid, session, max_elements=300)
+                ok_pw, pw_els, pw_md = _read_elements(pid, cand_wid, session, max_elements=250, timeout_ms=2500)
                 popup_debug.append(
                     {
                         "window_id": cand_wid,
@@ -2231,24 +2262,14 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
                         target_menu_wid = cand_wid
                         break
     if not recent_item and not add_item:
-        ok_app, app_els, app_md = _read_elements(pid, None, session, query=menu_q, max_elements=300)
+        ok_app, app_els, app_md = _read_elements(pid, None, session, query=menu_q, max_elements=300, timeout_ms=2500)
         if ok_app and app_els:
             recent_item, add_item = _find_menu_targets(app_els, is_popup_win=True)
             if recent_item or add_item:
                 menu_els, menu_md = app_els, app_md
-    if not recent_item and not add_item:
-        ok_m2, menu_els2, menu_md2 = _read_elements(pid, win_id, session, max_elements=2000, timeout_ms=10000, max_depth=8)
-        if ok_m2 and menu_els2:
-            menu_els, menu_md = menu_els2, menu_md2
-            recent_item, add_item = _find_menu_targets(menu_els)
-    if not recent_item and not add_item:
-        ok_m3, menu_els3, menu_md3 = _read_elements(pid, win_id, session, max_elements=2500, timeout_ms=10000)
-        if ok_m3 and menu_els3:
-            menu_els, menu_md = menu_els3, menu_md3
-            recent_item, add_item = _find_menu_targets(menu_els)
 
     def _click_allow_if_present() -> None:
-        _, allow_els, _ = _read_elements(pid, win_id, session, query="action-button-1|Allow|允许", max_elements=200)
+        _, allow_els, _ = _read_elements(pid, win_id, session, query="action-button-1|Allow|允许", max_elements=150, timeout_ms=2000)
         allow_btn = next(
             (
                 e
@@ -2271,16 +2292,27 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
                 },
                 timeout_s=8.0,
             )
-            time.sleep(0.3)
+            time.sleep(0.2)
+
+    def _inspect_chip_state() -> tuple[bool, int]:
+        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=300, timeout_ms=2500)
+        if ok_v and v_els:
+            cnt = _attached_folder_chip_count(v_els)
+            if _folder_chip_attached(v_els, folder_path) or cnt > before_chip_count:
+                return True, cnt
+            if cnt > 0:
+                return False, cnt
+        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=400, timeout_ms=2500)
+        if ok_v2 and v_els2:
+            cnt2 = _attached_folder_chip_count(v_els2)
+            if _folder_chip_attached(v_els2, folder_path) or cnt2 > before_chip_count:
+                return True, cnt2
+            return False, cnt2
+        return False, 0
 
     def _verify_folder_chip_attached() -> bool:
-        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=300)
-        if ok_v and (_folder_chip_attached(v_els, folder_path) or _attached_folder_chip_count(v_els) > before_chip_count):
-            return True
-        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=500)
-        return bool(
-            ok_v2 and (_folder_chip_attached(v_els2, folder_path) or _attached_folder_chip_count(v_els2) > before_chip_count)
-        )
+        attached, _ = _inspect_chip_state()
+        return attached
 
     def _find_open_panel() -> Optional[dict[str, Any]]:
         ok_lw, lw_data, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=8.0)
@@ -2314,7 +2346,7 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
         for w in (lwr.get("windows") or []) if ok_lwr else []:
             if isinstance(w, dict) and int(w.get("layer") or 0) == 101 and w.get("is_on_screen") is not False:
                 return w
-        ok_r, r_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=300)
+        ok_r, r_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=300, timeout_ms=2500)
         if not ok_r:
             return None
         fb, _ = _find_folder_menu_button(r_els)
@@ -2329,7 +2361,7 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
             },
             timeout_s=10.0,
         )
-        time.sleep(0.45)
+        time.sleep(0.25)
         ok_lwr2, lwr2, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=8.0)
         for w in (lwr2.get("windows") or []) if ok_lwr2 else []:
             if isinstance(w, dict) and int(w.get("layer") or 0) == 101 and w.get("is_on_screen") is not False:
@@ -2337,6 +2369,13 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
         return None
 
     if recent_item and recent_item.get("element_token"):
+        if _is_menu_item_checked(recent_item):
+            cua_call(
+                "press_key",
+                {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session},
+                timeout_s=5.0,
+            )
+            return True, ""
         cua_call(
             "click",
             {
@@ -2346,27 +2385,60 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
             },
             timeout_s=10.0,
         )
-        time.sleep(0.35)
+        time.sleep(0.25)
         _click_allow_if_present()
         cua_call(
             "press_key",
             {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session},
             timeout_s=5.0,
         )
-        time.sleep(0.2)
-        if _verify_folder_chip_attached():
+        time.sleep(0.15)
+        attached_ok, after_cnt = _inspect_chip_state()
+        if attached_ok:
             return True, ""
+        # Toggle-off trap: folder WAS already attached inside collapsed '2 folders' / 'N 个文件夹' chip,
+        # and clicking recent_item toggled it OFF (after_cnt < before_chip_count). Toggle it right back ON!
+        if before_chip_count > 0 and after_cnt < before_chip_count:
+            reopened_tog = _reopen_folders_if_closed()
+            tog_wid = int(reopened_tog["window_id"]) if reopened_tog is not None else win_id
+            ok_rt, rt_els, _ = (
+                _read_elements(pid, tog_wid, session, max_elements=250, timeout_ms=2500)
+                if reopened_tog is not None
+                else _read_elements(pid, win_id, session, query=menu_q, max_elements=400, timeout_ms=2500)
+            )
+            r_tog = _find_menu_targets(rt_els, is_popup_win=(reopened_tog is not None))[0] if (ok_rt and rt_els) else None
+            if r_tog and r_tog.get("element_token"):
+                cua_call(
+                    "click",
+                    {
+                        "target": {"kind": "window", "pid": pid, "window_id": tog_wid},
+                        "element_token": str(r_tog["element_token"]),
+                        "session": session,
+                    },
+                    timeout_s=10.0,
+                )
+                time.sleep(0.25)
+                _click_allow_if_present()
+                cua_call(
+                    "press_key",
+                    {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session},
+                    timeout_s=5.0,
+                )
+                time.sleep(0.15)
+                attached_restored, restored_cnt = _inspect_chip_state()
+                if attached_restored or restored_cnt >= before_chip_count:
+                    return True, ""
         # recent_item click did not attach the folder chip; reopen Folders popup and fall through to NSOpenPanel
         add_item = None
         reopened_pop = _reopen_folders_if_closed()
         if reopened_pop is not None:
             popup_win = reopened_pop
             target_menu_wid = int(reopened_pop["window_id"])
-            ok_rp, rp_els, _ = _read_elements(pid, target_menu_wid, session, max_elements=300)
+            ok_rp, rp_els, _ = _read_elements(pid, target_menu_wid, session, max_elements=250, timeout_ms=2500)
             if ok_rp and rp_els:
                 _, add_item = _find_menu_targets(rp_els, is_popup_win=True)
         if add_item is None:
-            ok_rm, rm_els, _ = _read_elements(pid, win_id, session, query=menu_q, max_elements=2000, timeout_ms=10000)
+            ok_rm, rm_els, _ = _read_elements(pid, win_id, session, query=menu_q, max_elements=400, timeout_ms=2500)
             if ok_rm and rm_els:
                 _, add_item = _find_menu_targets(rm_els)
                 if add_item is not None:
@@ -2386,7 +2458,7 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
             },
             timeout_s=10.0,
         )
-        time.sleep(0.65)
+        time.sleep(0.45)
         open_win = _find_open_panel()
     elif popup_win is not None:
         # Click "+ Add new folder..." in the open layer-101 Folders popup.
@@ -2572,12 +2644,13 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
     ]
     for tool_name, payload in goto_attempts:
         cua_call(tool_name, payload, timeout_s=8.0)
-        time.sleep(0.35)
-        _, op_els, _ = _read_elements(open_pid, open_wid, session, max_elements=500)
+        time.sleep(0.25)
+        _, op_els, _ = _read_elements(open_pid, open_wid, session, max_elements=400, timeout_ms=2500)
         path_field = _find_path_field(op_els)
         if path_field:
             break
     if not path_field or not path_field.get("element_token"):
+        cua_call("press_key", {"target": {"kind": "window", "pid": open_pid, "window_id": open_wid}, "key": "escape", "session": session}, timeout_s=5.0)
         return False, "PathTextField not reachable in NSOpenPanel"
 
     cua_call(
@@ -2590,9 +2663,33 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
         {"target": {"kind": "window", "pid": open_pid, "window_id": open_wid}, "key": "return", "session": session},
         timeout_s=8.0,
     )
-    time.sleep(0.5)
-    _, op_els2, _ = _read_elements(open_pid, open_wid, session, max_elements=500)
-    ok_btn = next((e for e in op_els2 if _el_ident(e) == "OKButton" and e.get("element_token")), None)
+    time.sleep(0.25)
+    _, op_els2, _ = _read_elements(open_pid, open_wid, session, max_elements=400, timeout_ms=2500)
+    if _find_path_field(op_els2) is not None:
+        cua_call(
+            "press_key",
+            {
+                "target": {"kind": "window", "pid": open_pid, "window_id": open_wid},
+                "key": "return",
+                "delivery_mode": "foreground",
+                "session": session,
+            },
+            timeout_s=8.0,
+        )
+        time.sleep(0.25)
+        _, op_els2, _ = _read_elements(open_pid, open_wid, session, max_elements=400, timeout_ms=2500)
+    ok_btn = next(
+        (
+            e
+            for e in op_els2
+            if (
+                _el_ident(e) == "OKButton"
+                or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in ("Open", "打开", "Choose", "选择"))
+            )
+            and e.get("element_token")
+        ),
+        None,
+    )
     if ok_btn:
         cua_call(
             "click",
@@ -2603,10 +2700,15 @@ def _attach_one_folder_cua(pid: int, win_id: int, folder_path: str, session: str
             },
             timeout_s=8.0,
         )
-    time.sleep(0.4)
-    _click_allow_if_present()
-    if _verify_folder_chip_attached():
-        return True, ""
+    for _ in range(3):
+        time.sleep(0.25)
+        _click_allow_if_present()
+        attached_ns, cnt_ns = _inspect_chip_state()
+        if attached_ns:
+            return True, ""
+        if before_chip_count >= 1 and cnt_ns >= before_chip_count and _find_open_panel() is None:
+            return True, ""
+    cua_call("press_key", {"target": {"kind": "window", "pid": open_pid, "window_id": open_wid}, "key": "escape", "session": session}, timeout_s=5.0)
     return False, f"folder_chip_verify_failed:{folder_path}"
 
 
@@ -2642,7 +2744,7 @@ def cua_direct_executor(
         {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session},
         timeout_s=5.0,
     )
-    time.sleep(0.15)
+    time.sleep(0.1)
 
     # 1) Open New chat (never blindly send hotkeys when AX tree is empty)
     ok_e, els, err_e = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=300)
@@ -2662,7 +2764,7 @@ def cua_direct_executor(
             },
             timeout_s=10.0,
         )
-        time.sleep(0.4)
+        time.sleep(0.25)
     else:
         composer_now, _ = _find_composer_and_send(els)
         has_task_toggle = any(
@@ -2693,7 +2795,7 @@ def cua_direct_executor(
             if task_toggle or _find_folder_menu_button(els2)[0] is not None or _find_quota_banner(els2, md2):
                 break
         if attempt_i < 5:
-            time.sleep(0.45)
+            time.sleep(0.25)
     if not ok_e2:
         return 1, json.dumps({"status": "failed", "detail": f"post-new-chat read failed: {md2}"}, ensure_ascii=False)
     if (
@@ -2712,7 +2814,7 @@ def cua_direct_executor(
             timeout_s=10.0,
         )
         for attempt_j in range(5):
-            time.sleep(0.45)
+            time.sleep(0.25)
             ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=300)
             if ok_e2 and (_find_folder_menu_button(els2)[0] is not None or _find_quota_banner(els2, md2)):
                 break
@@ -2732,49 +2834,7 @@ def cua_direct_executor(
             ensure_ascii=False,
         )
 
-    # 3) Attach required folders in pure background
-    # When needs_home is True and a stale non-home single folder chip is pre-attached with a Remove button,
-    # clear it first so attaching ~ produces a clean home chip.
-    if job.get("needs_home"):
-        home_str = norm_dir(str(Path.home()))
-        if _attached_folder_chip_count(els2) == 1 and not _folder_chip_attached(els2, home_str):
-            rm_btn = next(
-                (
-                    e
-                    for e in els2
-                    if not _is_sidebar_el(e)
-                    and _el_role(e) in FOLDER_BTN_ROLES
-                    and _el_label(e).lower() in ("remove", "移除")
-                    and e.get("element_token")
-                ),
-                None,
-            )
-            if rm_btn is None:
-                ok_rm, rm_els, _ = _read_elements(pid, win_id, session, query=_composer_query("Remove", "移除"), max_elements=300)
-                if ok_rm and _attached_folder_chip_count(rm_els) == 1 and not _folder_chip_attached(rm_els, home_str):
-                    rm_btn = next(
-                        (
-                            e
-                            for e in rm_els
-                            if not _is_sidebar_el(e)
-                            and _el_role(e) in FOLDER_BTN_ROLES
-                            and _el_label(e).lower() in ("remove", "移除")
-                            and e.get("element_token")
-                        ),
-                        None,
-                    )
-            if rm_btn is not None:
-                cua_call(
-                    "click",
-                    {
-                        "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                        "element_token": str(rm_btn["element_token"]),
-                        "session": session,
-                    },
-                    timeout_s=8.0,
-                )
-                time.sleep(0.25)
-
+    # 3) Attach required folders in pure background (keep any valid pre-attached folders intact)
     for folder in _required_folders(job):
         ok_f, reason_f = _attach_one_folder_cua(pid, win_id, folder, session)
         if not ok_f:
@@ -2845,8 +2905,8 @@ def cua_direct_executor(
     parent_conv_ident = str(wctx.get("parent_conv_ident") or "")
     new_conv_ident = ""
     new_conv_row: Optional[dict[str, Any]] = None
-    for _ in range(8):
-        time.sleep(0.55)
+    for _ in range(12):
+        time.sleep(0.25)
         ok_sb, sb_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=400)
         if not ok_sb:
             continue
@@ -2864,7 +2924,7 @@ def cua_direct_executor(
         )
 
     conv_id = new_conv_ident.replace("sidebar.conversation.", "", 1)
-    time.sleep(1.0)
+    time.sleep(0.25)
     ok_ren, ren_detail, _ = _perform_sidebar_row_rename_cua(pid, win_id, new_conv_row, job["title"], session)
     if ok_ren:
         write_phase_atomic(root, jid, "renamed")
@@ -3604,12 +3664,21 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
     pid: Optional[int] = None
     win_id: Optional[int] = None
     parent_conv_ident = ""
+    is_secondary_win = False
     try:
         resolved_pid, wins, err_w = _resolve_gemini_windows(session)
         if not resolved_pid or not wins:
             return 1, json.dumps({"status": "failed", "detail": f"resolve Gemini window failed: {err_w}"}, ensure_ascii=False)
         pid = int(resolved_pid)
-        verified_wid, _, err_v = _pick_verified_gemini_window(pid, wins, session)
+        on_screen_wins = [w for w in wins if w.get("is_on_screen") is not False]
+        verified_wid: Optional[int] = None
+        err_v = ""
+        if len(on_screen_wins) >= 2:
+            verified_wid, _, err_v = _pick_verified_gemini_window(pid, on_screen_wins[1:], session)
+            if verified_wid is not None:
+                is_secondary_win = True
+        if verified_wid is None:
+            verified_wid, _, err_v = _pick_verified_gemini_window(pid, wins, session)
         if verified_wid is None:
             return 1, json.dumps({"status": "failed", "detail": f"no readable Gemini.app window: {err_v}"}, ensure_ascii=False)
         win_id = verified_wid
@@ -3618,7 +3687,7 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
             {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session},
             timeout_s=5.0,
         )
-        time.sleep(0.15)
+        time.sleep(0.1)
 
         want_ident = f"sidebar.conversation.{conv_id}" if conv_id and not conv_id.startswith("sidebar.conversation.") else conv_id
         ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
@@ -3702,7 +3771,7 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
         ok_ren, detail, cur_selected = _perform_sidebar_row_rename_cua(
             pid, win_id, target_row, target_title, session, allow_mgmt_rename=allow_mgmt_rename
         )
-        if parent_conv_ident and cur_selected and cur_selected != parent_conv_ident:
+        if not is_secondary_win and parent_conv_ident and cur_selected and cur_selected != parent_conv_ident:
             _restore_selected_conversation(pid, win_id, parent_conv_ident, session)
         if not ok_ren:
             return 1, json.dumps({"status": "failed", "detail": detail}, ensure_ascii=False)
@@ -4114,6 +4183,8 @@ def cmd_install_launchd(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "GEMINI_DISPATCH_QUEUE_QUIET": "1",
         "GEMINI_DISPATCH_STATE_DIR": str(state_dir_path()),
         "GEMINI_QUEUE_BACKEND": args.backend,
+        "GEMINI_QUEUE_TRY_NEW_WINDOW": "1",
+        "GEMINI_QUEUE_KEEP_SECONDARY_WINDOW": "1",
     }
     if args.model:
         prog_args += ["--model", args.model]

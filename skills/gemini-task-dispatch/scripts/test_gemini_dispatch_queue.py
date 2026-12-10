@@ -1158,7 +1158,7 @@ class ParseTests(unittest.TestCase):
             std_b64 = base64.b64encode(sample_text.encode("utf-8")).decode("ascii")
             url_b64 = base64.urlsafe_b64encode(sample_text.encode("utf-8")).decode("ascii").rstrip("=")
 
-            with mock.patch.dict(os.environ, {"GEMINI_STATE_DIR": str(state_dir)}):
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}):
                 rc1, res1 = q.cmd_add(add_args(title="[进行中][Demo]标准B64", dir=str(repo), prompt=None, prompt_b64=std_b64))
                 self.assertEqual(rc1, 0, res1)
                 j1 = q.read_json(q.job_file(q.queue_root(), "pending", res1["id"]))
@@ -1271,13 +1271,14 @@ class ParseTests(unittest.TestCase):
                 events.append("inject_prompt")
                 return 0, {"ok": True, "send_element_token": "tok_send_old"}
 
-            with mock.patch.dict(os.environ, {"GEMINI_STATE_DIR": str(state_dir)}), \
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}), \
                  mock.patch.object(q, "cua_call", side_effect=fake_cua), \
                  mock.patch.object(q, "_read_elements", side_effect=fake_read), \
                  mock.patch.object(q, "_attach_one_folder_cua", return_value=(True, "")), \
                  mock.patch.object(q, "cmd_inject_prompt", side_effect=fake_inject), \
                  mock.patch.object(q, "_perform_sidebar_row_rename_cua", return_value=(True, "", {})), \
                  mock.patch.object(q.time, "sleep"):
+                q.ensure_dirs(q.queue_root())
                 rc, out = q.cua_direct_executor(job, prompt_path, q.Options(), {"pid": 123, "window_id": 1, "cua_session": "s1"})
 
             self.assertEqual(rc, 0, out)
@@ -1288,6 +1289,117 @@ class ParseTests(unittest.TestCase):
             self.assertLess(events.index("read_sidebar"), events.index("inject_prompt"))
             # Verify stale_element_token triggered retry with fresh send_tok
             self.assertEqual(events[events.index("inject_prompt") + 1 : events.index("inject_prompt") + 3], ["click:tok_send_old", "click:tok_send_fresh"])
+
+    def test_attach_folder_collapsed_two_folders_toggle_off_recovery_and_prechecked(self):
+        home_path = str(Path.home())
+
+        # Case A: Pre-checked '~' item in layer-101 popup when composer shows collapsed '2 folders' chip
+        clicks_a: list[str] = []
+
+        def fake_cua_a(tool, payload, timeout_s=10.0):
+            if tool == "click":
+                clicks_a.append(str(payload.get("element_token")))
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 201, "pid": 123, "layer": 101, "is_on_screen": True, "bounds": {"width": 420, "height": 520}}]}, ""
+            return True, {}, ""
+
+        def fake_read_a(pid, wid, session, **kwargs):
+            if wid == 201:
+                return True, [
+                    {"role": "AXMenuItem", "label": "✓ ~", "selected": True, "element_token": "tok_home_checked"},
+                    {"role": "AXButton", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add"},
+                ], ""
+            qry = kwargs.get("query") or ""
+            if "Add new folder" in qry:
+                return True, [], ""
+            return True, [
+                {"role": "AXButton", "label": "Attach", "element_token": "tok_att"},
+                {"role": "AXButton", "label": "2 folders", "enabled": True, "element_token": "tok_chip_2"},
+                {"role": "AXButton", "label": "Choose model", "element_token": "tok_mod"},
+            ], ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_a), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_a), \
+             mock.patch.object(q.time, "sleep"):
+            ok_a, reason_a = q._attach_one_folder_cua(123, 1, home_path, "s-pre")
+        self.assertTrue(ok_a, reason_a)
+        self.assertEqual(clicks_a, ["tok_chip_2"])  # Never clicked tok_home_checked or tok_add!
+
+        # Case B: Unmarked '~' item in layer-101 popup when composer shows '2 folders' -> click toggles 2->1 -> auto-restores 1->2
+        state_b = {"count": 2, "clicks": []}
+
+        def fake_cua_b(tool, payload, timeout_s=10.0):
+            if tool == "click":
+                tok = str(payload.get("element_token"))
+                state_b["clicks"].append(tok)
+                if tok == "tok_home_toggle":
+                    state_b["count"] = 1 if state_b["count"] == 2 else 2
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 202, "pid": 123, "layer": 101, "is_on_screen": True, "bounds": {"width": 420, "height": 520}}]}, ""
+            return True, {}, ""
+
+        def fake_read_b(pid, wid, session, **kwargs):
+            if wid == 202:
+                return True, [
+                    {"role": "AXButton", "label": "~", "element_token": "tok_home_toggle"},
+                    {"role": "AXButton", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add"},
+                ], ""
+            qry = kwargs.get("query") or ""
+            if "Add new folder" in qry or qry == "action-button-1|Allow|允许":
+                return True, [], ""
+            chip_lbl = "2 folders" if state_b["count"] == 2 else "other-worktree"
+            return True, [
+                {"role": "AXButton", "label": "Attach", "element_token": "tok_att"},
+                {"role": "AXButton", "label": chip_lbl, "enabled": True, "element_token": "tok_chip_btn"},
+                {"role": "AXButton", "label": "Choose model", "element_token": "tok_mod"},
+            ], ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_b), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_b), \
+             mock.patch.object(q.time, "sleep"):
+            ok_b, reason_b = q._attach_one_folder_cua(123, 1, home_path, "s-tog")
+        self.assertTrue(ok_b, reason_b)
+        self.assertEqual(state_b["count"], 2)
+        self.assertEqual(state_b["clicks"].count("tok_home_toggle"), 2)
+        self.assertNotIn("tok_add", state_b["clicks"])
+
+    def test_resident_secondary_window_reused_and_kept_open(self):
+        called: list[tuple[str, dict]] = []
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            called.append((tool, payload))
+            if tool == "list_windows":
+                return True, {
+                    "windows": [
+                        {"pid": 777, "bundle_id": "com.google.GeminiMacOS", "window_id": 101, "title": "[管理] Primary", "width": 1400, "is_on_screen": True},
+                        {"pid": 777, "bundle_id": "com.google.GeminiMacOS", "window_id": 202, "title": "Gemini Secondary", "width": 1100, "is_on_screen": True},
+                    ]
+                }, ""
+            if tool == "get_window_state":
+                wid = payload.get("window_id")
+                return True, {
+                    "snapshot_id": f"s{wid}",
+                    "tree_markdown": "\n".join(
+                        [
+                            f"  - [s{wid}:1] AXButton (New chat)",
+                            f"  - [s{wid}:2] AXButton ([进行中][Demo]Sec) [id=sidebar.conversation.c_sec selected]",
+                            f"  - [s{wid}:3] AXTextArea (Assign a task) [id=chat_input_text_field]",
+                        ]
+                    ),
+                }, ""
+            return True, {}, ""
+
+        with mock.patch.object(q, "resolve_cua_bin", return_value="/fake/cua"), \
+             mock.patch.object(q, "probe_gemini_pids", return_value={777}), \
+             mock.patch.object(q, "cua_call", side_effect=fake_cua):
+            with q.offscreen_gemini_workspace("job_sec", enabled=True) as wctx:
+                self.assertEqual(wctx["window_id"], 202)
+                self.assertTrue(wctx["secondary_window"])
+                self.assertTrue(wctx["keep_secondary"])
+
+        # Must NOT send Cmd+W hotkey on resident secondary window, and must NOT read or click Window 101
+        self.assertFalse(any(t == "hotkey" for t, _ in called))
+        self.assertFalse(any(t == "get_window_state" and p.get("window_id") == 101 for t, p in called))
 
 
 if __name__ == "__main__":

@@ -9,14 +9,18 @@ import fcntl
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+APPLE_EPOCH_OFFSET = 978307200.0
 
 ACTIVE_STATUSES = ("待开始", "进行中")
 TERMINAL_STATUSES = ("已完成", "已完结", "已废弃", "阻塞")
@@ -437,6 +441,152 @@ def probe_git_worktree(worktree: str) -> dict[str, Any] | None:
         return {"exists": True, "error": str(exc)}
 
 
+def _normalize_coredata_ts(raw_ts: Any) -> float | None:
+    if raw_ts is None:
+        return None
+    try:
+        val = float(raw_ts)
+    except (TypeError, ValueError):
+        return None
+    if val <= 0:
+        return None
+    return val if val > 1_200_000_000.0 else (val + APPLE_EPOCH_OFFSET)
+
+
+def probe_local_db_and_logs(
+    conv_ids: set[str] | list[str] | None = None,
+    *,
+    cache_base: Path | None = None,
+    logs_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Read-only zero-UI probe of Gemini.app local ChatInfo2.store SQLite metadata and diagnostic*.log."""
+    home = Path.home()
+    resolved_cache = cache_base or Path(
+        os.environ.get("GEMINI_CACHE_BASE") or (home / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini")
+    ).expanduser()
+    resolved_logs = logs_dir or Path(
+        os.environ.get("GEMINI_DIAG_LOGS_DIR") or (home / "Library" / "Caches" / "com.google.GeminiMacOS" / "Logs")
+    ).expanduser()
+
+    wanted = {
+        c.replace("sidebar.conversation.", "", 1).strip()
+        for c in (conv_ids or [])
+        if isinstance(c, str) and c.strip()
+    }
+    records: dict[str, dict[str, Any]] = {}
+    accessible = False
+    db_files_checked = 0
+    last_error = ""
+
+    try:
+        user_dirs = sorted(p for p in resolved_cache.iterdir() if p.is_dir() and p.name.startswith("user")) if resolved_cache.exists() else []
+    except OSError as exc:
+        user_dirs = []
+        last_error = str(exc)
+
+    for udir in user_dirs:
+        db_file = udir / "ChatInfo2.store"
+        try:
+            if not db_file.exists():
+                continue
+        except OSError as exc:
+            last_error = str(exc)
+            continue
+        uri = f"file:{urllib.parse.quote(str(db_file))}?mode=ro"
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=0.25)
+        except sqlite3.Error as exc:
+            last_error = str(exc)
+            continue
+        try:
+            accessible = True
+            db_files_checked += 1
+            cur = conn.cursor()
+            msg_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(ZCHATMESSAGESTOREDMODEL)").fetchall()}
+            byte_expr = "ZBYTESIZE" if "ZBYTESIZE" in msg_cols else "0"
+            art_expr = "ZHASTASKARTIFACTS" if "ZHASTASKARTIFACTS" in msg_cols else "0"
+
+            info_rows = cur.execute(
+                "SELECT ZCHATUUID, ZROBINCONVERSATIONID, ZLASTUPDATEDTIME "
+                "FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID IS NOT NULL "
+                "ORDER BY ZLASTUPDATEDTIME DESC LIMIT 200"
+            ).fetchall()
+            for raw_uuid, raw_robin, raw_upd in info_rows:
+                cuuid = str(raw_uuid or "").strip()
+                robin = str(raw_robin or "").strip()
+                if not cuuid:
+                    continue
+                keys = [k for k in (cuuid, robin) if k]
+                if wanted and not any(k in wanted for k in keys):
+                    continue
+                msg_row = cur.execute(
+                    f"SELECT ZMESSAGEINDEX, ZISUSERTURN, ZCREATEDTIME, {byte_expr}, {art_expr} "
+                    "FROM ZCHATMESSAGESTOREDMODEL WHERE ZCHATUUID = ? "
+                    "ORDER BY ZMESSAGEINDEX DESC, ZISUSERTURN ASC LIMIT 1",
+                    (cuuid,),
+                ).fetchone()
+                rec: dict[str, Any] = {
+                    "chat_uuid": cuuid,
+                    "robin_conversation_id": robin or None,
+                    "last_updated_at": _normalize_coredata_ts(raw_upd),
+                    "max_message_index": int(msg_row[0]) if (msg_row and msg_row[0] is not None) else None,
+                    "latest_is_user_turn": bool(msg_row[1]) if (msg_row and msg_row[1] is not None) else None,
+                    "latest_created_at": _normalize_coredata_ts(msg_row[2]) if msg_row else None,
+                    "latest_byte_size": int(msg_row[3] or 0) if msg_row else 0,
+                    "has_task_artifacts": bool(msg_row[4]) if msg_row else False,
+                    "diag_event": None,
+                }
+                for k in keys:
+                    if not wanted or k in wanted:
+                        records[k] = rec
+        except sqlite3.Error as exc:
+            last_error = str(exc)
+        finally:
+            conn.close()
+
+    # Tail latest diagnostic*.log (read-only, last 128 KB) for task/stream signals
+    try:
+        diag_files = sorted(p for p in resolved_logs.iterdir() if p.name.startswith("diagnostic") and p.name.endswith(".log")) if resolved_logs.exists() else []
+        if diag_files:
+            latest_log = diag_files[-1]
+            with open(latest_log, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                sz = fh.tell()
+                fh.seek(max(0, sz - 131072), os.SEEK_SET)
+                tail_txt = fh.read().decode("utf-8", errors="replace")
+            robin_re = re.compile(r"\b(c_[A-Za-z0-9_]{4,40})\b")
+            last_ctx_id = ""
+            for ln in tail_txt.splitlines():
+                m_id = robin_re.search(ln)
+                cid = m_id.group(1) if m_id else last_ctx_id
+                if m_id:
+                    last_ctx_id = cid
+                if not cid:
+                    continue
+                ev: str | None = None
+                if "agentModeTask: started" in ln:
+                    ev = "started"
+                elif "agentModeTask: ended (success=true)" in ln:
+                    ev = "ended_ok"
+                elif "agentModeTask: failed" in ln or "agentModeTask: ended (success=false)" in ln:
+                    ev = "failed"
+                elif "isAborted=true" in ln:
+                    ev = "aborted"
+                elif "[RemoteControl] Stream error:" in ln or "Loop exited with ERROR" in ln:
+                    ev = "stream_error"
+                if ev and cid in records:
+                    records[cid]["diag_event"] = ev
+    except OSError:
+        pass
+
+    return {
+        "accessible": accessible,
+        "db_files_checked": db_files_checked,
+        "records": records,
+        "error": last_error,
+    }
+
+
 def find_task_index(tasks: list[dict[str, Any]], identifier: str) -> int | None:
     """Locate task index matching either `id` or `conversation_id`."""
     for idx, task in enumerate(tasks):
@@ -553,6 +703,23 @@ def cmd_register(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return 0, {"ok": True, "action": "register", "task": entry}
 
 
+def classify_db_patrol_action(db_rec: dict[str, Any] | None, *, now: float) -> str:
+    """Classify task state strictly from ChatInfo2.store + diagnostic.log without touching UI."""
+    if db_rec is None:
+        return "missing_from_db"
+    diag_ev = db_rec.get("diag_event")
+    if diag_ev in ("failed", "aborted", "stream_error"):
+        return "needs_attention"
+    if diag_ev == "ended_ok":
+        return "turn_finished_needs_review"
+    last_upd = db_rec.get("last_updated_at") or db_rec.get("latest_created_at")
+    if db_rec.get("latest_is_user_turn") is True:
+        return "still_running"
+    if diag_ev == "started" or (isinstance(last_upd, (int, float)) and (now - float(last_upd)) < 20.0):
+        return "still_running"
+    return "turn_finished_needs_review"
+
+
 def cmd_list(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """CLI handler for `list`."""
     paths = get_paths()
@@ -562,20 +729,107 @@ def cmd_list(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     open_tasks = [t for t in all_tasks if not t.get("closed")]
     closed_tasks = [t for t in all_tasks if t.get("closed")]
     shown = all_tasks if args.all else open_tasks
+    conv_ids = {str(t.get("conversation_id") or "") for t in shown if t.get("conversation_id")}
+    db_probe = probe_local_db_and_logs(conv_ids) if conv_ids else {"accessible": False, "records": {}}
+    enriched: list[dict[str, Any]] = []
+    for t in shown:
+        item = dict(t)
+        cid = str(t.get("conversation_id") or "")
+        if cid and cid in db_probe["records"]:
+            item["local_db"] = db_probe["records"][cid]
+        enriched.append(item)
     return 0, {
         "ok": True,
         "action": "list",
         "ledger_file": str(paths["ledger_file"]),
+        "db_accessible": bool(db_probe.get("accessible")),
         "open_count": len(open_tasks),
         "closed_count": len(closed_tasks),
         "all_terminal": len(open_tasks) == 0,
-        "tasks": shown,
+        "tasks": enriched,
     }
 
 
 def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    """CLI handler for read-only `patrol`."""
+    """CLI handler for read-only `patrol` (supports `--no-ui` zero-AX SQLite + log mode)."""
     paths = get_paths()
+    no_ui = bool(getattr(args, "no_ui", False))
+    now = time.time()
+
+    if no_ui:
+        with ledger_lock(paths["lock_file"]):
+            ledger = load_ledger(paths["ledger_file"])
+        active_entries = [t for t in ledger["tasks"] if not t.get("closed")]
+        if not active_entries:
+            return EXIT_ALL_TERMINAL, {
+                "ok": True,
+                "action": "patrol",
+                "mode": "no_ui_sqlite",
+                "checked_at": now,
+                "all_terminal": True,
+                "open_count": 0,
+                "actionable_count": 0,
+                "open_tasks": [],
+                "actionable_tasks": [],
+                "untracked_active": [],
+            }
+        wanted_ids = {str(t.get("conversation_id") or "") for t in active_entries if t.get("conversation_id")}
+        db_probe = probe_local_db_and_logs(wanted_ids)
+        if not db_probe["accessible"]:
+            return EXIT_UNAVAILABLE, {
+                "ok": False,
+                "action": "patrol",
+                "mode": "no_ui_sqlite",
+                "state": "db_inaccessible",
+                "reason": db_probe.get("error") or "ChatInfo2.store not readable",
+                "open_count": len(active_entries),
+                "all_terminal": False,
+                "checked_at": now,
+            }
+        open_tasks_db: list[dict[str, Any]] = []
+        actionable_db: list[dict[str, Any]] = []
+        with ledger_lock(paths["lock_file"]):
+            ledger = load_ledger(paths["ledger_file"])
+            for task in ledger["tasks"]:
+                if task.get("closed"):
+                    continue
+                conv_id = str(task.get("conversation_id") or "")
+                db_rec = db_probe["records"].get(conv_id) if conv_id else None
+                action = classify_db_patrol_action(db_rec, now=now)
+                git_info = probe_git_worktree(str(task.get("worktree") or ""))
+                task["last_patrol_at"] = now
+                if git_info is not None:
+                    task["last_git"] = git_info
+                task["updated_at"] = now
+                report_item = {
+                    "id": task["id"],
+                    "conversation_id": conv_id,
+                    "title": task.get("title") or "",
+                    "status": task.get("status"),
+                    "patrol_action": action,
+                    "sidebar_row": None,
+                    "local_db": db_rec,
+                    "git": git_info,
+                }
+                open_tasks_db.append(report_item)
+                if action != "still_running":
+                    actionable_db.append(report_item)
+            if open_tasks_db:
+                save_ledger(paths["ledger_file"], ledger)
+        code_db = EXIT_ACTIONABLE if actionable_db else EXIT_STILL_RUNNING
+        return code_db, {
+            "ok": True,
+            "action": "patrol",
+            "mode": "no_ui_sqlite",
+            "checked_at": now,
+            "all_terminal": False,
+            "open_count": len(open_tasks_db),
+            "actionable_count": len(actionable_db),
+            "open_tasks": open_tasks_db,
+            "actionable_tasks": actionable_db,
+            "untracked_active": [],
+        }
+
     probe = probe_sidebar(fixture_path=args.fixture)
     if not probe["ok"]:
         with ledger_lock(paths["lock_file"]):
@@ -592,10 +846,11 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         }
 
     rows: dict[str, dict[str, Any]] = probe["rows"]
-    now = time.time()
 
     with ledger_lock(paths["lock_file"]):
         ledger = load_ledger(paths["ledger_file"])
+        wanted_conv_ids = {str(t.get("conversation_id") or "") for t in ledger["tasks"] if not t.get("closed") and t.get("conversation_id")}
+        db_probe = probe_local_db_and_logs(wanted_conv_ids) if wanted_conv_ids else {"accessible": False, "records": {}}
         open_tasks: list[dict[str, Any]] = []
         actionable_tasks: list[dict[str, Any]] = []
         tracked_conv_ids: set[str] = set()
@@ -607,6 +862,7 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if conv_id:
                 tracked_conv_ids.add(conv_id)
             row = rows.get(conv_id) if conv_id else None
+            db_rec = db_probe["records"].get(conv_id) if conv_id else None
             action = classify_patrol_action(row)
             git_info = probe_git_worktree(str(task.get("worktree") or ""))
 
@@ -628,6 +884,7 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "status": task.get("status"),
                 "patrol_action": action,
                 "sidebar_row": row,
+                "local_db": db_rec,
                 "git": git_info,
             }
             open_tasks.append(report_item)
@@ -659,6 +916,7 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "checked_at": now,
         "pid": probe.get("pid"),
         "window_id": probe.get("window_id"),
+        "db_accessible": bool(db_probe.get("accessible")),
         "all_terminal": all_terminal,
         "open_count": len(open_tasks),
         "actionable_count": len(actionable_tasks),
@@ -820,6 +1078,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_patrol = sub.add_parser("patrol", help="Patrol Gemini.app sidebar read-only and report open task states.")
     p_patrol.add_argument("--fixture", help="Optional JSON file mocking get_window_state for testing.")
+    p_patrol.add_argument(
+        "--no-ui",
+        action="store_true",
+        help="Zero-UI mode: inspect ChatInfo2.store SQLite metadata, diagnostic*.log, and git worktrees without AX calls.",
+    )
 
     p_close = sub.add_parser("close", help="Close a tracked task ONLY when it has reached a terminal state.")
     p_close.add_argument("--id", required=True, help="Task ID or conversation ID.")

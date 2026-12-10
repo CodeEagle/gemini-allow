@@ -358,6 +358,70 @@ class GeminiTaskTrackerTests(unittest.TestCase):
             self.assertNotIn("c_mgmt_1", untracked_ids)
             self.assertIn("c_real_1", untracked_ids)
 
+    def test_patrol_no_ui_sqlite_and_diag_log_probe(self) -> None:
+        import argparse
+        import sqlite3
+        from unittest import mock
+
+        cache_base = self.root / "GeminiCache"
+        user0 = cache_base / "user0"
+        logs_dir = self.root / "GeminiLogs"
+        user0.mkdir(parents=True)
+        logs_dir.mkdir(parents=True)
+
+        db_path = user0 / "ChatInfo2.store"
+        now_ts = 1_800_000_500.0
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZLASTUPDATEDTIME REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE ZCHATMESSAGESTOREDMODEL (ZCHATUUID TEXT, ZMESSAGEINDEX INTEGER, ZISUSERTURN INTEGER, ZCREATEDTIME REAL, ZBYTESIZE INTEGER, ZHASTASKARTIFACTS INTEGER)"
+        )
+        # Task 1: user turn latest -> still_running
+        conn.execute("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('u-run', 'c_db_run', ?)", (now_ts - 5.0,))
+        conn.execute("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('u-run', 3, 1, ?, 120, 0)", (now_ts - 5.0,))
+        # Task 2: assistant turn finished > 60s ago -> turn_finished_needs_review
+        conn.execute("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('u-fin', 'c_db_fin', ?)", (now_ts - 180.0,))
+        conn.execute("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('u-fin', 6, 0, ?, 940, 1)", (now_ts - 180.0,))
+        # Task 3: diagnostic log reports agentModeTask: failed -> needs_attention
+        conn.execute("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('u-err', 'c_db_err', ?)", (now_ts - 90.0,))
+        conn.execute("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('u-err', 4, 0, ?, 210, 0)", (now_ts - 90.0,))
+        conn.commit()
+        conn.close()
+
+        (logs_dir / "diagnostic_20261209.log").write_text(
+            "20261209-201000 [main] objectId=/bard-client-sync/c_db_err agentModeTask: failed\n",
+            encoding="utf-8",
+        )
+
+        self.env["GEMINI_CACHE_BASE"] = str(cache_base)
+        self.env["GEMINI_DIAG_LOGS_DIR"] = str(logs_dir)
+
+        self.run_cli(TRACKER_PATH, "register", "--conversation-id", "c_db_run", "--title", "[进行中][Demo]运行中")
+        self.run_cli(TRACKER_PATH, "register", "--conversation-id", "c_db_fin", "--title", "[进行中][Demo]已结束回合")
+        self.run_cli(TRACKER_PATH, "register", "--conversation-id", "c_db_err", "--title", "[进行中][Demo]流异常")
+
+        sys.path.insert(0, str(SCRIPT_DIR))
+        import gemini_task_tracker as tracker
+
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(tracker, "run_cua_call", side_effect=AssertionError("UI AX must not be called in --no-ui mode")), \
+             mock.patch.object(tracker.time, "time", return_value=now_ts):
+            code, payload = tracker.cmd_patrol(argparse.Namespace(fixture=None, no_ui=True))
+            self.assertEqual(code, tracker.EXIT_ACTIONABLE)
+            self.assertEqual(payload["mode"], "no_ui_sqlite")
+            by_cid = {t["conversation_id"]: t for t in payload["open_tasks"]}
+            self.assertEqual(by_cid["c_db_run"]["patrol_action"], "still_running")
+            self.assertEqual(by_cid["c_db_fin"]["patrol_action"], "turn_finished_needs_review")
+            self.assertTrue(by_cid["c_db_fin"]["local_db"]["has_task_artifacts"])
+            self.assertEqual(by_cid["c_db_err"]["patrol_action"], "needs_attention")
+
+            rc_l, listed = tracker.cmd_list(argparse.Namespace(all=False))
+            self.assertEqual(rc_l, 0)
+            self.assertTrue(listed["db_accessible"])
+            self.assertEqual(listed["tasks"][0]["local_db"]["max_message_index"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
