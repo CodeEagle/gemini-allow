@@ -2001,6 +2001,72 @@ class ParseTests(unittest.TestCase):
             self.assertTrue(closed_ok, close_err)
             self.assertEqual(fake_tracker.cmd_close.call_args[0][0].status, "已完结")
 
+    def test_delete_retries_scroll_when_context_menu_missing_first_try(self) -> None:
+        """When first right-click hits an overlay without opening Delete menu, scroll (130,360), refresh token, and retry."""
+        rc_count = 0
+        deleted = False
+        scroll_payloads: list[dict[str, object]] = []
+
+        def fake_cua(tool: str, payload: dict[str, object], timeout_s: float = 20.0):
+            nonlocal rc_count, deleted
+            if tool == "click" and payload.get("button") == "right":
+                rc_count += 1
+                return True, {"ok": True}, ""
+            if tool == "scroll":
+                scroll_payloads.append(payload)
+                return True, {"ok": True, "effect": "scrolled"}, ""
+            if tool == "click" and payload.get("element_token") == "tok_del_menu":
+                return True, {"ok": True}, ""
+            if tool == "click" and payload.get("element_token") == "tok_confirm_del":
+                deleted = True
+                return True, {"ok": True}, ""
+            if tool in ("press_key", "list_windows"):
+                return True, {"windows": []}, ""
+            if tool == "get_window_state":
+                qry = str(payload.get("query") or "")
+                if "Delete|删除" in qry:
+                    if rc_count >= 2:
+                        return True, {"elements": [{"role": "AXMenuItem", "label": "Delete", "element_token": "tok_del_menu"}]}, ""
+                    return True, {"elements": []}, ""
+                if "action-button-1" in qry:
+                    if rc_count >= 2 and not deleted:
+                        return True, {"elements": [{"role": "AXButton", "identifier": "action-button-1", "label": "Delete", "element_token": "tok_confirm_del"}]}, ""
+                    return True, {"elements": []}, ""
+                if "sidebar.conversation.c_edge1" in qry or "sidebar.conversation." in qry:
+                    if deleted:
+                        return True, {"elements": []}, ""
+                    tok_now = "tok_row_v2" if scroll_payloads else "tok_row_v1"
+                    return True, {
+                        "elements": [
+                            {
+                                "role": "AXButton",
+                                "identifier": "sidebar.conversation.c_edge1",
+                                "label": "[已完成][EndlessInvok]边缘行删除测试",
+                                "element_token": tok_now,
+                                "_md_xy": (120, 320 if scroll_payloads else 120),
+                            }
+                        ]
+                    }, ""
+                return True, {"elements": []}, ""
+            return True, {"ok": True}, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), mock.patch("time.sleep", return_value=None):
+            ok_del, detail = q._perform_sidebar_row_delete_cua(
+                45058,
+                41255,
+                {
+                    "identifier": "sidebar.conversation.c_edge1",
+                    "label": "[已完成][EndlessInvok]边缘行删除测试",
+                    "element_token": "tok_row_v1",
+                    "_md_xy": (120, 260),
+                },
+                "sess-edge",
+                win_geom={"x": 0, "y": 40, "width": 1200, "height": 900},
+            )
+        self.assertTrue(ok_del, detail)
+        self.assertGreaterEqual(rc_count, 2)
+        self.assertTrue(any((p.get("x"), p.get("y")) == (130, 360) for p in scroll_payloads))
+
 
 if __name__ == "__main__":
     unittest.main()

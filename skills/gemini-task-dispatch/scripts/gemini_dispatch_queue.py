@@ -4460,6 +4460,24 @@ def _element_xy(el: dict[str, Any]) -> Optional[tuple[int, int]]:
     return None
 
 
+def _sidebar_clickable_y_band(
+    win_geom: Optional[dict[str, int]],
+    rows: Optional[list[dict[str, Any]]] = None,
+) -> tuple[int, int]:
+    if not win_geom or int(win_geom.get("height") or 0) <= 200:
+        return (140, 620)
+    wy = int(win_geom.get("y", 0))
+    wh = int(win_geom.get("height", 800))
+    base_y = wy
+    if wy > 80 and rows:
+        ys = [xy[1] for xy in (_element_xy(r) for r in rows) if xy is not None]
+        if ys and min(ys) < (wy - 20) and max(ys) <= (wh + 40):
+            base_y = 0
+    top_pad = min(175, max(110, wh // 6))
+    bot_pad = min(145, max(95, wh // 7))
+    return (base_y + top_pad, base_y + max(top_pad + 120, wh - bot_pad))
+
+
 def _pick_sidebar_scroll_anchor(
     sb_els: list[dict[str, Any]],
     *,
@@ -4516,8 +4534,9 @@ def _scroll_sidebar_cua(
     amount: int,
     sb_els: list[dict[str, Any]],
     win_geom: Optional[dict[str, int]] = None,
+    prefer_coords: bool = False,
 ) -> bool:
-    anchor_tok = _pick_sidebar_scroll_anchor(sb_els, direction=direction, win_geom=win_geom)
+    anchor_tok = "" if prefer_coords else _pick_sidebar_scroll_anchor(sb_els, direction=direction, win_geom=win_geom)
     target = {"kind": "window", "pid": pid, "window_id": win_id}
     if anchor_tok:
         ok_sc, sc_data, _ = cua_call(
@@ -5415,17 +5434,18 @@ def _perform_sidebar_row_delete_cua(
         return False, "target_row missing element_token"
 
     # Pre-scroll off-viewport target rows into the safe clickable sidebar band before right_click
+    cur_xy = _element_xy(target_row)
     if win_geom and win_geom.get("height", 0) > 200 and found_ident:
-        wy = int(win_geom.get("y", 0))
-        wh = int(win_geom.get("height", 800))
-        y_lo = wy + 95
-        y_hi = wy + max(220, wh - 90)
-        cur_xy = _element_xy(target_row)
+        y_lo, y_hi = _sidebar_clickable_y_band(win_geom, [target_row])
+        prev_y: Optional[int] = None
+        unchanged_y = 0
         for _ in range(10):
             if cur_xy is None or (y_lo <= cur_xy[1] <= y_hi):
                 break
             sc_dir = "down" if cur_xy[1] > y_hi else "up"
             ok_sb_p, sb_p_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=250)
+            if ok_sb_p and sb_p_els:
+                y_lo, y_hi = _sidebar_clickable_y_band(win_geom, sb_p_els)
             _scroll_sidebar_cua(
                 pid,
                 win_id,
@@ -5434,6 +5454,7 @@ def _perform_sidebar_row_delete_cua(
                 amount=10,
                 sb_els=sb_p_els if ok_sb_p else [],
                 win_geom=win_geom,
+                prefer_coords=(unchanged_y >= 1),
             )
             time.sleep(0.18)
             ok_ref_p, ref_p_els, _ = _read_elements(pid, win_id, session, query=found_ident, max_elements=50)
@@ -5441,7 +5462,13 @@ def _perform_sidebar_row_delete_cua(
             if hit_p is None:
                 break
             tok = str(hit_p["element_token"])
-            cur_xy = _element_xy(hit_p)
+            next_xy = _element_xy(hit_p)
+            if next_xy is not None and prev_y is not None and abs(next_xy[1] - prev_y) <= 2:
+                unchanged_y += 1
+                if unchanged_y >= 3:
+                    break
+            prev_y = cur_xy[1] if cur_xy is not None else None
+            cur_xy = next_xy
 
     def _try_right_click(cur_tok: str) -> tuple[bool, dict[str, Any], str]:
         attempts = [
@@ -5471,95 +5498,147 @@ def _perform_sidebar_row_delete_cua(
             for t in trace_items
         )
 
-    rc_trace: list[dict[str, Any]] = []
-    ok_rc, _, err_rc = _try_right_click(tok)
-    if not ok_rc and _has_off_viewport_or_stale(rc_trace):
-        for direction, steps, amount in (("down", 8, 9), ("up", 12, 9)):
-            for _ in range(steps):
-                ok_sb_s, sb_s_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=250)
-                _scroll_sidebar_cua(
-                    pid,
-                    win_id,
-                    session,
-                    direction=direction,
-                    amount=amount,
-                    sb_els=sb_s_els if ok_sb_s else [],
-                    win_geom=win_geom,
-                )
-                time.sleep(0.2)
-                refreshed_tok = ""
-                if found_ident:
-                    ok_ref, ref_els, _ = _read_elements(
-                        pid, win_id, session, query=found_ident, max_elements=100, timeout_ms=2200
+    def _scan_delete_menu_item() -> tuple[Optional[dict[str, Any]], int]:
+        d_wid = win_id
+        menu_q = "Delete|删除|AXMenu|AXMenuItem"
+        _, menu_els, _ = _read_elements(pid, win_id, session, query=menu_q, max_elements=300, timeout_ms=1200, max_depth=10)
+        item = next(
+            (e for e in menu_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
+            None,
+        )
+        if not item:
+            _, since_els, _ = _read_elements(pid, win_id, session, max_elements=300, timeout_ms=1000, since="latest")
+            item = next(
+                (e for e in since_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
+                None,
+            )
+        if not item:
+            ok_lw_d, lw_d, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=6.0)
+            if ok_lw_d and isinstance(lw_d.get("windows"), list):
+                for w in lw_d["windows"]:
+                    if not isinstance(w, dict) or w.get("window_id") is None or w.get("is_on_screen") is False:
+                        continue
+                    cwid = int(w["window_id"])
+                    if cwid == win_id:
+                        continue
+                    _, pm_els, _ = _read_elements(pid, cwid, session, max_elements=160, timeout_ms=900, max_depth=9)
+                    hit = next(
+                        (e for e in pm_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
+                        None,
                     )
-                    if ok_ref and ref_els:
-                        hit_ref = next((e for e in ref_els if _el_ident(e) == found_ident and e.get("element_token")), None)
-                        if hit_ref:
-                            refreshed_tok = str(hit_ref["element_token"])
-                if refreshed_tok:
-                    tok = refreshed_tok
-                    prev_len = len(rc_trace)
-                    ok_rc, _, err_rc = _try_right_click(tok)
-                    if ok_rc:
+                    if hit:
+                        item = hit
+                        d_wid = cwid
                         break
-                    if not _has_off_viewport_or_stale(rc_trace[prev_len:]):
-                        break
-            if ok_rc:
-                break
+        if not item:
+            _, full_els, _ = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=1500, max_depth=12)
+            item = next(
+                (e for e in full_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
+                None,
+            )
+        if not item:
+            _, app_els, _ = _read_elements(pid, None, session, query=menu_q, max_elements=300, timeout_ms=1200)
+            item = next(
+                (e for e in app_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
+                None,
+            )
+        return item, d_wid
 
-    if not ok_rc:
-        return False, f"right_click failed on {found_conv_id}: {err_rc}"
-
-    time.sleep(0.2)
+    rc_trace: list[dict[str, Any]] = []
+    delete_item: Optional[dict[str, Any]] = None
     delete_menu_wid = win_id
-    menu_q = "Delete|删除|AXMenu|AXMenuItem"
-    _, menu_els, _ = _read_elements(pid, win_id, session, query=menu_q, max_elements=300, timeout_ms=1200, max_depth=10)
-    delete_item = next(
-        (e for e in menu_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
-        None,
-    )
-    if not delete_item:
-        _, since_els, _ = _read_elements(pid, win_id, session, max_elements=300, timeout_ms=1000, since="latest")
-        delete_item = next(
-            (e for e in since_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
-            None,
-        )
-    if not delete_item:
-        ok_lw_d, lw_d, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=6.0)
-        if ok_lw_d and isinstance(lw_d.get("windows"), list):
-            for w in lw_d["windows"]:
-                if not isinstance(w, dict) or w.get("window_id") is None or w.get("is_on_screen") is False:
-                    continue
-                cwid = int(w["window_id"])
-                if cwid == win_id:
-                    continue
-                _, pm_els, _ = _read_elements(pid, cwid, session, max_elements=160, timeout_ms=900, max_depth=9)
-                hit = next(
-                    (e for e in pm_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
-                    None,
-                )
-                if hit:
-                    delete_item = hit
-                    delete_menu_wid = cwid
+    err_rc = ""
+    max_menu_attempts = 3 if found_ident else 1
+    for menu_attempt in range(max_menu_attempts):
+        prev_rc_idx = len(rc_trace)
+        ok_rc, _, err_rc = _try_right_click(tok)
+        if not ok_rc and _has_off_viewport_or_stale(rc_trace[prev_rc_idx:]):
+            for direction, steps, amount in (("down", 6, 9), ("up", 8, 9)):
+                for step_i in range(steps):
+                    ok_sb_s, sb_s_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=250)
+                    _scroll_sidebar_cua(
+                        pid,
+                        win_id,
+                        session,
+                        direction=direction,
+                        amount=amount,
+                        sb_els=sb_s_els if ok_sb_s else [],
+                        win_geom=win_geom,
+                        prefer_coords=(step_i >= 1),
+                    )
+                    time.sleep(0.2)
+                    refreshed_tok = ""
+                    if found_ident:
+                        ok_ref, ref_els, _ = _read_elements(
+                            pid, win_id, session, query=found_ident, max_elements=100, timeout_ms=2200
+                        )
+                        if ok_ref and ref_els:
+                            hit_ref = next((e for e in ref_els if _el_ident(e) == found_ident and e.get("element_token")), None)
+                            if hit_ref:
+                                refreshed_tok = str(hit_ref["element_token"])
+                                cur_xy = _element_xy(hit_ref)
+                    if refreshed_tok:
+                        tok = refreshed_tok
+                        prev_len = len(rc_trace)
+                        ok_rc, _, err_rc = _try_right_click(tok)
+                        if ok_rc:
+                            break
+                        if not _has_off_viewport_or_stale(rc_trace[prev_len:]):
+                            break
+                if ok_rc:
                     break
-    if not delete_item:
-        _, full_els, _ = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=1500, max_depth=12)
-        delete_item = next(
-            (e for e in full_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
-            None,
-        )
-    if not delete_item:
-        _, app_els, _ = _read_elements(pid, None, session, query=menu_q, max_elements=300, timeout_ms=1200)
-        delete_item = next(
-            (e for e in app_els if not _is_sidebar_el(e) and DELETE_ITEM_RE.match(_el_label(e).strip()) and e.get("element_token")),
-            None,
-        )
-    if not delete_item:
+
+        if not ok_rc:
+            return False, f"right_click failed on {found_conv_id}: {err_rc}"
+
+        time.sleep(0.2)
+        delete_item, delete_menu_wid = _scan_delete_menu_item()
+        if delete_item is not None:
+            break
+
         cua_call(
             "press_key",
             {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session},
             timeout_s=5.0,
         )
+        if menu_attempt + 1 >= max_menu_attempts:
+            break
+
+        # Row was clipped by top/bottom sidebar overlay; scroll it toward the center band and refresh token
+        ok_sb_m, sb_m_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=300)
+        sb_rows = [e for e in (sb_m_els if ok_sb_m else []) if _el_ident(e).startswith("sidebar.conversation.")]
+        row_idx = next((idx for idx, e in enumerate(sb_rows) if _el_ident(e) == found_ident), -1)
+        y_lo_m, y_hi_m = _sidebar_clickable_y_band(win_geom, sb_rows)
+        mid_y = (y_lo_m + y_hi_m) // 2
+        if cur_xy is not None:
+            nudge_dir = "up" if cur_xy[1] < mid_y else "down"
+        elif 0 <= row_idx <= 3:
+            nudge_dir = "up"
+        else:
+            nudge_dir = "down" if menu_attempt == 0 else "up"
+        _scroll_sidebar_cua(
+            pid,
+            win_id,
+            session,
+            direction=nudge_dir,
+            amount=8,
+            sb_els=sb_rows,
+            win_geom=win_geom,
+            prefer_coords=True,
+        )
+        time.sleep(0.22)
+        ok_ref_m, ref_m_els, _ = _read_elements(pid, win_id, session, query=found_ident, max_elements=80, timeout_ms=2000)
+        hit_m = next((e for e in ref_m_els if _el_ident(e) == found_ident and e.get("element_token")), None) if ok_ref_m else None
+        if hit_m is None and sb_rows:
+            ok_sb_m2, sb_m2_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=400)
+            if ok_sb_m2:
+                hit_m = next((e for e in sb_m2_els if _el_ident(e) == found_ident and e.get("element_token")), None)
+        if hit_m is None:
+            break
+        tok = str(hit_m["element_token"])
+        cur_xy = _element_xy(hit_m)
+
+    if not delete_item:
         return False, f"Delete menu item not found after right_click on {current_clean!r} ({found_conv_id})"
 
     ok_dm, _, err_dm = cua_call(
@@ -5791,15 +5870,14 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
             failed_rows: list[str] = []
             failed_idents: set[str] = set()
 
-            def _is_row_in_viewport(row_el: dict[str, Any]) -> bool:
+            def _is_row_in_viewport(row_el: dict[str, Any], all_rows: Optional[list[dict[str, Any]]] = None) -> bool:
                 if not win_geom or win_geom.get("height", 0) <= 200:
                     return True
                 xy = _element_xy(row_el)
                 if xy is None:
                     return True
-                wy = int(win_geom.get("y", 0))
-                wh = int(win_geom.get("height", 800))
-                return (wy + 90) <= xy[1] <= (wy + max(220, wh - 80))
+                y_lo_v, y_hi_v = _sidebar_clickable_y_band(win_geom, all_rows)
+                return y_lo_v <= xy[1] <= y_hi_v
 
             while len(deleted_items) < max_delete:
                 ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
@@ -5827,7 +5905,7 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
                         continue
                     if any_match is None:
                         any_match = el
-                    if _is_row_in_viewport(el):
+                    if _is_row_in_viewport(el, sb_els):
                         in_view_match = el
                         break
 
