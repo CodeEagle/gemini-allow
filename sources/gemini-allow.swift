@@ -270,10 +270,15 @@ let denyWords = [
 ]
 
 let fmt = ISO8601DateFormatter()
+var logFileHandles: [String: FileHandle] = [:]
+
 func rotateFileIfNeeded(_ path: String, maxBytes: Int64) {
     guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
           let size = attrs[.size] as? NSNumber,
           size.int64Value > maxBytes else { return }
+    if let fh = logFileHandles.removeValue(forKey: path) {
+        fh.closeFile()
+    }
     let backupPath = path + ".1"
     try? FileManager.default.removeItem(atPath: backupPath)
     try? FileManager.default.moveItem(atPath: path, toPath: backupPath)
@@ -285,10 +290,23 @@ func rotateLogIfNeeded() {
 }
 
 func appendLogData(_ d: Data, to path: String) {
-    if FileManager.default.fileExists(atPath: path), let fh = FileHandle(forWritingAtPath: path) {
+    let fm = FileManager.default
+    let exists = fm.fileExists(atPath: path)
+    if !exists, let stale = logFileHandles.removeValue(forKey: path) {
+        stale.closeFile()
+    }
+    if let fh = logFileHandles[path], exists {
         fh.seekToEndOfFile()
         fh.write(d)
-        fh.closeFile()
+        return
+    }
+    if !exists {
+        fm.createFile(atPath: path, contents: nil)
+    }
+    if let fh = FileHandle(forWritingAtPath: path) {
+        logFileHandles[path] = fh
+        fh.seekToEndOfFile()
+        fh.write(d)
     } else {
         try? d.write(to: URL(fileURLWithPath: path))
     }
@@ -296,8 +314,10 @@ func appendLogData(_ d: Data, to path: String) {
 
 func log(_ msg: String) {
     let line = "\(fmt.string(from: Date())) \(msg)\n"
-    print(line, terminator: "")
-    fflush(stdout)
+    if !(isLaunchd && !probe && probeChatId == nil) {
+        print(line, terminator: "")
+        fflush(stdout)
+    }
     guard let d = line.data(using: .utf8) else { return }
     appendLogData(d, to: logPath)
     if FileManager.default.fileExists(atPath: dispatchStateDir) {
@@ -768,14 +788,27 @@ final class ChatStoreMetaObserver {
     private func discoverStorePaths() -> [String] {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: geminiCacheBase) else { return [] }
-        var paths: [String] = []
+        var bestPath: String?
+        var bestMtime: Date = .distantPast
         for name in entries where name.hasPrefix("user") {
             let p = geminiCacheBase + "/" + name + "/ChatInfo2.store"
-            if fm.fileExists(atPath: p) {
-                paths.append(p)
+            guard fm.fileExists(atPath: p) else { continue }
+            var mtime: Date = .distantPast
+            if let attrs = try? fm.attributesOfItem(atPath: p),
+               let d = attrs[.modificationDate] as? Date, d > mtime {
+                mtime = d
+            }
+            let walPath = p + "-wal"
+            if let walAttrs = try? fm.attributesOfItem(atPath: walPath),
+               let d = walAttrs[.modificationDate] as? Date, d > mtime {
+                mtime = d
+            }
+            if bestPath == nil || mtime > bestMtime {
+                bestMtime = mtime
+                bestPath = p
             }
         }
-        return paths.sorted()
+        return bestPath.map { [$0] } ?? []
     }
 
     private static func tableHasColumn(_ handle: OpaquePointer, table: String, column: String) -> Bool {
@@ -808,7 +841,7 @@ final class ChatStoreMetaObserver {
                 continue
             }
             defer { sqlite3_close(handle) }
-            sqlite3_busy_timeout(handle, 50)
+            sqlite3_busy_timeout(handle, 250)
 
             let hasByteSizeCol = Self.tableHasColumn(handle, table: "ZCHATMESSAGESTOREDMODEL", column: "ZBYTESIZE")
 
@@ -963,6 +996,20 @@ final class ChatStoreMetaObserver {
         }
         return newlyTriggered
     }
+
+    func pruneOldSessions(maxKeep: Int = 200) {
+        guard watermarksBySidebarId.count > maxKeep || titleKeyToSidebarId.count > maxKeep else { return }
+        let sortedIds = watermarksBySidebarId.keys.sorted {
+            (watermarksBySidebarId[$0]?.lastUpdatedTime ?? 0) > (watermarksBySidebarId[$1]?.lastUpdatedTime ?? 0)
+        }
+        let keepSet = Set(sortedIds.prefix(maxKeep))
+        watermarksBySidebarId = watermarksBySidebarId.filter { keepSet.contains($0.key) }
+        latestMsgIdxBySidebarId = latestMsgIdxBySidebarId.filter { keepSet.contains($0.key) }
+        bootMaxMsgIdxBySidebarId = bootMaxMsgIdxBySidebarId.filter { keepSet.contains($0.key) }
+        lastSeenRemoteSyncMsgIdx = lastSeenRemoteSyncMsgIdx.filter { keepSet.contains($0.key) }
+        lastTriggeredShortUserIdxBySidebarId = lastTriggeredShortUserIdxBySidebarId.filter { keepSet.contains($0.key) }
+        titleKeyToSidebarId = titleKeyToSidebarId.filter { keepSet.contains($0.value) }
+    }
 }
 
 // ---- 限额(5h limit)状态监控：解析 Gemini diagnostic 日志中的额度心跳 ----
@@ -1087,7 +1134,7 @@ final class DiagnosticLogTailer {
     private let logsDir = home + "/Library/Caches/com.google.GeminiMacOS/Logs"
     private var currentPath: String? = nil
     private var offset: UInt64 = 0
-    private var partialLine: String = ""
+    private var partialData: Data = Data()
     private var lastPollTime: Date = .distantPast
     private let pollIntervalSec: TimeInterval = 1.5
     private var lastActiveRobinId: (id: String, time: Date)? = nil
@@ -1135,14 +1182,14 @@ final class DiagnosticLogTailer {
             // 首次启动直接定位到文件末尾，避免回放历史日志
             currentPath = latestPath
             offset = fileSize
-            partialLine = ""
+            partialData = Data()
             return []
         }
 
         if currentPath != latestPath || fileSize < offset {
             currentPath = latestPath
             offset = 0
-            partialLine = ""
+            partialData = Data()
         }
 
         guard fileSize > offset, let fh = FileHandle(forReadingAtPath: latestPath) else { return [] }
@@ -1153,16 +1200,22 @@ final class DiagnosticLogTailer {
         let chunk = fh.readData(ofLength: bytesToRead)
         offset += UInt64(chunk.count)
 
-        guard let text = String(data: chunk, encoding: .utf8) ?? String(data: chunk, encoding: .isoLatin1) else {
-            return []
+        var combinedData = partialData
+        combinedData.append(chunk)
+        var lines: [String] = []
+        var lineStart = combinedData.startIndex
+        while let newlineIdx = combinedData[lineStart...].firstIndex(of: 0x0A) {
+            var lineEnd = newlineIdx
+            if lineEnd > lineStart && combinedData[combinedData.index(before: lineEnd)] == 0x0D {
+                lineEnd = combinedData.index(before: lineEnd)
+            }
+            let lineData = combinedData[lineStart..<lineEnd]
+            if let s = String(data: lineData, encoding: .utf8) ?? String(data: lineData, encoding: .isoLatin1) {
+                lines.append(s)
+            }
+            lineStart = combinedData.index(after: newlineIdx)
         }
-        let combined = partialLine + text
-        var lines = combined.components(separatedBy: "\n")
-        if !combined.hasSuffix("\n") {
-            partialLine = lines.popLast() ?? ""
-        } else {
-            partialLine = ""
-        }
+        partialData = Data(combinedData[lineStart...])
 
         var triggered: Set<String> = []
         for line in lines where !line.isEmpty {
@@ -1228,6 +1281,10 @@ final class DiagnosticLogTailer {
             }
         }
         return triggered
+    }
+
+    func pruneStaleEvents(now: Date = Date(), maxAge: TimeInterval = 86400) {
+        lastDiagEventTime = lastDiagEventTime.filter { now.timeIntervalSince($0.value) <= maxAge }
     }
 }
 
@@ -1621,7 +1678,7 @@ func scanWindow(
                 }
                 consecutiveTimeouts = 0
                 guard let children = cVal as? [AXUIElement] else { return }
-                for k in children.prefix(120).reversed() {
+                for k in children.suffix(120).reversed() {
                     if foundAllow || visited >= maxNodes || rowNodes >= 300 || consecutiveTimeouts >= 3 { break }
                     walkRow(k, d + 1, inUser)
                 }
@@ -3636,6 +3693,46 @@ func formatScanSummary(_ w: AXUIElement, _ scan: WindowScan) -> String {
 
 let metaObserver = ChatStoreMetaObserver()
 let diagTailer = DiagnosticLogTailer()
+
+func pruneStaleState(now: Date = Date()) {
+    let maxAge: TimeInterval = 86400
+    lastPress = lastPress.filter { now.timeIntervalSince($0.value) <= maxAge }
+    sessionAttempts = sessionAttempts.filter { now.timeIntervalSince($0.value.lastTime) <= maxAge }
+    continueAttempts = continueAttempts.filter { now.timeIntervalSince($0.value.lastTime) <= maxAge }
+    limitStalled = limitStalled.filter { now.timeIntervalSince($0.value) <= maxAge }
+    lastDraftSkipLog = lastDraftSkipLog.filter { now.timeIntervalSince($0.value) <= maxAge }
+    lastFailDiagLog = lastFailDiagLog.filter { now.timeIntervalSince($0.value) <= maxAge }
+    autoTagIdleSince = autoTagIdleSince.filter { now.timeIntervalSince($0.value) <= maxAge }
+    autoTagInspectedConv = autoTagInspectedConv.filter { now.timeIntervalSince($0.value) <= maxAge }
+    reconnectAttempts = reconnectAttempts.filter { now.timeIntervalSince($0.value) <= maxAge }
+    lastRemoteReconnectInspect = lastRemoteReconnectInspect.filter { now.timeIntervalSince($0.value) <= maxAge }
+    lastRestartCooldownLog = lastRestartCooldownLog.filter { now.timeIntervalSince($0.value) <= maxAge }
+    inspectedIdleConv = inspectedIdleConv.filter { now.timeIntervalSince($0.value) <= maxAge }
+    let expiredPending = pendingRemoteReconnectSince.filter { now.timeIntervalSince($0.value) > maxAge }.keys
+    for k in expiredPending {
+        pendingRemoteReconnectSince.removeValue(forKey: k)
+        pendingRemoteReconnectConvIds.remove(k)
+    }
+    metaObserver.pruneOldSessions(maxKeep: 200)
+    diagTailer.pruneStaleEvents(now: now, maxAge: maxAge)
+    let activeIds = Set(metaObserver.watermarksBySidebarId.keys)
+    if !activeIds.isEmpty {
+        if inspectedReconnectWatermark.count > 200 { inspectedReconnectWatermark = inspectedReconnectWatermark.filter { activeIds.contains($0.key) } }
+        if inspectedFlagWatermark.count > 200 { inspectedFlagWatermark = inspectedFlagWatermark.filter { activeIds.contains($0.key) } }
+        if inspectedWatchWatermark.count > 200 { inspectedWatchWatermark = inspectedWatchWatermark.filter { activeIds.contains($0.key) } }
+        if unloadedRetryCount.count > 200 { unloadedRetryCount = unloadedRetryCount.filter { activeIds.contains($0.key) } }
+        if autoTagUnloadedRetryCount.count > 200 { autoTagUnloadedRetryCount = autoTagUnloadedRetryCount.filter { activeIds.contains($0.key) } }
+        if remoteReconnectUnloadedRetry.count > 200 { remoteReconnectUnloadedRetry = remoteReconnectUnloadedRetry.filter { activeIds.contains($0.key) } }
+    }
+    let activeTitleKeys = Set(metaObserver.titleKeyToSidebarId.keys)
+    if !activeTitleKeys.isEmpty {
+        if lastHandledReconnectSig.count > 200 { lastHandledReconnectSig = lastHandledReconnectSig.filter { activeTitleKeys.contains($0.key) } }
+        if seenBootReconnectBaseline.count > 200 { seenBootReconnectBaseline = seenBootReconnectBaseline.filter { activeTitleKeys.contains($0.key) } }
+        if seenBootRestartBaseline.count > 200 { seenBootRestartBaseline = seenBootRestartBaseline.filter { activeTitleKeys.contains($0.key) } }
+        if limitResumeInspected.count > 200 { limitResumeInspected = limitResumeInspected.filter { activeTitleKeys.contains($0.key) } }
+        if limitResumeLoadTries.count > 200 { limitResumeLoadTries = limitResumeLoadTries.filter { activeTitleKeys.contains($0.key) } }
+    }
+}
 if robinEventsEnabled || remoteReconnectEnabled || remoteRestartEnabled || autoContinueEnabled || autoTagContinueEnabled {
     _ = metaObserver.refreshIfNeeded(seedOnly: true)
 }
@@ -4639,6 +4736,12 @@ while true {
         }
     }
     ticks += 1
+    if ticks % 120 == 0 {
+        rotateLogIfNeeded()
+    }
+    if ticks % 1500 == 0 {
+        pruneStaleState(now: Date())
+    }
     if ticks % heartbeatTicks == 0 {
         let avgMs = scanCount > 0 ? Int((scanTimeSum / Double(scanCount)) * 1000.0) : 0
         let avgNodes = scanCount > 0 ? (scanNodesSum / scanCount) : 0
