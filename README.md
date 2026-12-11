@@ -29,6 +29,7 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 - 🔄 **对话关键词远程重启 Gemini 客户端 (`REMOTE_RESTART`) + CLI / SwiftBar 一键重启**：在 `[管理]` 会话发送短令（如 `重启 Gemini`、`重启客户端`、`restart gemini`）时，守护进程礼让运行中的派发队列后优雅退出并重新拉起 `Gemini.app`，窗口就绪后自动切回触发会话回复 `Gemini 已重启并连接上了`；内置落盘持久化签名去重与全局冷却（`~/.gemini-allow.restart-state.json`）、启动历史基线保护与严格元讨论/长度过滤三层防连环重启机制，同时支持 `gemini-allow --restart-gemini` 与 SwiftBar 菜单一键重启。
 - 🩺 **iOS 真机崩溃与 Jetsam 沙盒外桥接 (`ios-crash-bridge`)**：通过宿主机 LaunchAgent (`local.ios-crash-bridge`) 监听 `/tmp/ios-crash-bridge/requests/`，支持 `pymobiledevice3` / `idevicecrashreport -k` / `xcrun devicectl` / `CrashReporter/MobileDevice` 多后端增量拉取，同时解析 `bug_type 309` Crash 与 `bug_type 298` Jetsam 内存强杀，并经 `dwarfdump --uuid` 严格校验后调用 `xcrun atos` 输出 LLM 友好的 `/tmp/ios-crash-bridge/latest/summary.md`。
 - 🎬 **跨端无缝动态资产与实况壁纸管线 (`ambient-asset-loop`)**：内置 Google Flow 单首帧只读回环喂图桥接（`flow_upload_bridge.py` + `flow_dom_injector.js`）、FFmpeg 帧精确静音无缝循环与 `3x2` 六宫格质检门禁（`make-seamless-loop`：支持 `9:16` `720x1280` / `16:9` `1280x720` `<= 2.0 MB` 移动游戏轻量 MP4、`<= 1.8 MB` VP9 WebM、App Preview 与 4K Lo-Fi 流）及 macOS 原生 Swift Live Photo 导出器（`make-live-photo`：`.heic MakerApple[17]` + `.mov still-image-time`），随附四大产品线 22 景成对锁镜提示词清单。
+- 🔐 **Seatbelt 沙盒 Git 远程同步工作流 (`sandbox-git-workflow`)**：针对 Gemini Desktop macOS Seatbelt 沙盒拦截 `~/.gitconfig`、`osxkeychain (-50)` 与 `~/.ssh/config` 的限制，沉淀 `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1` 全局配置隔离与 `ssh.github.com:443` 按组织显式密钥路由规范，确保沙盒内 `fetch` / `pull` / `merge` / `rebase` / `commit` / `push` 可靠执行。
 - ⚙️ **外部配置解耦**：匹配规则、会话重试间隔、心跳频率与远程重连策略均保存在 `~/.gemini-allow.conf`，热修改免重编译。
 
 ---
@@ -62,11 +63,13 @@ gemini-allow/
 │   │   ├── SKILL.md
 │   │   ├── references/gemini-ui-map.md
 │   │   └── scripts/gemini_dispatch_queue.py
-│   └── ios-crash-bridge/                 # iOS 真机崩溃与 Jetsam 沙盒外桥接工具
-│       ├── SKILL.md
-│       ├── AGENT_USAGE.md
-│       ├── scripts/
-│       └── tests/test_ios_crash_bridge.py
+│   ├── ios-crash-bridge/                 # iOS 真机崩溃与 Jetsam 沙盒外桥接工具
+│   │   ├── SKILL.md
+│   │   ├── AGENT_USAGE.md
+│   │   ├── scripts/
+│   │   └── tests/test_ios_crash_bridge.py
+│   └── sandbox-git-workflow/             # Gemini Desktop Seatbelt 沙盒 Git 远程同步技能
+│       └── SKILL.md
 ├── sources/
 │   └── gemini-allow.swift                # 核心守护进程源码
 └── swiftbar/
