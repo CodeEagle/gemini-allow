@@ -25,7 +25,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import gemini_task_tracker  # noqa: E402
 
 DEFAULT_TTL_SEC = 300.0
-DEFAULT_WAIT_PAUSE_SEC = 5.0
+DEFAULT_WAIT_PAUSE_SEC = 8.0
 POLL_INTERVAL_SEC = 0.15
 
 
@@ -44,6 +44,8 @@ def get_paths() -> dict[str, Path]:
         "quota_file": state_dir / "gemini-quota-state.json",
         "stop_file": stop_file,
         "log_file": log_file,
+        "paused_ack_file": state_dir / "gemini-allow.paused",
+        "mirror_log_file": state_dir / "gemini-allow.log",
     }
 
 
@@ -217,6 +219,60 @@ def wait_for_paused_log(log_file: Path, start_offset: int, timeout_sec: float) -
         time.sleep(min(POLL_INTERVAL_SEC, max(0.01, deadline - time.monotonic())))
 
 
+def wait_for_gemini_allow_quiescent(
+    paths: dict[str, Path],
+    log_offset: int,
+    mirror_offset: int,
+    stop_mtime: float,
+    timeout_sec: float,
+) -> bool:
+    """Poll paused_ack_file and primary/mirror PAUSED logs until gemini-allow yields or timeout."""
+    if timeout_sec <= 0:
+        return False
+    deadline = time.monotonic() + timeout_sec
+    ack_file = paths.get("paused_ack_file")
+    log_file = paths.get("log_file")
+    mirror_file = paths.get("mirror_log_file")
+    l_off = max(0, log_offset)
+    m_off = max(0, mirror_offset)
+
+    def _check_log(fpath: Path | None, offset: int) -> tuple[bool, int]:
+        if fpath is None:
+            return False, offset
+        try:
+            size = fpath.stat().st_size
+            if size < offset:
+                offset = 0
+            if size > offset:
+                with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
+                    fh.seek(offset)
+                    chunk = fh.read()
+                    offset = fh.tell()
+                if "PAUSED" in chunk:
+                    return True, offset
+        except OSError:
+            pass
+        return False, offset
+
+    while True:
+        if ack_file is not None:
+            try:
+                st = ack_file.stat()
+                if st.st_mtime >= stop_mtime - 0.1:
+                    return True
+            except OSError:
+                pass
+        hit_l, l_off = _check_log(log_file, l_off)
+        if hit_l:
+            return True
+        hit_m, m_off = _check_log(mirror_file, m_off)
+        if hit_m:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(min(POLL_INTERVAL_SEC, max(0.01, deadline - time.monotonic())))
+
+
 def finalize_empty_queue(state: dict[str, Any], stop_file: Path) -> tuple[bool, str | None]:
     """Resume gemini-allow when queue empties unless STOP existed manually beforehand."""
     if state.get("paused_by_guard") and not state.get("manual_stop_preexisting"):
@@ -285,6 +341,8 @@ def cmd_begin(args: argparse.Namespace) -> dict[str, Any]:
     ttl = max(1.0, float(args.ttl))
     need_wait_pause = False
     log_offset = 0
+    mirror_offset = 0
+    stop_mtime = now
 
     with state_lock(paths["lock_file"]):
         state = load_state(paths["queue_file"])
@@ -297,14 +355,24 @@ def cmd_begin(args: argparse.Namespace) -> dict[str, Any]:
                 state["paused_by_guard"] = False
             else:
                 log_offset = get_log_offset(paths["log_file"])
+                mirror_offset = get_log_offset(paths["mirror_log_file"])
                 write_stop_file(paths["stop_file"])
+                try:
+                    stop_mtime = paths["stop_file"].stat().st_mtime
+                except OSError:
+                    stop_mtime = time.time()
                 state["manual_stop_preexisting"] = False
                 state["paused_by_guard"] = True
                 need_wait_pause = True
         else:
             if state.get("paused_by_guard") and not paths["stop_file"].exists():
                 log_offset = get_log_offset(paths["log_file"])
+                mirror_offset = get_log_offset(paths["mirror_log_file"])
                 write_stop_file(paths["stop_file"])
+                try:
+                    stop_mtime = paths["stop_file"].stat().st_mtime
+                except OSError:
+                    stop_mtime = time.time()
                 need_wait_pause = True
 
         entry: dict[str, Any] = {
@@ -334,7 +402,13 @@ def cmd_begin(args: argparse.Namespace) -> dict[str, Any]:
     running = is_gemini_allow_running()
     settled = True
     if need_wait_pause and running:
-        settled = wait_for_paused_log(paths["log_file"], log_offset, float(args.wait_pause))
+        settled = wait_for_gemini_allow_quiescent(
+            paths,
+            log_offset,
+            mirror_offset,
+            stop_mtime,
+            float(args.wait_pause),
+        )
 
     return {
         "ok": True,
@@ -612,7 +686,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--wait-pause",
         type=float,
         default=DEFAULT_WAIT_PAUSE_SEC,
-        help="Seconds to wait for PAUSED log line when newly pausing (default: 5.0).",
+        help="Seconds to wait for gemini-allow quiescent handshake when newly pausing (default: 8.0).",
     )
     p_begin.add_argument(
         "--ignore-quota",
@@ -697,7 +771,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--wait-pause",
         type=float,
         default=DEFAULT_WAIT_PAUSE_SEC,
-        help="Seconds to wait for PAUSED log line (default: 5.0).",
+        help="Seconds to wait for gemini-allow quiescent handshake (default: 8.0).",
     )
     p_run.add_argument("command", nargs=argparse.REMAINDER, help="Command after -- to execute.")
 

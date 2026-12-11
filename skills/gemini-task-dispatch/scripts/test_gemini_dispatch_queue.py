@@ -270,7 +270,7 @@ class QueueTests(unittest.TestCase):
             summary = q.drain(q.Options(use_guard=True, executor=run, max_open=3, min_idle=20))
 
         self.assertEqual(seen, [ren["id"]])
-        self.assertEqual(guard_calls, [True])
+        self.assertEqual(guard_calls, [True, True])
         self.assertEqual(summary["processed"][0]["outcome"], "renamed")
         self.assertEqual([j["id"] for j in q.list_jobs(self.root, "done")], [ren["id"]])
         # Dispatch job stays safely pending
@@ -3759,9 +3759,102 @@ class IgnoreQuotaAndHydrogenTests(unittest.TestCase):
             w = wins[0]
             return w if int(w["window_id"]) == 45249 else None
 
-        with mock.patch.object(q, "cua_call", side_effect=fake_cua),              mock.patch.object(q, "_pick_verified_gemini_window", side_effect=fake_pick),              mock.patch.object(q.time, "sleep"):
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_pick_verified_gemini_window", side_effect=fake_pick), \
+             mock.patch.object(q.time, "sleep"):
             wid = q._try_open_secondary_gemini_window(77, 100, {100}, "s-spawn", force=True)
         self.assertEqual(wid, 45249)
+
+    def test_drain_holds_umbrella_guard_lease_across_batch(self) -> None:
+        root = q.queue_root()
+        q.ensure_dirs(root)
+        work_dir = Path(self.tmp.name) / "wt_umbrella"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        for idx in (1, 2):
+            job = {
+                "version": 1,
+                "kind": "dispatch",
+                "id": f"q_umb_{idx}",
+                "created_at": float(idx),
+                "priority": 20,
+                "title": f"[进行中][Relay][U{idx}]任务{idx}",
+                "dir": str(work_dir),
+                "not_before": 0,
+                "prompt": "test prompt",
+            }
+            q.write_json_atomic(q.job_file(root, "pending", job["id"]), job)
+            q.prompt_file(root, job["id"]).write_text("test prompt", encoding="utf-8")
+
+        events: list[tuple[str, str, bool]] = []
+        orig_begin = q.guard.cmd_begin
+        orig_hb = q.guard.cmd_heartbeat
+        orig_end = q.guard.cmd_end
+        stop_file = Path(self.tmp.name) / "gemini-allow.STOP"
+
+        def wrapped_begin(args):
+            res = orig_begin(args)
+            events.append(("begin", args.id, stop_file.exists()))
+            return res
+
+        def wrapped_hb(args):
+            res = orig_hb(args)
+            events.append(("heartbeat", args.id, stop_file.exists()))
+            return res
+
+        def wrapped_end(args):
+            res = orig_end(args)
+            events.append(("end", args.id, stop_file.exists()))
+            return res
+
+        def fake_exec(job, prompt_path, opts):
+            self.assertTrue(stop_file.exists(), "STOP must stay held during job execution")
+            return 0, json.dumps({"status": "dispatched", "conversation_id": f"c_{job['id']}"})
+
+        with mock.patch.dict(os.environ, {"GEMINI_ALLOW_STOP_FILE": str(stop_file)}), \
+             mock.patch.object(q.guard, "cmd_begin", side_effect=wrapped_begin), \
+             mock.patch.object(q.guard, "cmd_heartbeat", side_effect=wrapped_hb), \
+             mock.patch.object(q.guard, "cmd_end", side_effect=wrapped_end), \
+             mock.patch.object(q, "evaluate_global_gates", return_value={"hard_blocked_by": [], "dispatch_blocked_by": [], "blocked_by": [], "open_dirs": set(), "details": {"max_open": 4, "max_open_source": "test"}}):
+            summary = q.drain(q.Options(min_idle=0, max_jobs=4, use_guard=True, executor=fake_exec))
+
+        self.assertEqual(len(summary["processed"]), 2)
+        umbrella_begins = [e for e in events if e[0] == "begin" and e[1].startswith("drain-")]
+        self.assertEqual(len(umbrella_begins), 1)
+        umbrella_id = umbrella_begins[0][1]
+        # Child end events must keep STOP file alive (True), only umbrella end removes it (False)
+        child_ends = [e for e in events if e[0] == "end" and e[1] != umbrella_id]
+        self.assertTrue(all(held for _, _, held in child_ends), f"STOP dropped early: {events}")
+        umbrella_ends = [e for e in events if e[0] == "end" and e[1] == umbrella_id]
+        self.assertEqual(len(umbrella_ends), 1)
+        self.assertFalse(umbrella_ends[0][2])
+
+    def test_collapsed_sidebar_auto_expands_for_direct_and_delete(self) -> None:
+        state = {"expanded": False}
+
+        def fake_cua(tool, payload, timeout_s=10.0):
+            if tool == "click" and payload.get("element_token") == "tok_toggle_sb":
+                state["expanded"] = True
+                return True, {}, ""
+            return True, {}, ""
+
+        def fake_read(pid, win_id, session, query="", max_elements=500, timeout_ms=3500, max_depth=12):
+            if "Toggle Sidebar" in query:
+                return True, [{"role": "AXButton", "label": "Toggle Sidebar", "element_token": "tok_toggle_sb"}], ""
+            if not state["expanded"]:
+                return True, [{"role": "AXButton", "label": "Settings", "element_token": "tok_set"}], ""
+            return True, [
+                {"role": "AXButton", "label": "New chat", "element_token": "tok_new_chat"},
+                {"role": "AXGroup", "identifier": "sidebar.conversation.c_1", "label": "[已完成]旧对话", "selected": False, "element_token": "tok_conv_1"},
+            ], ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            self.assertTrue(q._ensure_sidebar_expanded(55, 100, "s-exp"))
+            self.assertTrue(state["expanded"])
+            ok_after, els_after, _ = fake_read(55, 100, "s-exp", query="sidebar.conversation.")
+            self.assertTrue(ok_after)
+            self.assertTrue(any(e.get("identifier") == "sidebar.conversation.c_1" for e in els_after))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,9 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SCRIPT_PATH = SCRIPT_DIR / "gemini_dispatch_guard.py"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+import gemini_dispatch_guard  # noqa: E402
 
 
 class GeminiDispatchGuardTests(unittest.TestCase):
@@ -257,6 +260,28 @@ class GeminiDispatchGuardTests(unittest.TestCase):
         rc, q = self.run_guard("quota-check")
         self.assertEqual(rc, 0)
         self.assertTrue(q["available"])
+
+    def test_paused_ack_file_and_mirror_log_quiescent_handshake(self) -> None:
+        self.assertEqual(gemini_dispatch_guard.DEFAULT_WAIT_PAUSE_SEC, 8.0)
+        paths = {
+            "paused_ack_file": self.state_dir / "gemini-allow.paused",
+            "log_file": self.log_file,
+            "mirror_log_file": self.state_dir / "gemini-allow.log",
+        }
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        stop_mtime = time.time()
+        # 1) paused_ack_file newer than stop_mtime - 0.1 settles immediately
+        paths["paused_ack_file"].write_text(f"{stop_mtime:.6f}\n", encoding="utf-8")
+        self.assertTrue(
+            gemini_dispatch_guard.wait_for_gemini_allow_quiescent(paths, 0, 0, stop_mtime, 0.5)
+        )
+        # 2) stale paused_ack_file falls back to mirror_log_file PAUSED line
+        old_ts = stop_mtime - 10.0
+        os.utime(paths["paused_ack_file"], (old_ts, old_ts))
+        paths["mirror_log_file"].write_text("2026-12-11T00:00:00Z PAUSED：STOP 文件或派发队列运行中\n", encoding="utf-8")
+        self.assertTrue(
+            gemini_dispatch_guard.wait_for_gemini_allow_quiescent(paths, 0, 0, stop_mtime, 0.5)
+        )
 
 
 if __name__ == "__main__":

@@ -55,6 +55,7 @@ let queueConfigPath = home + "/.local/state/gemini-dispatch/queue-config.json"
 let restartStatePath = home + "/.gemini-allow.restart-state.json"
 let dispatchStateDir = home + "/.local/state/gemini-dispatch"
 let dispatchQueueRunningDir = dispatchStateDir + "/dispatch-queue/running"
+let pausedAckPath = dispatchStateDir + "/gemini-allow.paused"
 let logPath = home + "/Library/Logs/gemini-allow.log"
 let mirrorLogPath = dispatchStateDir + "/gemini-allow.log"
 let waitMarkerPath = "/tmp/gemini-allow.wait"
@@ -2094,10 +2095,14 @@ func retryInterval(for missCount: Int) -> TimeInterval {
 func pressButtons(_ buttons: [(AXUIElement, String)], pid: Int32, tag: String) -> Bool {
     var did = false
     for (el, t) in buttons {
+        if shouldYieldToDispatchOrStop() { return did }
         let key = "\(pid)|\(t)"
         if let last = lastPress[key], Date().timeIntervalSince(last) < 1.0 { continue }
         lastPress[key] = Date()
         let err = AXUIElementPerformAction(el, "AXPress" as CFString)
+        if err == .success {
+            lastAnyAllowPressAt = Date()
+        }
         log("PRESS[\(tag)] [\(t)] -> \(err == .success ? "ok" : "err(\(err.rawValue))")")
         did = true
     }
@@ -2519,10 +2524,27 @@ var reconnectAttempts: [String: Date] = [:]
 var seenBootReconnectBaseline: [String: String] = [:]
 var pendingRemoteReconnectConvIds: Set<String> = []
 var pendingRemoteReconnectSince: [String: Date] = [:]
-var lastReconnectPreemptLog: Date = .distantPast
 var prevIgnoreQuotaLogged: Bool? = nil
 var lastRemoteReconnectInspect: [String: Date] = [:]
 var remoteReconnectUnloadedRetry: [String: Int] = [:]
+var lastAllowPressByConvId: [String: Date] = [:]
+var lastAnyAllowPressAt: Date = .distantPast
+
+func isRecentAllowSelfEcho(
+    sidebarId: String,
+    byteSize: Int,
+    now: Date = Date(),
+    byConv: [String: Date] = lastAllowPressByConvId,
+    lastAny: Date = lastAnyAllowPressAt
+) -> Bool {
+    if let ts = byConv[sidebarId], now.timeIntervalSince(ts) <= 25.0, byteSize <= 320 {
+        return true
+    }
+    if now.timeIntervalSince(lastAny) <= 10.0, byteSize == 192 {
+        return true
+    }
+    return false
+}
 
 @discardableResult
 func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessionKey: String, sidebarId: String?, tag: String) -> Bool {
@@ -2908,6 +2930,7 @@ func tryDeliverPendingRestartReply(ax: AXUIElement, window: AXUIElement, scan: W
         }) else {
             return false
         }
+        if shouldYieldToDispatchOrStop() { return false }
         _ = AXUIElementPerformAction(match.0, "AXPress" as CFString)
         let (swWin, swScan, _) = rescanAfterSwitch(
             ax: ax,
@@ -3241,6 +3264,13 @@ func runEventsSelfTest() -> Bool {
     check(isRemoteReconnectAllowedTitle("任意未加标签的普通对话", prefixes: ["*"]), "E17 任意普通对话支持重新上线")
     check(isRemoteReconnectAllowedTitle("[进行中][BitDance]子任务对话", prefixes: ["*"]), "E18 子任务对话支持重新上线")
 
+    // 8. Allow 自回声过滤校验：避免 Allow 点击写入的 192B 短消息误触发 RECONNECT 事件巡检
+    check(isRecentAllowSelfEcho(sidebarId: robinSid, byteSize: 192, now: t0.addingTimeInterval(5), byConv: [robinSid: t0], lastAny: .distantPast), "E19 同会话 25s 内 192B Allow 回声应被过滤")
+    check(!isRecentAllowSelfEcho(sidebarId: robinSid, byteSize: 600, now: t0.addingTimeInterval(5), byConv: [robinSid: t0], lastAny: .distantPast), "E20 同会话 >320B 消息不应被当作 Allow 回声")
+    check(!isRecentAllowSelfEcho(sidebarId: robinSid, byteSize: 192, now: t0.addingTimeInterval(30), byConv: [robinSid: t0], lastAny: .distantPast), "E21 超过 25s 窗口后不再过滤")
+    check(isRecentAllowSelfEcho(sidebarId: uuidSid, byteSize: 192, now: t0.addingTimeInterval(4), byConv: [:], lastAny: t0), "E22 全局 10s 内 192B 精确匹配应过滤")
+    check(!isRecentAllowSelfEcho(sidebarId: uuidSid, byteSize: 24, now: t0.addingTimeInterval(4), byConv: [:], lastAny: t0), "E23 非 192B 真实短指令不应被全局回声误杀")
+
     sqlite3_close(handle)
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
@@ -3442,6 +3472,21 @@ func isSettingsWindowTitle(_ rawTitle: String) -> Bool {
 func isDispatchQueueBusy() -> Bool {
     let files = (try? FileManager.default.contentsOfDirectory(atPath: dispatchQueueRunningDir))?.filter { $0.hasSuffix(".json") } ?? []
     return !files.isEmpty
+}
+
+func shouldYieldToDispatchOrStop() -> Bool {
+    return FileManager.default.fileExists(atPath: stopPath) || isDispatchQueueBusy()
+}
+
+func writePausedAck() {
+    let dir = (pausedAckPath as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let payload = String(format: "%.6f\n", Date().timeIntervalSince1970)
+    try? payload.write(toFile: pausedAckPath, atomically: true, encoding: .utf8)
+}
+
+func clearPausedAck() {
+    try? FileManager.default.removeItem(atPath: pausedAckPath)
 }
 
 @discardableResult
@@ -3720,9 +3765,11 @@ func rescanAfterSwitch(
     var didAutoScroll = false
 
     for (passIdx, delayMs) in delaysMs.enumerated() {
+        if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
         let remaining = deadline.timeIntervalSinceNow
         if remaining <= 0 { break }
         Thread.sleep(forTimeInterval: min(TimeInterval(delayMs) / 1000.0, remaining))
+        if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
         if Date() >= deadline { break }
 
         var candidateWins: [AXUIElement] = [fallbackWindow]
@@ -3732,6 +3779,7 @@ func rescanAfterSwitch(
             }
         }
         for (winIdx, nw) in candidateWins.enumerated() {
+            if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
             let budget = min(1.5, max(0.35, deadline.timeIntervalSinceNow))
             var rescan = scanWindow(nw, collectFlags: false, collectSelectionOnly: true, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: budget, stopOnFirstAllow: true)
             if rescan.isSettingsWindow { continue }
@@ -3739,10 +3787,12 @@ func rescanAfterSwitch(
 
             if rescan.allowButtons.isEmpty && rescan.errorReason == nil && !rescan.isStreaming && !didAutoScroll,
                let sb = rescan.scrollToBottomButton {
+                if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
                 didAutoScroll = true
                 let sErr = AXUIElementPerformAction(sb, "AXPress" as CFString)
                 log("  SCROLL_BOTTOM[\(tag)] -> \(sErr == .success ? "ok" : "err(\(sErr.rawValue))")")
                 Thread.sleep(forTimeInterval: 0.65)
+                if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
                 let postBudget = min(1.5, max(0.35, deadline.timeIntervalSinceNow))
                 rescan = scanWindow(nw, collectFlags: false, collectSelectionOnly: true, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: postBudget, stopOnFirstAllow: true)
             }
@@ -3751,6 +3801,7 @@ func rescanAfterSwitch(
                 lastScan = rescan
                 lastWin = nw
             }
+            if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
             if pressButtons(rescan.allowButtons, pid: pid, tag: tag) {
                 return (nw, rescan, true)
             }
@@ -3782,42 +3833,21 @@ var scanTimeSum: TimeInterval = 0
 var scanNodesSum = 0
 var scanCount = 0
 
-var guardReconnectPreemptActive = false
 while true {
-    guardReconnectPreemptActive = false
-    if FileManager.default.fileExists(atPath: stopPath) {
-        let stopBody = (try? String(contentsOfFile: stopPath, encoding: .utf8)) ?? ""
-        let isGuardPause = stopBody.contains("paused_by=gemini-dispatch-guard")
-        if isGuardPause && (remoteReconnectEnabled || remoteRestartEnabled) {
-            let nowPre = Date()
-            for (cid, ts) in pendingRemoteReconnectSince where nowPre.timeIntervalSince(ts) > 15.0 {
-                pendingRemoteReconnectConvIds.remove(cid)
-                pendingRemoteReconnectSince.removeValue(forKey: cid)
-            }
-            _ = metaObserver.refreshIfNeeded(now: nowPre)
-            let shortIds = metaObserver.takeRemoteUserShortTurnConvIds()
-            for cid in shortIds {
-                pendingRemoteReconnectConvIds.insert(cid)
-                pendingRemoteReconnectSince[cid] = nowPre
-                inspectedReconnectWatermark.removeValue(forKey: cid)
-                lastRemoteReconnectInspect.removeValue(forKey: cid)
-                remoteReconnectUnloadedRetry.removeValue(forKey: cid)
-            }
-            if !pendingRemoteReconnectConvIds.isEmpty || remoteRestartState.pendingReply != nil {
-                guardReconnectPreemptActive = true
-                if nowPre.timeIntervalSince(lastReconnectPreemptLog) >= 5.0 {
-                    lastReconnectPreemptLog = nowPre
-                    log("RECONNECT_PREEMPT：检测到 P0 最高优先级远程重连/重启信号，抢占 dispatch-guard 锁立即执行")
-                }
-            }
+    if shouldYieldToDispatchOrStop() {
+        writePausedAck()
+        if !paused {
+            log("PAUSED：STOP 文件或派发队列运行中，完全静默礼让")
+            paused = true
         }
-        if !guardReconnectPreemptActive {
-            if !paused { log("PAUSED：STOP 文件存在（删除后自动恢复）"); paused = true }
-            Thread.sleep(forTimeInterval: 2)
-            continue
-        }
+        Thread.sleep(forTimeInterval: 0.5)
+        continue
     }
-    if paused && !guardReconnectPreemptActive { log("RESUME：STOP 文件已删除"); paused = false }
+    if paused {
+        clearPausedAck()
+        log("RESUME：STOP 文件已删除且派发队列空闲")
+        paused = false
+    }
     let nowAutoPaused = FileManager.default.fileExists(atPath: autoStopPath)
     if nowAutoPaused && !autoPaused {
         log("AUTO_PAUSED：[Auto] 自动续命开关已关闭（检测到 ~/.gemini-allow.NOAUTO，普通允许按钮点击照常运行）")
@@ -3835,6 +3865,14 @@ while true {
         let shortUserTurnIds = metaObserver.takeRemoteUserShortTurnConvIds()
         if remoteReconnectEnabled || remoteRestartEnabled {
             for cid in shortUserTurnIds {
+                let byteSize = metaObserver.watermarksBySidebarId[cid]?.latestShortUserByteSize
+                    ?? metaObserver.watermarksBySidebarId[cid]?.latestByteSize ?? 0
+                if isRecentAllowSelfEcho(sidebarId: cid, byteSize: byteSize, now: loopNow) {
+                    if let wm = metaObserver.reconnectWatermarkToken(for: cid) ?? metaObserver.watermarkToken(for: cid) {
+                        inspectedReconnectWatermark[cid] = wm
+                    }
+                    continue
+                }
                 pendingRemoteReconnectConvIds.insert(cid)
                 inspectedReconnectWatermark.removeValue(forKey: cid)
                 lastRemoteReconnectInspect.removeValue(forKey: cid)
@@ -3908,6 +3946,14 @@ while true {
             let chatWins = wins.filter { isRealGeminiChatWindow($0) }
             let hasDedicatedSecondaryWin = dedicatedWorkerWindowEnabled && chatWins.count >= 2
             for (chatWinIdx, w) in chatWins.enumerated() {
+                if shouldYieldToDispatchOrStop() {
+                    writePausedAck()
+                    if !paused {
+                        log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
+                        paused = true
+                    }
+                    break
+                }
                 let isPrimaryProtectedWin = hasDedicatedSecondaryWin && (chatWinIdx == 0)
                 let winTitlePre = normalizeSessionKey(str(w, "AXTitle"))
                 let isGenericPre = winTitlePre.isEmpty || winTitlePre.caseInsensitiveCompare("Gemini") == .orderedSame
@@ -3935,6 +3981,14 @@ while true {
                     isRemoteSynced: isCurRemote,
                     checkErrorText: checkCurrentErrorText
                 )
+                if shouldYieldToDispatchOrStop() {
+                    writePausedAck()
+                    if !paused {
+                        log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
+                        paused = true
+                    }
+                    break
+                }
                 if scan.isSettingsWindow { continue }
                 for (tk, cid) in scan.sidebarTitleMap {
                     metaObserver.titleKeyToSidebarId[tk] = cid
@@ -3985,18 +4039,42 @@ while true {
                 let curSid = scan.selectedSidebarId ?? (normTitle.isEmpty ? nil : metaObserver.titleKeyToSidebarId[normTitle])
 
                 // 0.5) 若存在重启后的待发送回报消息，优先切回触发会话并发送确认
-                if remoteRestartState.pendingReply != nil,
-                   tryDeliverPendingRestartReply(ax: ax, window: w, scan: scan, pid: pid, curKey: curKey, curSid: curSid) {
-                    continue
+                if remoteRestartState.pendingReply != nil {
+                    if shouldYieldToDispatchOrStop() {
+                        writePausedAck()
+                        if !paused {
+                            log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
+                            paused = true
+                        }
+                        break
+                    }
+                    if tryDeliverPendingRestartReply(ax: ax, window: w, scan: scan, pid: pid, curKey: curKey, curSid: curSid) {
+                        continue
+                    }
                 }
 
                 if checkCurrentErrorText { noteLimitStall(scan, key: curKey) }
 
-                // 1) 当前会话先找允许按钮（P0 重连抢占锁期间不执行其他自动点击）。
-                if !guardReconnectPreemptActive && pressButtons(scan.allowButtons, pid: pid, tag: "当前") {
-                    continueAttempts.removeValue(forKey: curKey)
-                    autoTagIdleSince.removeValue(forKey: curKey)
-                    continue
+                // 1) 当前会话先找允许按钮。
+                if !scan.allowButtons.isEmpty {
+                    if shouldYieldToDispatchOrStop() {
+                        writePausedAck()
+                        if !paused {
+                            log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
+                            paused = true
+                        }
+                        break
+                    }
+                    if pressButtons(scan.allowButtons, pid: pid, tag: "当前") {
+                        let pressedAt = Date()
+                        lastAnyAllowPressAt = pressedAt
+                        if let sid = curSid, !sid.isEmpty {
+                            lastAllowPressByConvId[sid] = pressedAt
+                        }
+                        continueAttempts.removeValue(forKey: curKey)
+                        autoTagIdleSince.removeValue(forKey: curKey)
+                        continue
+                    }
                 }
 
                 // 1.5) 当前会话无允许按钮：优先查对话触发重启 Gemini，再查手机远程重连 [管理] Tab，最后查断连/报错与 [Auto] 标签空闲自动恢复。
@@ -4028,11 +4106,11 @@ while true {
                         if let att = continueAttempts[curKey], Date().timeIntervalSince(att.lastTime) > 120 {
                             continueAttempts.removeValue(forKey: curKey)
                         }
-                    } else if !guardReconnectPreemptActive, checkCurrentErrorText, !isQuotaPaused(now: now), tryAutoContinue(window: w, scan: scan, pid: pid, sessionKey: curKey, tag: "当前") {
+                    } else if checkCurrentErrorText, !isQuotaPaused(now: now), tryAutoContinue(window: w, scan: scan, pid: pid, sessionKey: curKey, tag: "当前") {
                         autoTagIdleSince.removeValue(forKey: curKey)
                         continue
                     }
-                    if !guardReconnectPreemptActive, checkCurrentErrorText, isAutoTagRuntimeEnabled(), !scan.hasDenyError, !isQuotaPaused(now: now),
+                    if checkCurrentErrorText, isAutoTagRuntimeEnabled(), !scan.hasDenyError, !isQuotaPaused(now: now),
                        !hasUserDraft(scan), isAutoTagAllowedTitle(curKey) {
                         if autoTagIdleSince[curKey] == nil { autoTagIdleSince[curKey] = now }
                         if now.timeIntervalSince(autoTagIdleSince[curKey]!) >= TimeInterval(autoTagSettleSec),
@@ -4077,6 +4155,15 @@ while true {
                         guard canRestartHere || canReconnectHere else {
                             continue
                         }
+                        let byteSize = metaObserver.watermarksBySidebarId[cid]?.latestShortUserByteSize
+                            ?? metaObserver.watermarksBySidebarId[cid]?.latestByteSize ?? 0
+                        if isRecentAllowSelfEcho(sidebarId: cid, byteSize: byteSize, now: now) {
+                            if let wm = metaObserver.reconnectWatermarkToken(for: cid) ?? metaObserver.watermarkToken(for: cid) {
+                                inspectedReconnectWatermark[cid] = wm
+                            }
+                            pendingRemoteReconnectConvIds.remove(cid)
+                            continue
+                        }
                         let hasShortTurnEvent = pendingRemoteReconnectConvIds.contains(cid)
                         let hasBadge = continueWatchBadges.contains(where: { name.contains($0) })
                         let watermarkEligible = metaObserver.shouldInspectForReconnect(
@@ -4107,6 +4194,14 @@ while true {
                     }
 
                     if let target = selectedReconnect {
+                        if shouldYieldToDispatchOrStop() {
+                            writePausedAck()
+                            if !paused {
+                                log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
+                                paused = true
+                            }
+                            break
+                        }
                         if ensureSecondaryWorkerBeforeCrossChatJump() {
                             break
                         }
@@ -4174,8 +4269,6 @@ while true {
                     continue
                 }
 
-                if guardReconnectPreemptActive { continue }
-
                 // 2) 当前没有 → 先检查带红旗/失败会话（需要注意/Needs attention/失败/Failed），挑最久未尝试的一个跳进去。
                 for (_, cid, _, _) in scan.flaggedSessions {
                     inspectedIdleConv.removeValue(forKey: cid)
@@ -4202,6 +4295,14 @@ while true {
                 }
 
                 if let (sessionEl, sessionId, sessionName) = chosenFlag {
+                    if shouldYieldToDispatchOrStop() {
+                        writePausedAck()
+                        if !paused {
+                            log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
+                            paused = true
+                        }
+                        break
+                    }
                     if ensureSecondaryWorkerBeforeCrossChatJump() {
                         break
                     }
@@ -4228,6 +4329,9 @@ while true {
                     )
 
                     if hitAfterJump {
+                        let pressedAt = Date()
+                        lastAnyAllowPressAt = pressedAt
+                        lastAllowPressByConvId[sessionId] = pressedAt
                         sessionAttempts.removeValue(forKey: sessionId)
                         inspectedFlagWatermark.removeValue(forKey: sessionId)
                         continueAttempts.removeValue(forKey: contKey)
@@ -4285,6 +4389,14 @@ while true {
                     resumePool.sort { (limitStalled[$0.ck] != nil ? 0 : 1) < (limitStalled[$1.ck] != nil ? 0 : 1) }
 
                     if let t = resumePool.first {
+                        if shouldYieldToDispatchOrStop() {
+                            writePausedAck()
+                            if !paused {
+                                log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
+                                paused = true
+                            }
+                            break
+                        }
                         limitResumeEmptyCount = 0
                         log("LIMIT 恢复巡检 [\(t.name.prefix(50))]\(limitStalled[t.ck] != nil ? "（停滞）" : "")")
                         let rjr = AXUIElementPerformAction(t.el, "AXPress" as CFString)
@@ -4348,6 +4460,14 @@ while true {
                         }
                     }
                     if let target = selectedAuto {
+                        if shouldYieldToDispatchOrStop() {
+                            writePausedAck()
+                            if !paused {
+                                log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
+                                paused = true
+                            }
+                            break
+                        }
                         if ensureSecondaryWorkerBeforeCrossChatJump() {
                             break
                         }
@@ -4445,6 +4565,14 @@ while true {
                 }()
 
                 guard let target = selectedWatch ?? selectedSweep else { continue }
+                if shouldYieldToDispatchOrStop() {
+                    writePausedAck()
+                    if !paused {
+                        log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
+                        paused = true
+                    }
+                    break
+                }
                 if ensureSecondaryWorkerBeforeCrossChatJump() {
                     break
                 }

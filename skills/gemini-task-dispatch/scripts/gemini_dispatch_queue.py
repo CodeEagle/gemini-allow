@@ -5190,6 +5190,45 @@ def _attach_one_folder_cua(
     return False, f"folder_chip_verify_failed:{folder_path}"
 
 
+def _ensure_sidebar_expanded(pid: int, win_id: int, session: str) -> bool:
+    """Attempt to expand a collapsed Gemini.app left sidebar via Toggle Sidebar button or View menu."""
+    ok_ts, ts_els, _ = _read_elements(
+        pid,
+        win_id,
+        session,
+        query="Toggle Sidebar|Show Sidebar|切换侧边栏|显示侧边栏|侧边栏",
+        max_elements=60,
+        timeout_ms=1500,
+    )
+    ts_btn = next(
+        (e for e in (ts_els if ok_ts else []) if _el_role(e) in ("button", "axbutton") and e.get("element_token")),
+        None,
+    )
+    if ts_btn is not None:
+        ok_clk, _, _ = cua_call(
+            "click",
+            {
+                "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                "element_token": str(ts_btn["element_token"]),
+                "session": session,
+            },
+            timeout_s=8.0,
+        )
+        if ok_clk:
+            time.sleep(0.35)
+            return True
+    for menu_path in (["View", "Show Sidebar"], ["View", "Toggle Sidebar"], ["显示", "显示边栏"], ["视图", "显示侧边栏"]):
+        ok_m, _, _ = cua_call(
+            "invoke_menu",
+            {"pid": pid, "window_id": win_id, "path": menu_path, "session": session},
+            timeout_s=5.0,
+        )
+        if ok_m:
+            time.sleep(0.35)
+            return True
+    return False
+
+
 def cua_direct_executor(
     job: dict[str, Any],
     prompt_path: Path,
@@ -5257,13 +5296,47 @@ def cua_direct_executor(
         composer_val = str((composer_now or {}).get("value") or "").strip().lower()
         composer_fresh = bool(composer_now and (not composer_val or composer_val in PLACEHOLDER_HINTS))
         if not (has_task_toggle and composer_fresh):
-            return 1, json.dumps(
-                {
-                    "status": "failed",
-                    "detail": f"New chat button not found and composer not ready; els={len(els)}; buttons={_format_observed_buttons(els)}",
-                },
-                ensure_ascii=False,
-            )
+            if _ensure_sidebar_expanded(pid, win_id, session):
+                ok_sb_retry, els_sb_retry, _ = _read_elements(
+                    pid, win_id, session, query=_composer_query(), max_elements=800, max_depth=12
+                )
+                if ok_sb_retry and els_sb_retry:
+                    els = els_sb_retry
+                    new_btn = next(
+                        (e for e in els if _el_role(e) in ("button", "axbutton") and NEW_CHAT_RE.search(_el_label(e))),
+                        None,
+                    )
+            if new_btn and new_btn.get("element_token"):
+                cua_call(
+                    "click",
+                    {
+                        "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                        "element_token": str(new_btn["element_token"]),
+                        "session": session,
+                    },
+                    timeout_s=10.0,
+                )
+                time.sleep(0.18)
+            else:
+                menu_new_chat = False
+                for menu_path in (["File", "New Chat"], ["文件", "新对话"]):
+                    ok_mc, _, _ = cua_call(
+                        "invoke_menu",
+                        {"pid": pid, "window_id": win_id, "path": menu_path, "session": session},
+                        timeout_s=5.0,
+                    )
+                    if ok_mc:
+                        menu_new_chat = True
+                        time.sleep(0.25)
+                        break
+                if not menu_new_chat:
+                    return 1, json.dumps(
+                        {
+                            "status": "failed",
+                            "detail": f"New chat button not found and composer not ready; els={len(els)}; buttons={_format_observed_buttons(els)}",
+                        },
+                        ensure_ascii=False,
+                    )
     write_phase_atomic(root, jid, "composer_ready")
 
     # 2) Wait briefly for composer/Task toggle after New chat, switch to Task mode & inspect quota banner
@@ -7243,19 +7316,7 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
         if not ok_sb:
             return 1, json.dumps({"status": "failed", "detail": f"sidebar read failed: {sb_md}"}, ensure_ascii=False)
         if not any(_el_ident(e).startswith("sidebar.conversation.") for e in sb_els):
-            # Sidebar may be collapsed; try clicking Toggle Sidebar once
-            ok_ts, ts_els, _ = _read_elements(pid, win_id, session, query="Toggle Sidebar|切换侧边栏|侧边栏", max_elements=60, timeout_ms=1500)
-            ts_btn = next(
-                (e for e in (ts_els if ok_ts else []) if _el_role(e) in ("button", "axbutton") and e.get("element_token")),
-                None,
-            )
-            if ts_btn is not None:
-                cua_call(
-                    "click",
-                    {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": str(ts_btn["element_token"]), "session": session},
-                    timeout_s=8.0,
-                )
-                time.sleep(0.35)
+            if _ensure_sidebar_expanded(pid, win_id, session):
                 ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500, timeout_ms=3500)
         if not any(_el_ident(e).startswith("sidebar.conversation.") for e in sb_els):
             return 1, json.dumps({"status": "failed", "detail": "sidebar has 0 conversation rows (collapsed or non-native window)"}, ensure_ascii=False)
@@ -7787,42 +7848,65 @@ def drain(opts: Options) -> dict[str, Any]:
             summary["skipped"] = "worker_busy"
             return summary
         summary["recovered"] = recover_orphans(root)
-        for _ in range(max(1, opts.max_jobs)):
-            if not list_jobs(root, "pending"):
-                break
-            gates = evaluate_global_gates(opts)
-            summary["max_open"] = int(gates.get("details", {}).get("max_open", eff_max_open))
-            summary["max_open_source"] = str(gates.get("details", {}).get("max_open_source", max_open_src))
-            hard_blocked = gates.get("hard_blocked_by") or []
-            if hard_blocked:
-                summary["blocked_by"] = gates["blocked_by"]
-                break
-            dispatch_blocked = gates.get("dispatch_blocked_by") or []
-            ready, skipped = eligible_jobs(root, opts, gates["open_dirs"], allow_dispatch=not dispatch_blocked)
-            summary["skipped"] = skipped
-            if not ready:
-                if dispatch_blocked:
-                    summary["blocked_by"] = dispatch_blocked
-                break
-            if opts.min_idle > 0 and probe_idle_seconds() < opts.min_idle:
-                ready = [j for j in ready if j.get("urgent") or job_kind(j) in ("rename", "delete")]
+        umbrella_guard_id: Optional[str] = None
+        try:
+            for _ in range(max(1, opts.max_jobs)):
+                if not list_jobs(root, "pending"):
+                    break
+                gates = evaluate_global_gates(opts)
+                summary["max_open"] = int(gates.get("details", {}).get("max_open", eff_max_open))
+                summary["max_open_source"] = str(gates.get("details", {}).get("max_open_source", max_open_src))
+                hard_blocked = gates.get("hard_blocked_by") or []
+                if hard_blocked:
+                    summary["blocked_by"] = gates["blocked_by"]
+                    break
+                dispatch_blocked = gates.get("dispatch_blocked_by") or []
+                ready, skipped = eligible_jobs(root, opts, gates["open_dirs"], allow_dispatch=not dispatch_blocked)
+                summary["skipped"] = skipped
                 if not ready:
-                    summary["blocked_by"] = [f"user_active(idle<{opts.min_idle:.0f}s)"]
+                    if dispatch_blocked:
+                        summary["blocked_by"] = dispatch_blocked
                     break
-            job = ready[0]
-            if opts.dry_run:
-                summary["processed"].append(
-                    {"id": job["id"], "kind": job_kind(job), "outcome": "dry_run", "title": job["title"]}
-                )
-                break
-            outcome = run_job(root, job, opts)
-            summary["processed"].append(outcome)
-            if outcome.get("outcome") in ("quota", "deferred_user_draft"):
-                if outcome.get("outcome") == "quota":
-                    summary["blocked_by"] = ["quota_exhausted"]
-                has_ready_aux = any(job_kind(j) in ("rename", "delete") for j in list_jobs(root, "pending"))
-                if not has_ready_aux:
+                if opts.min_idle > 0 and probe_idle_seconds() < opts.min_idle:
+                    ready = [j for j in ready if j.get("urgent") or job_kind(j) in ("rename", "delete")]
+                    if not ready:
+                        summary["blocked_by"] = [f"user_active(idle<{opts.min_idle:.0f}s)"]
+                        break
+                job = ready[0]
+                if opts.dry_run:
+                    summary["processed"].append(
+                        {"id": job["id"], "kind": job_kind(job), "outcome": "dry_run", "title": job["title"]}
+                    )
                     break
+                if opts.use_guard and guard is not None and umbrella_guard_id is None:
+                    umbrella_guard_id = f"drain-{os.getpid()}-{secrets.token_hex(4)}"
+                    with contextlib.suppress(Exception):
+                        guard.cmd_begin(
+                            argparse.Namespace(
+                                id=umbrella_guard_id,
+                                title="dispatch-queue-drain-batch",
+                                owner="dispatch-queue-drain",
+                                ttl=300.0,
+                                watch_pid=os.getpid(),
+                                wait_pause=8.0,
+                                ignore_quota=True,
+                            )
+                        )
+                outcome = run_job(root, job, opts)
+                summary["processed"].append(outcome)
+                if umbrella_guard_id is not None and guard is not None:
+                    with contextlib.suppress(Exception):
+                        guard.cmd_heartbeat(argparse.Namespace(id=umbrella_guard_id, ttl=300.0))
+                if outcome.get("outcome") in ("quota", "deferred_user_draft"):
+                    if outcome.get("outcome") == "quota":
+                        summary["blocked_by"] = ["quota_exhausted"]
+                    has_ready_aux = any(job_kind(j) in ("rename", "delete") for j in list_jobs(root, "pending"))
+                    if not has_ready_aux:
+                        break
+        finally:
+            if umbrella_guard_id is not None and guard is not None:
+                with contextlib.suppress(Exception):
+                    guard.cmd_end(argparse.Namespace(id=umbrella_guard_id))
     return summary
 
 
