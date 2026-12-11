@@ -15,15 +15,15 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
 
     Usage:
       gemini-allow [options]
-      gemini-allow auto <on|off|toggle|status>
+      gemini-allow relay <on|off|toggle|status>
       gemini-allow quota <ignore|on|enforce|off|toggle|status>
       gemini-allow restart-gemini
 
     Options:
-      --pause-auto        Pause [Auto] auto-continue without stopping normal allow clicks (creates ~/.gemini-allow.NOAUTO).
-      --resume-auto       Resume [Auto] auto-continue (removes ~/.gemini-allow.NOAUTO).
-      --toggle-auto       Toggle [Auto] auto-continue hot switch and print the new status.
-      --auto-status       Print current [Auto] auto-continue status (ON / PAUSED / DISABLED).
+      --pause-relay       Pause Relay auto-continue without stopping normal allow clicks (creates ~/.gemini-allow.NORELAY).
+      --resume-relay      Resume Relay auto-continue (removes ~/.gemini-allow.NORELAY and ~/tasks/endless_relay/PAUSE).
+      --toggle-relay      Toggle Relay auto-continue hot switch and print the new status.
+      --relay-status      Print current Relay auto-continue status (ON / PAUSED / DISABLED).
       --ignore-quota      Ignore quota exhaustion and keep auto-clicking Allow / continuing (Hydrogen accounts).
       --enforce-quota     Enforce normal quota pause behavior (default).
       --toggle-ignore-quota Toggle ignore-quota hot switch and print the new status.
@@ -38,8 +38,9 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
     Control:
       Pause all:     touch ~/.gemini-allow.STOP
       Resume all:    rm ~/.gemini-allow.STOP
-      Pause [Auto]:  gemini-allow --pause-auto   (or: touch ~/.gemini-allow.NOAUTO)
-      Resume [Auto]: gemini-allow --resume-auto  (or: rm ~/.gemini-allow.NOAUTO)
+      Pause Relay:   gemini-allow --pause-relay   (or: touch ~/.gemini-allow.NORELAY)
+      Resume Relay:  gemini-allow --resume-relay  (or: rm -f ~/.gemini-allow.NORELAY ~/tasks/endless_relay/PAUSE)
+      Legacy Auto:   --pause-auto / --resume-auto / --toggle-auto / --auto-status (still supported)
       Logs:          tail -f ~/Library/Logs/gemini-allow.log
       Config:        ~/.gemini-allow.conf
     """)
@@ -49,6 +50,8 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
 let targetBundleIds = ["com.google.GeminiMacOS", "com.google.GeminiMacOS.launcher"]
 let home = ProcessInfo.processInfo.environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
 let stopPath = home + "/.gemini-allow.STOP"
+let relayStopPath = home + "/.gemini-allow.NORELAY"
+let endlessRelayPausePath = home + "/tasks/endless_relay/PAUSE"
 let autoStopPath = home + "/.gemini-allow.NOAUTO"
 let ignoreQuotaMarkerPath = home + "/.gemini-allow.IGNORE_QUOTA"
 let queueConfigPath = home + "/.local/state/gemini-dispatch/queue-config.json"
@@ -529,11 +532,15 @@ func hasAutoTagMarker(_ rawTitle: String) -> Bool {
     return autoTagNeedles.contains(where: { norm.localizedCaseInsensitiveContains($0) })
 }
 
-func isAutoTagRuntimeEnabled(filePaused: Bool = FileManager.default.fileExists(atPath: autoStopPath)) -> Bool {
+func isRelayFilePaused(fm: FileManager = .default, paths: [String] = [relayStopPath, endlessRelayPausePath, autoStopPath]) -> Bool {
+    return paths.contains(where: { fm.fileExists(atPath: $0) })
+}
+
+func isAutoTagRuntimeEnabled(filePaused: Bool = isRelayFilePaused()) -> Bool {
     return autoTagContinueEnabled && !filePaused
 }
 
-func isAutoContinueAllowedTitle(_ rawTitle: String, filePaused: Bool = FileManager.default.fileExists(atPath: autoStopPath)) -> Bool {
+func isAutoContinueAllowedTitle(_ rawTitle: String, filePaused: Bool = isRelayFilePaused()) -> Bool {
     if !isAutoTagRuntimeEnabled(filePaused: filePaused) && hasAutoTagMarker(rawTitle) {
         return false
     }
@@ -543,7 +550,7 @@ func isAutoContinueAllowedTitle(_ rawTitle: String, filePaused: Bool = FileManag
     return autoContinueTitlePrefixes.contains(where: { norm.hasPrefix($0) })
 }
 
-func isLimitResumeAllowedTitle(_ rawTitle: String, filePaused: Bool = FileManager.default.fileExists(atPath: autoStopPath)) -> Bool {
+func isLimitResumeAllowedTitle(_ rawTitle: String, filePaused: Bool = isRelayFilePaused()) -> Bool {
     if !isAutoTagRuntimeEnabled(filePaused: filePaused) && hasAutoTagMarker(rawTitle) {
         return false
     }
@@ -553,8 +560,28 @@ func isLimitResumeAllowedTitle(_ rawTitle: String, filePaused: Bool = FileManage
     return limitResumePrefixes.contains(where: { norm.hasPrefix($0) })
 }
 
-func isAutoTagAllowedTitle(_ rawTitle: String, filePaused: Bool = FileManager.default.fileExists(atPath: autoStopPath)) -> Bool {
+func isAutoTagAllowedTitle(_ rawTitle: String, filePaused: Bool = isRelayFilePaused()) -> Bool {
     return isAutoTagRuntimeEnabled(filePaused: filePaused) && hasAutoTagMarker(rawTitle)
+}
+
+func isSwitchTargetMatched(
+    targetCid: String,
+    targetRk: String,
+    windowTitle: String,
+    selectedSidebarId: String?,
+    selectedSidebarTitle: String
+) -> Bool {
+    let normWin = normalizeSessionKey(windowTitle)
+    if !normWin.isEmpty && normWin != "Gemini" {
+        return normWin == targetRk
+    }
+    if let selSid = selectedSidebarId, !selSid.isEmpty {
+        return selSid == targetCid
+    }
+    if !selectedSidebarTitle.isEmpty {
+        return selectedSidebarTitle == targetRk
+    }
+    return false
 }
 
 func isRemoteReconnectAllowedTitle(_ rawTitle: String, prefixes: [String] = remoteReconnectTitlePrefixes) -> Bool {
@@ -1848,6 +1875,64 @@ func scanWindow(
         result.remoteReconnectSessions.removeAll()
         result.visited = visited
         return result
+    }
+
+    // 若消息区遍历耗尽节点/时间预算导致后续输入区与发送按钮未被访问，则跳过大消息滚动区与侧边栏执行低开销定向补扫
+    if contentScanEnabled && (result.composerInput == nil || result.sendButton == nil) {
+        let probeDeadline = Date().addingTimeInterval(0.25)
+        var probeVisited = 0
+        let probeMaxNodes = 260
+        var probeTimeouts = 0
+        func visitComposerProbe(_ el: AXUIElement, _ depth: Int) {
+            if (result.composerInputIsExact && result.sendButton != nil) || depth > 35 || probeVisited >= probeMaxNodes { return }
+            if probeTimeouts >= 3 || (probeVisited % 16 == 0 && Date() >= probeDeadline) { return }
+            probeVisited += 1
+            let (role, ident, roleErr) = copyRoleAndId(el)
+            if roleErr == .cannotComplete {
+                probeTimeouts += 1
+                return
+            }
+            probeTimeouts = 0
+            if depth > 0 && role == "AXApplication" { return }
+            if ident == composerInputId {
+                result.composerInput = el
+                result.composerInputIsExact = true
+                return
+            }
+            if role == "AXTextArea" {
+                if !result.composerInputIsExact && result.composerInput == nil && isAttributeSettable(el, "AXValue") {
+                    result.composerInput = el
+                }
+                return
+            }
+            if role == "AXButton" {
+                if result.sendButton == nil {
+                    let (title, desc) = copyTitleAndDesc(el)
+                    let trimmed = (title.isEmpty ? desc : title).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if ident == sendButtonId || isSendButton(trimmed, ident: ident) {
+                        result.sendButton = el
+                    }
+                }
+                return
+            }
+            if role == "AXOutline" || role == "AXStaticText" || leafRoles.contains(role) { return }
+            if role == "AXScrollArea", let rect = copyFrame(el), rect.width > 400, rect.height > 200 {
+                return
+            }
+            let (kidsVal, kidsErr) = attrWithError(el, "AXChildren")
+            if kidsErr == .cannotComplete {
+                probeTimeouts += 1
+                return
+            }
+            probeTimeouts = 0
+            guard let kids = kidsVal as? [AXUIElement] else { return }
+            for k in kids.prefix(120) {
+                if (result.composerInputIsExact && result.sendButton != nil) || probeVisited >= probeMaxNodes || probeTimeouts >= 3 { break }
+                if probeVisited % 16 == 0 && Date() >= probeDeadline { break }
+                visitComposerProbe(k, depth + 1)
+            }
+        }
+        visitComposerProbe(root, 0)
     }
 
     if (collectFlags || collectSelectionOnly) && result.allowButtons.isEmpty {
@@ -3328,6 +3413,25 @@ func runEventsSelfTest() -> Bool {
     check(isRecentAllowSelfEcho(sidebarId: uuidSid, byteSize: 192, now: t0.addingTimeInterval(4), byConv: [:], lastAny: t0), "E22 全局 10s 内 192B 精确匹配应过滤")
     check(!isRecentAllowSelfEcho(sidebarId: uuidSid, byteSize: 24, now: t0.addingTimeInterval(4), byConv: [:], lastAny: t0), "E23 非 192B 真实短指令不应被全局回声误杀")
 
+    // 9. 切窗目标校验：防止串窗发送或误写水位线
+    check(isSwitchTargetMatched(targetCid: "cid-bd", targetRk: "[管理] BitDance", windowTitle: "Gemini — [管理] BitDance", selectedSidebarId: "cid-other", selectedSidebarTitle: "[管理] Other"), "E24 窗口标题精确命中目标")
+    check(!isSwitchTargetMatched(targetCid: "cid-bd", targetRk: "[管理] BitDance", windowTitle: "Gemini — [管理] PondHeist", selectedSidebarId: "cid-bd", selectedSidebarTitle: "[管理] BitDance"), "E25 窗口标题停留在另一会话时必须判定不匹配")
+    check(isSwitchTargetMatched(targetCid: "cid-bd", targetRk: "[管理] BitDance", windowTitle: "Gemini", selectedSidebarId: "cid-bd", selectedSidebarTitle: ""), "E26 通用 Gemini 标题可通过侧边栏选中 ID 校验命中")
+    check(!isSwitchTargetMatched(targetCid: "cid-bd", targetRk: "[管理] BitDance", windowTitle: "Gemini", selectedSidebarId: nil, selectedSidebarTitle: ""), "E27 通用标题且无侧边栏选中信息时必须拒绝")
+
+    // 10. Relay 开关双向暂停标记校验
+    let relayTmpDir = NSTemporaryDirectory() + "gemini_allow_relay_selftest_\(UUID().uuidString)"
+    try? fm.createDirectory(atPath: relayTmpDir, withIntermediateDirectories: true)
+    let tmpNoRelay = relayTmpDir + "/.gemini-allow.NORELAY"
+    let tmpPause = relayTmpDir + "/PAUSE"
+    check(!isRelayFilePaused(fm: fm, paths: [tmpNoRelay, tmpPause]), "E28 无暂停标记时 Relay 为开启")
+    fm.createFile(atPath: tmpNoRelay, contents: Data("1\n".utf8))
+    check(isRelayFilePaused(fm: fm, paths: [tmpNoRelay, tmpPause]), "E29 NORELAY 存在时 Relay 为暂停")
+    try? fm.removeItem(atPath: tmpNoRelay)
+    fm.createFile(atPath: tmpPause, contents: Data())
+    check(isRelayFilePaused(fm: fm, paths: [tmpNoRelay, tmpPause]), "E30 PAUSE 存在时 Relay 同样为暂停")
+    try? fm.removeItem(atPath: relayTmpDir)
+
     sqlite3_close(handle)
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
@@ -3469,6 +3573,82 @@ func handleAutoToggleCLI() {
     }
     exit(0)
 }
+
+func handleRelayToggleCLI() {
+    let args = Array(CommandLine.arguments.dropFirst())
+    enum RelayAction { case pause, resume, toggle, status }
+    let action: RelayAction?
+    if args.contains("--pause-relay") || (args.count >= 2 && args[0] == "relay" && args[1] == "off") {
+        action = .pause
+    } else if args.contains("--resume-relay") || (args.count >= 2 && args[0] == "relay" && args[1] == "on") {
+        action = .resume
+    } else if args.contains("--toggle-relay") || (args.count >= 2 && args[0] == "relay" && args[1] == "toggle") {
+        action = .toggle
+    } else if args.contains("--relay-status") || (args.count >= 2 && args[0] == "relay" && args[1] == "status") {
+        action = .status
+    } else {
+        action = nil
+    }
+    guard let act = action else { return }
+
+    let fm = FileManager.default
+    func doPause() {
+        let stamp = ISO8601DateFormatter().string(from: Date()) + "\n"
+        do {
+            try stamp.write(toFile: relayStopPath, atomically: true, encoding: .utf8)
+        } catch {
+            if !fm.createFile(atPath: relayStopPath, contents: stamp.data(using: .utf8), attributes: nil) {
+                fputs("[Relay] 无法写入 \(relayStopPath): \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        }
+        print("[Relay] Relay 自动接力已暂停 (~/.gemini-allow.NORELAY)")
+    }
+    func doResume() {
+        for p in [relayStopPath, endlessRelayPausePath, autoStopPath] where fm.fileExists(atPath: p) {
+            do {
+                try fm.removeItem(atPath: p)
+            } catch {
+                fputs("[Relay] 无法删除 \(p): \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
+        }
+        if autoTagContinueEnabled {
+            print("[Relay] Relay 自动接力已开启")
+        } else {
+            print("[Relay] Relay 自动接力已开启（注意：~/.gemini-allow.conf 中 AUTO_TAG_CONTINUE_ENABLED=0，需改为 1 并重启服务后生效）")
+        }
+    }
+
+    switch act {
+    case .pause:
+        doPause()
+    case .resume:
+        doResume()
+    case .toggle:
+        if isRelayFilePaused(fm: fm) {
+            doResume()
+        } else {
+            doPause()
+        }
+    case .status:
+        if !autoTagContinueEnabled {
+            print("DISABLED (conf: AUTO_TAG_CONTINUE_ENABLED=0)")
+        } else {
+            var reasons: [String] = []
+            if fm.fileExists(atPath: relayStopPath) { reasons.append("~/.gemini-allow.NORELAY") }
+            if fm.fileExists(atPath: endlessRelayPausePath) { reasons.append("~/tasks/endless_relay/PAUSE") }
+            if fm.fileExists(atPath: autoStopPath) { reasons.append("~/.gemini-allow.NOAUTO") }
+            if !reasons.isEmpty {
+                print("PAUSED (file: \(reasons.joined(separator: ", ")))")
+            } else {
+                print("ON")
+            }
+        }
+    }
+    exit(0)
+}
+handleRelayToggleCLI()
 handleAutoToggleCLI()
 handleQuotaToggleCLI()
 
@@ -4035,13 +4215,18 @@ while true {
         log("RESUME：STOP 文件已删除且派发队列空闲")
         paused = false
     }
-    let nowAutoPaused = FileManager.default.fileExists(atPath: autoStopPath)
+    let nowAutoPaused = isRelayFilePaused()
     if nowAutoPaused && !autoPaused {
-        log("AUTO_PAUSED：[Auto] 自动续命开关已关闭（检测到 ~/.gemini-allow.NOAUTO，普通允许按钮点击照常运行）")
+        var pauseFiles: [String] = []
+        let fmLoop = FileManager.default
+        if fmLoop.fileExists(atPath: relayStopPath) { pauseFiles.append("~/.gemini-allow.NORELAY") }
+        if fmLoop.fileExists(atPath: endlessRelayPausePath) { pauseFiles.append("~/tasks/endless_relay/PAUSE") }
+        if fmLoop.fileExists(atPath: autoStopPath) { pauseFiles.append("~/.gemini-allow.NOAUTO") }
+        log("RELAY_PAUSED：Relay 自动接力开关已关闭（检测到 \(pauseFiles.joined(separator: ", "))，普通允许按钮点击照常运行）")
         autoPaused = true
         autoTagIdleSince.removeAll()
     } else if !nowAutoPaused && autoPaused {
-        log("AUTO_RESUME：[Auto] 自动续命开关已打开（~/.gemini-allow.NOAUTO 已移除）")
+        log("RELAY_RESUME：Relay 自动接力开关已打开（暂停标记已全部移除）")
         autoPaused = false
         autoTagIdleSince.removeAll()
     }
@@ -4450,10 +4635,19 @@ while true {
                         var didRestartApp = false
                         if !recHitAllow, let wr = recRescan, let ww = recWin {
                             stillStreamingRec = wr.isStreaming
-                            loadedRec = (wr.composerInput != nil && !wr.latestUserText.isEmpty) || wr.hasDenyError
                             let wt = str(ww, "AXTitle").replacingOccurrences(of: "\n", with: " ")
-                            log("  重连巡检结果 [\(wt.prefix(40))] streaming=\(wr.isStreaming) deny=\(wr.hasDenyError) latestUser=[\(wr.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] input=\(wr.composerInput != nil)")
-                            if !wr.isStreaming {
+                            let matchedTarget = isSwitchTargetMatched(
+                                targetCid: target.cid,
+                                targetRk: target.rk,
+                                windowTitle: wt,
+                                selectedSidebarId: wr.selectedSidebarId,
+                                selectedSidebarTitle: wr.selectedSidebarTitle
+                            )
+                            loadedRec = matchedTarget && ((wr.composerInput != nil && !wr.latestUserText.isEmpty) || wr.hasDenyError)
+                            log("  重连巡检结果 [\(wt.prefix(40))] matched=\(matchedTarget) streaming=\(wr.isStreaming) deny=\(wr.hasDenyError) latestUser=[\(wr.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] input=\(wr.composerInput != nil)")
+                            if !matchedTarget {
+                                log("  重连巡检切窗未命中目标：当前=[\(wt.prefix(40))] selSid=\(wr.selectedSidebarId ?? "nil") 目标=[\(target.name.prefix(40))] cid=\(target.cid.prefix(24))，跳过发送并保留 pending 重试")
+                            } else if !wr.isStreaming {
                                 if remoteRestartEnabled && isRemoteRestartAllowedTitle(target.rk),
                                    tryRemoteRestart(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后") {
                                     didRestartApp = true

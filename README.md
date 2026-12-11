@@ -121,14 +121,15 @@ cd gemini-allow
   touch ~/.gemini-allow.STOP      # 暂停全部监控
   rm -f ~/.gemini-allow.STOP      # 恢复全部监控
   ```
-- **仅暂停 / 开启 `[Auto]` 自动续命（免重启热开关，不影响普通「允许」按钮点击与非 `[Auto]` 会话）**：
-  - **SwiftBar 菜单栏**：点击顶栏图标，选择「暂停 `[Auto]` 自动发继续 / 开启 `[Auto]` 自动发继续」；暂停时顶栏会显示 ` · Auto关`。
+- **仅暂停 / 开启 Relay 自动接力（免重启热开关，不影响普通「允许」按钮点击，与 `~/tasks/endless_relay/PAUSE` 双向兼容）**：
+  - **SwiftBar 菜单栏**：点击顶栏图标，选择「暂停 Relay 自动接力 / 开启 Relay 自动接力」；暂停时顶栏会显示 ` · Relay关`。
   - **命令行 / 状态文件**：
     ```bash
-    gemini-allow --pause-auto       # 或: gemini-allow auto off    / touch ~/.gemini-allow.NOAUTO
-    gemini-allow --resume-auto      # 或: gemini-allow auto on     / rm -f ~/.gemini-allow.NOAUTO
-    gemini-allow --toggle-auto      # 或: gemini-allow auto toggle
-    gemini-allow --auto-status      # 或: gemini-allow auto status
+    gemini-allow --pause-relay      # 或: gemini-allow relay off    / touch ~/.gemini-allow.NORELAY
+    gemini-allow --resume-relay     # 或: gemini-allow relay on     / rm -f ~/.gemini-allow.NORELAY ~/tasks/endless_relay/PAUSE
+    gemini-allow --toggle-relay     # 或: gemini-allow relay toggle
+    gemini-allow --relay-status     # 或: gemini-allow relay status
+    gemini-dispatch-queue relay-switch toggle   # 或: gemini-dispatch-queue config --relay toggle
     ```
 - **查看实时日志与派发失败取证**：
   ```bash

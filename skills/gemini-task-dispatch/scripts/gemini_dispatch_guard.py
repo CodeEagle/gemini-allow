@@ -176,6 +176,17 @@ def write_stop_file(stop_file: Path) -> None:
     stop_file.write_text("paused_by=gemini-dispatch-guard\n", encoding="utf-8")
 
 
+def is_guard_owned_stop_file(stop_file: Path) -> bool:
+    """Return True if stop_file exists and was written by gemini-dispatch-guard."""
+    try:
+        if not stop_file.is_file():
+            return False
+        text = stop_file.read_text(encoding="utf-8", errors="replace")
+        return "paused_by=gemini-dispatch-guard" in text
+    except OSError:
+        return False
+
+
 def remove_stop_file(stop_file: Path) -> None:
     """Remove the gemini-allow STOP marker file if present."""
     try:
@@ -275,7 +286,7 @@ def wait_for_gemini_allow_quiescent(
 
 def finalize_empty_queue(state: dict[str, Any], stop_file: Path) -> tuple[bool, str | None]:
     """Resume gemini-allow when queue empties unless STOP existed manually beforehand."""
-    if state.get("paused_by_guard") and not state.get("manual_stop_preexisting"):
+    if (state.get("paused_by_guard") or is_guard_owned_stop_file(stop_file)) and not state.get("manual_stop_preexisting"):
         remove_stop_file(stop_file)
         state["paused_by_guard"] = False
         state["manual_stop_preexisting"] = False
@@ -350,7 +361,7 @@ def cmd_begin(args: argparse.Namespace) -> dict[str, Any]:
 
         if not state["tasks"]:
             stop_exists = paths["stop_file"].exists()
-            if stop_exists and not state.get("paused_by_guard"):
+            if stop_exists and not state.get("paused_by_guard") and not is_guard_owned_stop_file(paths["stop_file"]):
                 state["manual_stop_preexisting"] = True
                 state["paused_by_guard"] = False
             else:
@@ -409,6 +420,8 @@ def cmd_begin(args: argparse.Namespace) -> dict[str, Any]:
             stop_mtime,
             float(args.wait_pause),
         )
+        if not settled:
+            sys.stderr.write("[gemini-dispatch-guard] WARNING: gemini-allow did not confirm pause within timeout; STOP file remains on disk and running/*.json guard is active\n")
 
     return {
         "ok": True,
@@ -569,7 +582,7 @@ def cmd_prune(_: argparse.Namespace) -> dict[str, Any]:
         resumed = False
         reason: str | None = None
         if not remaining:
-            if state.get("paused_by_guard") or state.get("manual_stop_preexisting"):
+            if state.get("paused_by_guard") or state.get("manual_stop_preexisting") or is_guard_owned_stop_file(paths["stop_file"]):
                 resumed, reason = finalize_empty_queue(state, paths["stop_file"])
         else:
             reason = "remaining_tasks"

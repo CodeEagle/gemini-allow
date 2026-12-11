@@ -87,14 +87,14 @@ LIMIT_RESUME_WINDOW_MIN=120
 # 兜底探测：有停滞会话但迟迟没有恢复信号时，每隔多少秒探测一次（日志监控显示仍在限额时不探测）。
 LIMIT_RESUME_PROBE_SEC=900
 
-# === [Auto] 标签停下后自动恢复继续 ===
+# === [Auto] / [Relay] 标签停下后自动恢复继续 ===
 # 开关：1/true/yes 开启，0/false/no 关闭。当对话标题以 AUTO_TAG_TITLE_PREFIX 开头且包含 AUTO_TAG_NEEDLE 时，
 # 即使没有断连/报错文本，停下超过 AUTO_TAG_SETTLE_SEC 秒后也会自动发送继续（遇限额/需登录/人工停止则跳过）。
-# 运行时免重启热开关（不影响普通「允许」按钮点击与非 [Auto] 会话）：
-#   暂停：gemini-allow --pause-auto   (或 gemini-allow auto off  / touch ~/.gemini-allow.NOAUTO)
-#   开启：gemini-allow --resume-auto  (或 gemini-allow auto on   / rm -f ~/.gemini-allow.NOAUTO)
-#   切换：gemini-allow --toggle-auto  (或 gemini-allow auto toggle，亦可在 SwiftBar 菜单栏一键点击)
-#   状态：gemini-allow --auto-status  (或 gemini-allow auto status)
+# 运行时免重启热开关（不影响普通「允许」按钮点击与非 [Auto]/[Relay] 会话；与 ~/tasks/endless_relay/PAUSE 双向兼容）：
+#   暂停：gemini-allow --pause-relay   (或 gemini-allow relay off  / touch ~/.gemini-allow.NORELAY)
+#   开启：gemini-allow --resume-relay  (或 gemini-allow relay on   / rm -f ~/.gemini-allow.NORELAY ~/tasks/endless_relay/PAUSE)
+#   切换：gemini-allow --toggle-relay  (或 gemini-allow relay toggle，亦可在 SwiftBar 菜单栏一键点击)
+#   状态：gemini-allow --relay-status  (或 gemini-allow relay status)
 AUTO_TAG_CONTINUE_ENABLED=1
 
 # 必须匹配的标题前缀（支持 | 分隔）。

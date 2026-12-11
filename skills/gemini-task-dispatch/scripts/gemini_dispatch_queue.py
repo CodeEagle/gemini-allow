@@ -2580,14 +2580,72 @@ def _new_unique_job_id(reserved: set[str]) -> str:
             return cand
 
 
+def _relay_global_marker_paths() -> tuple[Path, Path, Path]:
+    real_home = _real_user_home()
+    return (
+        real_home / ".gemini-allow.NORELAY",
+        real_home / "tasks" / "endless_relay" / "PAUSE",
+        real_home / ".gemini-allow.NOAUTO",
+    )
+
+
+def _set_global_relay_switch(mode: str) -> dict[str, Any]:
+    norelay_path, endless_pause_path, noauto_path = _relay_global_marker_paths()
+    m = str(mode or "status").strip().lower()
+    if m not in ("on", "off", "toggle", "status"):
+        raise ValueError(f"unsupported relay switch mode: {mode}")
+    currently_paused = any(p.exists() for p in (norelay_path, endless_pause_path, noauto_path))
+    if m == "toggle":
+        m = "on" if currently_paused else "off"
+    action_taken = "none"
+    if m == "on":
+        removed: list[str] = []
+        for p in (norelay_path, endless_pause_path, noauto_path):
+            if p.exists():
+                with contextlib.suppress(OSError):
+                    p.unlink()
+                    removed.append(str(p))
+        action_taken = "resumed"
+    elif m == "off":
+        norelay_path.parent.mkdir(parents=True, exist_ok=True)
+        norelay_path.write_text(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n", encoding="utf-8")
+        action_taken = "paused"
+    norelay_exists = norelay_path.exists()
+    endless_exists = endless_pause_path.exists()
+    noauto_exists = noauto_path.exists()
+    paused = norelay_exists or endless_exists or noauto_exists
+    reasons: list[str] = []
+    if norelay_exists:
+        reasons.append(str(norelay_path))
+    if endless_exists:
+        reasons.append(str(endless_pause_path))
+    if noauto_exists:
+        reasons.append(str(noauto_path))
+    return {
+        "mode": m,
+        "action_taken": action_taken,
+        "relay_enabled": not paused,
+        "paused": paused,
+        "norelay_file": str(norelay_path),
+        "norelay_exists": norelay_exists,
+        "endless_pause_file": str(endless_pause_path),
+        "endless_pause_exists": endless_exists,
+        "noauto_file": str(noauto_path),
+        "noauto_exists": noauto_exists,
+        "pause_reasons": reasons,
+    }
+
+
 def _detect_relay_pause_reason(state_file: Path, directory: str, wave: int, max_wave: int) -> str:
     real_home = _real_user_home()
+    norelay_path, home_relay_pause, noauto_path = _relay_global_marker_paths()
     candidates: list[Path] = [
+        norelay_path,
+        noauto_path,
         state_file.parent / "PAUSE",
     ]
     if state_file.parent.parent.name == "endless_relay":
         candidates.append(state_file.parent.parent / "PAUSE")
-    home_relay_pause = real_home / "tasks" / "endless_relay" / "PAUSE"
     real_home_str = norm_dir(str(real_home))
     state_str = norm_dir(str(state_file))
     if state_str.startswith(real_home_str + os.sep) or directory.startswith(real_home_str + os.sep):
@@ -3298,6 +3356,7 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     clear_max_open = bool(getattr(args, "clear_max_open", False))
     set_ignore_quota = getattr(args, "ignore_quota", None)
     clear_ignore_quota = bool(getattr(args, "clear_ignore_quota", False))
+    set_relay = getattr(args, "relay", None)
     show_flag = bool(getattr(args, "show", False))
     if set_max_open is not None and clear_max_open:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --max-open and --clear-max-open"}
@@ -3351,6 +3410,11 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         woke_pending = True
         log(f"QUEUE config updated file={cfg_path} data={load_runtime_config()}")
 
+    relay_state = _set_global_relay_switch(set_relay if set_relay is not None else "status")
+    if set_relay is not None:
+        updated = True
+        log(f"QUEUE relay switch updated mode={set_relay} enabled={relay_state['relay_enabled']}")
+
     cfg = load_runtime_config()
     eff_max_open, max_open_src, _ = resolve_effective_max_open(DEFAULT_MAX_OPEN, ignore_runtime_config=False)
     eff_ignore_quota, ignore_quota_src = resolve_effective_ignore_quota(ignore_runtime_config=False)
@@ -3371,6 +3435,19 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "ignore_quota": cfg.get("ignore_quota"),
         "effective_ignore_quota": eff_ignore_quota,
         "ignore_quota_source": ignore_quota_src,
+        "relay": relay_state,
+    }
+
+
+def cmd_relay_switch(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    mode = str(getattr(args, "mode", "status") or "status").strip().lower()
+    relay_state = _set_global_relay_switch(mode)
+    if mode != "status":
+        log(f"QUEUE relay-switch mode={mode} enabled={relay_state['relay_enabled']}")
+    return 0, {
+        "ok": True,
+        "action": "relay-switch",
+        **relay_state,
     }
 
 
@@ -8177,6 +8254,15 @@ def drain(opts: Options) -> dict[str, Any]:
             if umbrella_guard_id is not None and guard is not None:
                 with contextlib.suppress(Exception):
                     guard.cmd_end(argparse.Namespace(id=umbrella_guard_id))
+            if guard is not None:
+                with contextlib.suppress(Exception):
+                    gpaths = guard.get_paths()
+                    with guard.state_lock(gpaths["lock_file"]):
+                        gst = guard.load_state(gpaths["queue_file"])
+                        guard.prune_stale(gst, now=time.time())
+                        if not gst.get("tasks") and (gst.get("paused_by_guard") or guard.is_guard_owned_stop_file(gpaths["stop_file"])):
+                            guard.finalize_empty_queue(gst, gpaths["stop_file"])
+                            guard.save_state(gpaths["queue_file"], gst)
     return summary
 
 
@@ -8477,10 +8563,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="Clear dynamic ignore_quota override from <state_dir>/queue-config.json.",
     )
     cfg_p.add_argument(
+        "--relay",
+        choices=["on", "off", "toggle"],
+        default=None,
+        help="Set or toggle global Relay auto-continue switch (~/.gemini-allow.NORELAY & ~/tasks/endless_relay/PAUSE).",
+    )
+    cfg_p.add_argument(
         "--show",
         action="store_true",
         help="Show current runtime config and effective max_open.",
     )
+
+    rs_p = sub.add_parser(
+        "relay-switch",
+        help="Control or inspect global Relay switch (~/.gemini-allow.NORELAY & ~/tasks/endless_relay/PAUSE).",
+    )
+    rs_p.add_argument("mode", nargs="?", default="status", choices=["on", "off", "toggle", "status"])
 
     d = sub.add_parser("drain", help="Worker: dispatch eligible jobs one at a time, then exit.")
     d.add_argument("--once", action="store_true", help="Dispatch at most one job.")
@@ -8564,6 +8662,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[int, dict[str, Any]]]] 
     "gates": cmd_gates,
     "status": cmd_status,
     "config": cmd_config,
+    "relay-switch": cmd_relay_switch,
     "drain": cmd_drain,
     "failures": cmd_failures,
     "selftest-agy": cmd_selftest_agy,

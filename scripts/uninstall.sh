@@ -22,6 +22,7 @@ rm -f "$PLIST_PATH" "$DISPATCH_PLIST_PATH" "$CRASH_BRIDGE_PLIST_PATH" "$LEGACY_C
 echo "==> 正在删除二进制、临时状态文件与组件入口软链..."
 rm -f "$BIN_PATH" \
     "$HOME/.gemini-allow.STOP" \
+    "$HOME/.gemini-allow.NORELAY" \
     "$HOME/.gemini-allow.NOAUTO" \
     "$HOME/.gemini-allow.IGNORE_QUOTA" \
     "$HOME/.gemini-allow.restart-state.json"
