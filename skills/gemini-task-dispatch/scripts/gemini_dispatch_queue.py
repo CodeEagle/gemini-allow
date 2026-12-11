@@ -4108,24 +4108,32 @@ def _attach_one_folder_cua(
     def _click_allow_if_present() -> None:
         allow_labels = ("Allow", "允许", "Connect", "连接", "Trust", "信任")
         allow_q = "action-button-1|Allow|允许|Connect|连接|Trust|信任"
-        _, allow_els, _ = _read_elements(pid, win_id, session, query=allow_q, max_elements=150, timeout_ms=900, max_depth=8)
-        allow_btn = next(
-            (
-                e
-                for e in allow_els
-                if (
-                    _el_ident(e) == "action-button-1"
-                    or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in allow_labels)
-                )
-                and e.get("element_token")
-            ),
-            None,
-        )
+
+        def _pick_allow(items: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+            return next(
+                (
+                    e
+                    for e in items
+                    if (
+                        _el_ident(e) == "action-button-1"
+                        or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in allow_labels)
+                    )
+                    and e.get("enabled") is not False
+                    and e.get("element_token")
+                ),
+                None,
+            )
+
+        _, allow_els, _ = _read_elements(pid, win_id, session, query=allow_q, max_elements=150, timeout_ms=1100, max_depth=None)
+        allow_btn = _pick_allow(allow_els)
+        if allow_btn is None:
+            _, allow_els_all, _ = _read_elements(pid, win_id, session, max_elements=300, timeout_ms=1200, max_depth=None)
+            allow_btn = _pick_allow(allow_els_all)
         if allow_btn:
             btn_lbl = _el_label(allow_btn).strip()
             alert_texts: list[str] = []
             if btn_lbl in ("OK", "好", "确定"):
-                _, al_els, _ = _read_elements(pid, win_id, session, max_elements=120, timeout_ms=600, max_depth=8)
+                _, al_els, _ = _read_elements(pid, win_id, session, max_elements=120, timeout_ms=600, max_depth=None)
                 alert_texts = [_el_label(x)[:120] for x in al_els if "statictext" in _el_role(x) and _el_label(x)][:5]
             cua_call(
                 "click",
@@ -4137,7 +4145,7 @@ def _attach_one_folder_cua(
                 timeout_s=8.0,
             )
             _trace_step("clicked_folder_allow", win_id=win_id, label=btn_lbl, alert_texts=alert_texts)
-            time.sleep(0.15)
+            time.sleep(0.18)
 
     def _chip_matches_or_collapsed(items: list[dict[str, Any]], cnt: int) -> bool:
         if _folder_chip_attached(items, folder_path):
@@ -6483,7 +6491,7 @@ def _perform_sidebar_row_rename_cua(
     rc_trace: list[dict[str, Any]] = []
     ok_rc, rc_data, err_rc = _try_right_click(tok)
     if not ok_rc and _has_off_viewport_or_stale(rc_trace):
-        for direction, steps, amount in (("down", 6, 8), ("up", 10, 8)):
+        for direction, steps, amount in (("up", 6, 8), ("down", 12, 8)):
             for _ in range(steps):
                 ok_sb_s, sb_s_els, _ = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=250)
                 _scroll_sidebar_cua(
