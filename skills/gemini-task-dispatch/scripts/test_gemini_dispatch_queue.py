@@ -3764,5 +3764,314 @@ class IgnoreQuotaAndHydrogenTests(unittest.TestCase):
         self.assertEqual(wid, 45249)
 
 
+class RelayAndPerfFixesTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="gemini-relay-perf-test-")
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.fake_home = Path(self.tmp.name) / "home"
+        self.state_dir.mkdir(parents=True)
+        self.fake_home.mkdir(parents=True)
+        self._env_patch = mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(self.state_dir)})
+        self._env_patch.start()
+        self._home_patch = mock.patch.object(q.Path, "home", return_value=self.fake_home)
+        self._home_patch.start()
+        self.root = q.queue_root()
+        q.ensure_dirs(self.root)
+
+    def tearDown(self) -> None:
+        self._home_patch.stop()
+        self._env_patch.stop()
+        self.tmp.cleanup()
+
+    def test_relay_prune_propagates_conv_id_and_delete_idempotent_absent_db(self) -> None:
+        import sqlite3
+
+        work_dir = Path(self.tmp.name) / "relay_repo"
+        work_dir.mkdir()
+        base_contract = Path(self.tmp.name) / "base_contract.md"
+        base_contract.write_text("base contract", encoding="utf-8")
+        next_spec = Path(self.tmp.name) / "next_spec.md"
+        next_spec.write_text("## Wave Next Spec\n" + ("Complete all unit tests and verify relay state safely. " * 3), encoding="utf-8")
+        state_file = Path(self.tmp.name) / "relay_state.json"
+
+        state_file.write_text(
+            json.dumps(
+                {
+                    "track": "t-p01",
+                    "wave": 1,
+                    "completed_history": [
+                        {
+                            "wave": 1,
+                            "title": "[已完成][Relay][t-p01]W1 任务",
+                            "conv_id": "c_w1_conv_999",
+                            "rename_job_id": "q_old_ren",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        parser = q.build_parser()
+        ns = parser.parse_args(
+            [
+                "relay",
+                "--track", "t-p01",
+                "--wave", "2",
+                "--keep-history", "1",
+                "--dir", str(work_dir),
+                "--branch", "main",
+                "--owner", "tester",
+                "--priority", "50",
+                "--delay-sec", "0",
+                "--current-conv-id", "c_w2_conv_888",
+                "--completed-title", "[已完成][Relay][t-p01]W2 任务",
+                "--next-title", "[进行中][Relay][t-p01]W3 任务",
+                "--base-contract", str(base_contract),
+                "--next-spec", str(next_spec),
+                "--state-file", str(state_file),
+                "--allow-dirty",
+            ]
+        )
+        rc, res = q.cmd_relay(ns)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(len(res["delete_job_ids"]), 1)
+        del_job = q.read_json(q.job_file(self.root, "pending", res["delete_job_ids"][0]))
+        self.assertEqual(del_job["conversation_id"], "c_w1_conv_999")
+
+        cache_base = Path(self.tmp.name) / "GeminiCacheDel"
+        user0 = cache_base / "user0"
+        user0.mkdir(parents=True)
+        conn = sqlite3.connect(str(user0 / "ChatInfo2.store"))
+        conn.execute("CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT)")
+        conn.execute("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('u-other', 'c_other_conv')")
+        conn.commit()
+        conn.close()
+
+        scroll_calls = []
+
+        def fake_cua(tool, payload, timeout_s=10.0):
+            if tool == "start_session":
+                return True, {"session": "s-del"}, ""
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 100, "pid": 42, "is_on_screen": True}]}, ""
+            return True, {}, ""
+
+        def fake_read(pid, win_id, session, **kwargs):
+            return True, [{"role": "AXRow", "identifier": "sidebar.conversation.c_other_conv", "label": "Other", "element_token": "s1:1"}], ""
+
+        with mock.patch.dict(os.environ, {"GEMINI_CACHE_BASE": str(cache_base)}), \
+             mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_resolve_gemini_windows", return_value=(42, [{"window_id": 100, "pid": 42, "is_on_screen": True}], "")), \
+             mock.patch.object(q, "_pick_verified_gemini_window", return_value={"window_id": 100, "pid": 42, "is_on_screen": True}), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q, "_scroll_sidebar_cua", side_effect=lambda *a, **kw: scroll_calls.append(1) or True):
+            rc_del, out_del = q.cua_delete_executor(del_job, q.Options(use_guard=False))
+
+        self.assertEqual(rc_del, 0, out_del)
+        parsed = json.loads(out_del)
+        self.assertEqual(parsed["status"], "deleted")
+        self.assertEqual(parsed["deleted_count"], 0)
+        self.assertTrue(parsed.get("idempotent"))
+        self.assertEqual(len(scroll_calls), 0)
+
+    def test_relay_state_file_read_and_write_inside_queue_lock(self) -> None:
+        import contextlib
+
+        work_dir = Path(self.tmp.name) / "relay_lock_repo"
+        work_dir.mkdir()
+        base_contract = Path(self.tmp.name) / "base_contract_lock.md"
+        base_contract.write_text("base contract lock", encoding="utf-8")
+        next_spec = Path(self.tmp.name) / "next_spec_lock.md"
+        next_spec.write_text("## Wave Next Spec Lock\n" + ("Verify relay_state.json read and write occur inside queue_lock. " * 3), encoding="utf-8")
+        state_file = Path(self.tmp.name) / "relay_lock_state.json"
+
+        lock_events: list[tuple[str, bool]] = []
+        in_lock = {"active": False}
+        orig_queue_lock = q.queue_lock
+        orig_read_json = q.read_json
+        orig_write_atomic = q.write_json_atomic
+
+        @contextlib.contextmanager
+        def tracked_lock(root_p):
+            with orig_queue_lock(root_p):
+                in_lock["active"] = True
+                try:
+                    yield
+                finally:
+                    in_lock["active"] = False
+
+        def tracked_read(path):
+            if Path(path).name == state_file.name:
+                lock_events.append(("read", in_lock["active"]))
+            return orig_read_json(path)
+
+        def tracked_write(path, data):
+            if Path(path).name == state_file.name:
+                lock_events.append(("write", in_lock["active"]))
+            return orig_write_atomic(path, data)
+
+        parser = q.build_parser()
+        ns = parser.parse_args(
+            [
+                "relay",
+                "--track", "t-p02",
+                "--wave", "1",
+                "--keep-history", "2",
+                "--dir", str(work_dir),
+                "--branch", "main",
+                "--owner", "tester",
+                "--priority", "50",
+                "--delay-sec", "0",
+                "--current-conv-id", "c_lock_1",
+                "--completed-title", "[已完成][Relay][t-p02]W1",
+                "--next-title", "[进行中][Relay][t-p02]W2",
+                "--base-contract", str(base_contract),
+                "--next-spec", str(next_spec),
+                "--state-file", str(state_file),
+                "--allow-dirty",
+            ]
+        )
+        with mock.patch.object(q, "queue_lock", side_effect=tracked_lock), \
+             mock.patch.object(q, "read_json", side_effect=tracked_read), \
+             mock.patch.object(q, "write_json_atomic", side_effect=tracked_write):
+            rc, res = q.cmd_relay(ns)
+
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(lock_events, [("read", True), ("write", True)])
+
+    def test_perform_sidebar_row_rename_cua_25204_verifies_axmenu(self) -> None:
+        target_row = {
+            "role": "AXRow",
+            "identifier": "sidebar.conversation.c_25204",
+            "label": "旧标题",
+            "element_token": "s1:10",
+        }
+        target_title = "[进行中][Demo]25204校验"
+
+        cua_tools_a: list[str] = []
+
+        def fake_cua_a(tool, payload, timeout_s=10.0):
+            cua_tools_a.append(tool)
+            if tool in ("click", "right_click", "perform_action"):
+                return False, {}, "error -25204 kAXErrorCannotComplete"
+            return True, {}, ""
+
+        def fake_read_a(pid, win_id, session, **kwargs):
+            return True, [], ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_a), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_a), \
+             mock.patch.object(q.time, "sleep", return_value=None):
+            ok_a, detail_a, _ = q._perform_sidebar_row_rename_cua(42, 100, target_row, target_title, "s-a")
+
+        self.assertFalse(ok_a)
+        self.assertIn("right_click failed", detail_a)
+        self.assertNotIn("list_windows", cua_tools_a)
+
+        def fake_cua_b(tool, payload, timeout_s=10.0):
+            if tool == "click" and payload.get("button") == "right":
+                return False, {}, "error -25204"
+            return True, {}, ""
+
+        read_queries_b: list[str] = []
+
+        def fake_read_b(pid, win_id, session, **kwargs):
+            qstr = kwargs.get("query") or ""
+            read_queries_b.append(qstr)
+            if "AXMenu" in qstr:
+                return True, [{"role": "AXMenuItem", "label": "Rename", "element_token": "s2:7"}], ""
+            if kwargs.get("max_depth") == 6:
+                return True, [
+                    {"role": "AXTextField", "identifier": "rename_field", "label": "", "element_token": "s3:8"},
+                    {"role": "AXButton", "identifier": "action-button-1", "label": "Rename", "enabled": True, "element_token": "s3:9"},
+                ], ""
+            if "sidebar.conversation.c_25204" in qstr:
+                return True, [{"role": "AXRow", "identifier": "sidebar.conversation.c_25204", "label": target_title, "selected": True, "element_token": "s4:10"}], ""
+            return True, [], ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_b), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_b), \
+             mock.patch.object(q.time, "sleep", return_value=None):
+            ok_b, detail_b, _ = q._perform_sidebar_row_rename_cua(42, 100, target_row, target_title, "s-b")
+
+        self.assertTrue(ok_b, detail_b)
+        self.assertEqual(sum(1 for rq in read_queries_b if "AXMenu" in rq), 1)
+
+    def test_drain_triggers_auto_reconcile_before_max_open_blocks(self) -> None:
+        import sqlite3
+
+        cache_base = Path(self.tmp.name) / "GeminiCacheDrain"
+        user0 = cache_base / "user0"
+        logs_dir = Path(self.tmp.name) / "GeminiLogsDrain"
+        user0.mkdir(parents=True)
+        logs_dir.mkdir(parents=True)
+        conn = sqlite3.connect(str(user0 / "ChatInfo2.store"))
+        conn.execute("CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZLASTUPDATEDTIME REAL)")
+        conn.execute("CREATE TABLE ZCHATMESSAGESTOREDMODEL (ZCHATUUID TEXT, ZMESSAGEINDEX INTEGER, ZISUSERTURN INTEGER, ZCREATEDTIME REAL, ZBYTESIZE INTEGER, ZHASTASKARTIFACTS INTEGER)")
+        now_ts = time.time()
+        conn.execute("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('u-live', 'c_slot_live', ?)", (now_ts - 2.0,))
+        conn.execute("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('u-live', 1, 1, ?, 80, 0)", (now_ts - 2.0,))
+        conn.commit()
+        conn.close()
+
+        q.tracker.register_task_entry(conversation_id="c_slot_live", title="[进行中][Demo]活跃槽位")
+        q.tracker.register_task_entry(conversation_id="c_slot_zombie", title="[进行中][Demo]僵尸槽位")
+
+        repo = Path(self.tmp.name) / "drain_repo"
+        repo.mkdir()
+        rc_add, _ = q.cmd_add(add_args(dir=str(repo), title="[进行中][Demo]等待槽位"))
+        self.assertEqual(rc_add, 0)
+
+        def ok_exec(job, prompt_path, opts):
+            return 0, json.dumps({"status": "dispatched", "conversation_id": "c_new_slot", "title": job["title"]})
+
+        with mock.patch.dict(os.environ, {"GEMINI_CACHE_BASE": str(cache_base), "GEMINI_DIAG_LOGS_DIR": str(logs_dir)}), \
+             mock.patch.object(q, "probe_gemini_running", return_value=True), \
+             mock.patch.object(q, "probe_screen_locked", return_value=False), \
+             mock.patch.object(q, "probe_quota_available", return_value={"available": True, "source": "test"}), \
+             mock.patch.object(q, "probe_idle_seconds", return_value=999.0):
+            summary = q.drain(q.Options(max_open=2, min_idle=0.0, use_guard=False, executor=ok_exec, ignore_runtime_config=True))
+
+        self.assertEqual(len(summary["reconciled"]), 1)
+        self.assertEqual(summary["reconciled"][0]["conversation_id"], "c_slot_zombie")
+        self.assertEqual(len(summary["processed"]), 1)
+        self.assertEqual(summary["processed"][0]["outcome"], "dispatched")
+
+    def test_rename_scroll_loop_early_stops_on_unchanged_boundary(self) -> None:
+        rc_ren, ren = q.cmd_rename(rename_args(conversation_id="c_missing_target", title="[已完成][Demo]不存在"))
+        self.assertEqual(rc_ren, 0, ren)
+        job = q.read_json(q.job_file(self.root, "pending", ren["id"]))
+        scroll_dirs: list[str] = []
+        static_rows = [
+            {"role": "AXRow", "identifier": "sidebar.conversation.c_top", "label": "Top", "element_token": "s1:1"},
+            {"role": "AXRow", "identifier": "sidebar.conversation.c_bot", "label": "Bot", "element_token": "s1:2"},
+        ]
+
+        def fake_cua(tool, payload, timeout_s=10.0):
+            if tool == "start_session":
+                return True, {"session": "s-ren"}, ""
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 100, "pid": 42, "is_on_screen": True}]}, ""
+            return True, {}, ""
+
+        def fake_read(pid, win_id, session, **kwargs):
+            qstr = kwargs.get("query") or ""
+            if qstr == "sidebar.conversation.":
+                return True, static_rows, ""
+            return True, [], ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_resolve_gemini_windows", return_value=(42, [{"window_id": 100, "pid": 42, "is_on_screen": True}], "")), \
+             mock.patch.object(q, "_pick_verified_gemini_window", return_value={"window_id": 100, "pid": 42, "is_on_screen": True}), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q, "_scroll_sidebar_cua", side_effect=lambda *a, **kw: scroll_dirs.append(kw["direction"]) or True), \
+             mock.patch.object(q.time, "sleep", return_value=None):
+            rc, out = q.cua_rename_executor(job, q.Options(use_guard=False))
+
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(scroll_dirs, ["down", "down", "up", "up"])
+
+
 if __name__ == "__main__":
     unittest.main()

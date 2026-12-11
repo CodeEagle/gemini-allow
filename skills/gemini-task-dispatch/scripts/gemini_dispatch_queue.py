@@ -1973,6 +1973,23 @@ def open_task_worktrees() -> tuple[int, set[str]]:
     return count, dirs
 
 
+def _reconcile_tracker_slots() -> dict[str, Any]:
+    """Run zero-UI --auto-reconcile patrol to reclaim zombie tracker slots before max_open blocks dispatch."""
+    if tracker is None:
+        return {}
+    with contextlib.suppress(Exception), _with_tracker_state_dir():
+        _, res = tracker.cmd_patrol(
+            argparse.Namespace(
+                fixture=None,
+                no_ui=True,
+                auto_reconcile=True,
+                stale_sec=float(getattr(tracker, "DEFAULT_STALE_RECONCILE_SEC", 14400.0)),
+            )
+        )
+        return res if isinstance(res, dict) else {}
+    return {}
+
+
 # --------------------------------------------------------------------------- gates & eligibility
 
 
@@ -2757,18 +2774,20 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     # Step 4: Circuit breaker (PAUSE file & --max-wave)
     pause_reason = _detect_relay_pause_reason(state_file, directory, wave, max_wave)
-    prev_state = read_json(state_file) or {}
-    raw_hist = prev_state.get("completed_history")
-    completed_history: list[dict[str, Any]] = [
-        dict(item) for item in (raw_hist if isinstance(raw_hist, list) else []) if isinstance(item, dict)
-    ]
 
     now = time.time()
     reserved_ids: set[str] = set()
     delete_job_ids: list[str] = []
     next_job_id = ""
+    attached_dirs: list[str] = []
 
     with queue_lock(root):
+        prev_state = read_json(state_file) or {}
+        raw_hist = prev_state.get("completed_history")
+        completed_history: list[dict[str, Any]] = [
+            dict(item) for item in (raw_hist if isinstance(raw_hist, list) else []) if isinstance(item, dict)
+        ]
+
         for st_name in STATES:
             for existing_j in list_jobs(root, st_name):
                 reserved_ids.add(str(existing_j["id"]))
@@ -2878,7 +2897,7 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "priority": DEFAULT_DELETE_PRIORITY,
                 "urgent": False,
                 "title": f"delete:{old_title}",
-                "conversation_id": "",
+                "conversation_id": str(old_item.get("conv_id") or "").strip(),
                 "match_title": old_title,
                 "prefix": "",
                 "prefixes": [],
@@ -2931,26 +2950,26 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         add_history(next_job, "added", f"relay {track} W{wave}->W{wave + 1}")
         write_json_atomic(job_file(root, "pending", next_job_id), next_job)
 
-    attached_dirs = _required_folders(next_job)
-    state_file.parent.mkdir(parents=True, exist_ok=True)
-    active_state: dict[str, Any] = {
-        "track": track,
-        "wave": wave,
-        "next_wave": wave + 1,
-        "paused": False,
-        "paused_after_wave": None,
-        "rename_job_id": rename_job_id,
-        "delete_job_ids": delete_job_ids,
-        "next_job_id": next_job_id,
-        "completed_title": completed_title,
-        "next_title": next_title,
-        "dir": directory,
-        "branch": branch,
-        "closed_tracker_ids": closed_tracker_ids,
-        "completed_history": completed_history,
-        "updated_at": now,
-    }
-    write_json_atomic(state_file, active_state)
+        attached_dirs = _required_folders(next_job)
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        active_state: dict[str, Any] = {
+            "track": track,
+            "wave": wave,
+            "next_wave": wave + 1,
+            "paused": False,
+            "paused_after_wave": None,
+            "rename_job_id": rename_job_id,
+            "delete_job_ids": delete_job_ids,
+            "next_job_id": next_job_id,
+            "completed_title": completed_title,
+            "next_title": next_title,
+            "dir": directory,
+            "branch": branch,
+            "closed_tracker_ids": closed_tracker_ids,
+            "completed_history": completed_history,
+            "updated_at": now,
+        }
+        write_json_atomic(state_file, active_state)
     log(
         f"QUEUE relay {track} W{wave}->W{wave + 1} closed={closed_tracker_ids} "
         f"rename={rename_job_id} delete={delete_job_ids} next={next_job_id}"
@@ -5980,6 +5999,109 @@ def _resolve_sidebar_conv_ids_from_db(conv_id: str) -> list[str]:
     return out
 
 
+def _conversation_exists_in_local_db(conv_id: str) -> Optional[bool]:
+    """Check local ChatInfo2.store to confirm whether a conversation still exists.
+
+    Returns True if found, False if at least one accessible DB was checked and it is absent,
+    or None if no local DB is accessible.
+    """
+    clean = (conv_id or "").strip()
+    if clean.startswith("sidebar.conversation."):
+        clean = clean.replace("sidebar.conversation.", "", 1)
+    if not clean:
+        return None
+    raw_hex = clean[2:] if clean.startswith("c_") else clean
+    c_prefixed = f"c_{raw_hex}"
+
+    env_base = os.environ.get("GEMINI_CACHE_BASE", "").strip()
+    caches_root = Path(env_base).expanduser() if env_base else (Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS")
+    if not caches_root.is_dir():
+        return None
+
+    stores: list[Path] = []
+    with contextlib.suppress(Exception):
+        stores = sorted(caches_root.glob("**/ChatInfo2.store"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not stores:
+        return None
+
+    db_checked = 0
+    for db_path in stores[:4]:
+        with contextlib.suppress(Exception):
+            uri = f"file:{db_path}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=0.4)
+            try:
+                cur = conn.cursor()
+                tables = [
+                    r[0]
+                    for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    if isinstance(r[0], str) and r[0].upper().startswith("Z")
+                ]
+                db_checked += 1
+                for tbl in tables:
+                    cols = [
+                        str(c[1])
+                        for c in cur.execute(f"PRAGMA table_info({tbl})").fetchall()
+                        if len(c) > 1 and isinstance(c[1], str)
+                    ]
+                    id_cols = [
+                        c
+                        for c in cols
+                        if any(k in c.upper() for k in ("ROBIN", "UUID", "CONV", "CHATID", "IDENTIFIER"))
+                    ]
+                    if not id_cols:
+                        continue
+                    where_expr = " OR ".join(f"{c} IN (?, ?, ?)" for c in id_cols)
+                    params: list[str] = []
+                    for _ in id_cols:
+                        params.extend([clean, raw_hex, c_prefixed])
+                    if cur.execute(f"SELECT 1 FROM {tbl} WHERE {where_expr} LIMIT 1", params).fetchone() is not None:
+                        return True
+            finally:
+                conn.close()
+    return False if db_checked > 0 else None
+
+
+def _sidebar_boundary_signature(els: list[dict[str, Any]]) -> tuple[str, str]:
+    """Return (first_ident, last_ident) of visible sidebar.conversation.* rows."""
+    ids = [_el_ident(e) for e in els if _el_ident(e).startswith("sidebar.conversation.")]
+    return (ids[0], ids[-1]) if ids else ("", "")
+
+
+def _verify_ax_menu_open(
+    pid: int,
+    win_id: int,
+    session: str,
+    menu_query: str,
+    item_re: re.Pattern[str],
+    *,
+    exclude_sidebar: bool = False,
+) -> tuple[bool, list[dict[str, Any]], str, Optional[dict[str, Any]]]:
+    """Verify whether an AXMenu / target menu item actually popped up after right_click."""
+    ok_m, menu_els, menu_md = _read_elements(
+        pid, win_id, session, query=menu_query, max_elements=200, timeout_ms=1200, max_depth=10
+    )
+    if not ok_m:
+        return False, [], "", None
+    matched = next(
+        (
+            e
+            for e in menu_els
+            if (not exclude_sidebar or not _is_sidebar_el(e))
+            and item_re.match(_el_label(e).strip())
+            and e.get("element_token")
+        ),
+        None,
+    )
+    has_menu_role = any(
+        (not exclude_sidebar or not _is_sidebar_el(e))
+        and _el_role(e) in ("AXMenu", "AXMenuItem")
+        for e in menu_els
+    )
+    if matched is not None or has_menu_role or "AXMenu" in (menu_md or ""):
+        return True, menu_els, menu_md, matched
+    return False, menu_els, menu_md, None
+
+
 def _is_eligible_new_conv_row(
     el: dict[str, Any],
     before_convs: set[str],
@@ -6105,7 +6227,20 @@ def _perform_sidebar_row_rename_cua(
     if not tok:
         return False, "target_row missing element_token", ""
 
+    prefetched_menu: Optional[tuple[list[dict[str, Any]], str, Optional[dict[str, Any]]]] = None
+
+    def _refresh_row_token(fallback_tok: str) -> str:
+        if not found_ident:
+            return fallback_tok
+        ok_ref, ref_els, _ = _read_elements(pid, win_id, session, query=found_ident, max_elements=50)
+        if ok_ref and ref_els:
+            hit_ref = next((e for e in ref_els if _el_ident(e) == found_ident and e.get("element_token")), None)
+            if hit_ref:
+                return str(hit_ref["element_token"])
+        return fallback_tok
+
     def _try_right_click(cur_tok: str) -> tuple[bool, dict[str, Any], str]:
+        nonlocal prefetched_menu
         attempts = [
             ("click", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": cur_tok, "button": "right", "session": session}),
             ("right_click", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": cur_tok, "session": session}),
@@ -6114,8 +6249,33 @@ def _perform_sidebar_row_rename_cua(
         for rc_tool, rc_payload in attempts:
             ok_r, r_data, r_err = cua_call(rc_tool, rc_payload, timeout_s=8.0)
             rc_trace.append({"tool": rc_tool, "keys": sorted(rc_payload.keys()), "ok": ok_r, "err": r_err[:120]})
-            if ok_r or "-25204" in r_err:
+            if ok_r:
                 return True, r_data, r_err
+            if "-25204" in r_err:
+                time.sleep(0.12)
+                m_open, m_els, m_md, m_hit = _verify_ax_menu_open(
+                    pid, win_id, session, "Rename|重命名|AXMenu|AXMenuItem", RENAME_ITEM_RE
+                )
+                if m_open:
+                    prefetched_menu = (m_els, m_md, m_hit)
+                    return True, r_data, r_err
+                ref_tok = _refresh_row_token(cur_tok)
+                for retry_tool, retry_payload in (
+                    ("perform_action", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": ref_tok, "action": "AXShowMenu", "session": session}),
+                    ("right_click", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": ref_tok, "session": session}),
+                ):
+                    ok_rt, rt_data, rt_err = cua_call(retry_tool, retry_payload, timeout_s=8.0)
+                    rc_trace.append({"tool": f"{retry_tool}_retry", "keys": sorted(retry_payload.keys()), "ok": ok_rt, "err": rt_err[:120]})
+                    if ok_rt:
+                        return True, rt_data, rt_err
+                    if "-25204" in rt_err:
+                        time.sleep(0.12)
+                        m_open2, m_els2, m_md2, m_hit2 = _verify_ax_menu_open(
+                            pid, win_id, session, "Rename|重命名|AXMenu|AXMenuItem", RENAME_ITEM_RE
+                        )
+                        if m_open2:
+                            prefetched_menu = (m_els2, m_md2, m_hit2)
+                            return True, rt_data, rt_err
         return False, r_data, r_err
 
     def _has_off_viewport_or_stale(trace_items: list[dict[str, Any]]) -> bool:
@@ -6148,13 +6308,7 @@ def _perform_sidebar_row_rename_cua(
                     sb_els=sb_s_els if ok_sb_s else [],
                 )
                 time.sleep(0.2)
-                refreshed_tok = ""
-                if found_ident:
-                    ok_ref, ref_els, _ = _read_elements(pid, win_id, session, query=found_ident, max_elements=50)
-                    if ok_ref and ref_els:
-                        hit_ref = next((e for e in ref_els if _el_ident(e) == found_ident and e.get("element_token")), None)
-                        if hit_ref:
-                            refreshed_tok = str(hit_ref["element_token"])
+                refreshed_tok = _refresh_row_token("")
                 if refreshed_tok:
                     tok = refreshed_tok
                     prev_len = len(rc_trace)
@@ -6174,13 +6328,16 @@ def _perform_sidebar_row_rename_cua(
                 )
         return False, f"right_click failed: {err_rc} (trace={json.dumps(rc_trace, ensure_ascii=False)[:220]})", ""
 
-    time.sleep(0.2)
     rename_menu_wid = win_id
-    _, menu_els, menu_md = _read_elements(pid, win_id, session, query="Rename|重命名|AXMenu|AXMenuItem", max_elements=200, timeout_ms=1200, max_depth=10)
-    rename_item = next(
-        (e for e in menu_els if RENAME_ITEM_RE.match(_el_label(e)) and e.get("element_token")),
-        None,
-    )
+    if prefetched_menu is not None:
+        menu_els, menu_md, rename_item = prefetched_menu
+    else:
+        time.sleep(0.2)
+        _, menu_els, menu_md = _read_elements(pid, win_id, session, query="Rename|重命名|AXMenu|AXMenuItem", max_elements=200, timeout_ms=1200, max_depth=10)
+        rename_item = next(
+            (e for e in menu_els if RENAME_ITEM_RE.match(_el_label(e)) and e.get("element_token")),
+            None,
+        )
     since_md = ""
     if not rename_item:
         _, since_els, since_md = _read_elements(pid, win_id, session, max_elements=250, timeout_ms=1000, since="latest")
@@ -6465,6 +6622,8 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
                 target_row = _match_any_cand(direct_els)
         if target_row is None:
             for direction, steps, amount in (("down", 14, 10), ("up", 8, 15)):
+                prev_sig = _sidebar_boundary_signature(sb_els)
+                unchanged_steps = 0
                 for _ in range(steps):
                     _scroll_sidebar_cua(
                         pid,
@@ -6476,23 +6635,32 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
                         win_geom=win_geom,
                     )
                     time.sleep(0.22)
-                    for cid in cand_conv_ids:
-                        if not cid:
-                            continue
-                        w_id = f"sidebar.conversation.{cid}" if not cid.startswith("sidebar.conversation.") else cid
-                        ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=w_id, max_elements=100)
-                        if ok_d and direct_els:
-                            target_row = _find_sidebar_target_row(direct_els, cid, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
-                            if target_row is not None:
-                                break
-                    if target_row is not None:
-                        break
                     ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
-                    if not ok_sb:
-                        continue
-                    target_row = _match_any_cand(sb_els)
-                    if target_row is not None:
-                        break
+                    if ok_sb:
+                        target_row = _match_any_cand(sb_els)
+                        if target_row is not None:
+                            break
+                    if not ok_sb or len(sb_els) >= 500:
+                        for cid in cand_conv_ids:
+                            if not cid:
+                                continue
+                            w_id = f"sidebar.conversation.{cid}" if not cid.startswith("sidebar.conversation.") else cid
+                            ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=w_id, max_elements=100)
+                            if ok_d and direct_els:
+                                target_row = _find_sidebar_target_row(direct_els, cid, match_title, target_title, allow_mgmt_rename=allow_mgmt_rename)
+                                if target_row is not None:
+                                    break
+                        if target_row is not None:
+                            break
+                    if ok_sb:
+                        cur_sig = _sidebar_boundary_signature(sb_els)
+                        if cur_sig != ("", "") and cur_sig == prev_sig:
+                            unchanged_steps += 1
+                            if unchanged_steps >= 2:
+                                break
+                        else:
+                            unchanged_steps = 0
+                        prev_sig = cur_sig
                 if target_row is not None:
                     break
 
@@ -6803,8 +6971,37 @@ def _perform_sidebar_row_delete_cua(
         for rc_tool, rc_payload in attempts:
             ok_r, r_data, r_err = cua_call(rc_tool, rc_payload, timeout_s=8.0)
             rc_trace.append({"tool": rc_tool, "keys": sorted(rc_payload.keys()), "ok": ok_r, "err": r_err[:120]})
-            if ok_r or "-25204" in r_err:
+            if ok_r:
                 return True, r_data, r_err
+            if "-25204" in r_err:
+                time.sleep(0.12)
+                m_open, _, _, _ = _verify_ax_menu_open(
+                    pid, win_id, session, "Delete|删除|AXMenu|AXMenuItem", DELETE_ITEM_RE, exclude_sidebar=True
+                )
+                if m_open:
+                    return True, r_data, r_err
+                ref_tok = cur_tok
+                if found_ident:
+                    ok_ref, ref_els, _ = _read_elements(pid, win_id, session, query=found_ident, max_elements=50)
+                    if ok_ref and ref_els:
+                        hit_ref = next((e for e in ref_els if _el_ident(e) == found_ident and e.get("element_token")), None)
+                        if hit_ref:
+                            ref_tok = str(hit_ref["element_token"])
+                for retry_tool, retry_payload in (
+                    ("perform_action", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": ref_tok, "action": "AXShowMenu", "session": session}),
+                    ("right_click", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": ref_tok, "session": session}),
+                ):
+                    ok_rt, rt_data, rt_err = cua_call(retry_tool, retry_payload, timeout_s=8.0)
+                    rc_trace.append({"tool": f"{retry_tool}_retry", "keys": sorted(retry_payload.keys()), "ok": ok_rt, "err": rt_err[:120]})
+                    if ok_rt:
+                        return True, rt_data, rt_err
+                    if "-25204" in rt_err:
+                        time.sleep(0.12)
+                        m_open2, _, _, _ = _verify_ax_menu_open(
+                            pid, win_id, session, "Delete|删除|AXMenu|AXMenuItem", DELETE_ITEM_RE, exclude_sidebar=True
+                        )
+                        if m_open2:
+                            return True, rt_data, rt_err
         return False, r_data, r_err
 
     def _has_off_viewport_or_stale(trace_items: list[dict[str, Any]]) -> bool:
@@ -7437,32 +7634,69 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
             ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=re.escape(match_title[:40]), max_elements=100)
             if ok_d and direct_els:
                 target_row = _find_sidebar_delete_single_row(direct_els, cand_conv_ids, match_title)
+        if target_row is None and conv_id and _conversation_exists_in_local_db(conv_id) is False:
+            return 0, json.dumps(
+                {
+                    "status": "deleted",
+                    "conversation_id": conv_id,
+                    "title": match_title,
+                    "deleted_count": 0,
+                    "deleted": [],
+                    "idempotent": True,
+                    "detail": f"conversation {conv_id!r} absent from local ChatInfo2.store; idempotently converged",
+                },
+                ensure_ascii=False,
+            )
         if target_row is None:
             for direction, steps, amount in (("down", 14, 10), ("up", 8, 15)):
+                prev_sig = _sidebar_boundary_signature(sb_els)
+                unchanged_steps = 0
                 for _ in range(steps):
                     _scroll_sidebar_cua(
                         pid, win_id, session, direction=direction, amount=amount, sb_els=sb_els, win_geom=win_geom
                     )
                     time.sleep(0.22)
-                    for cid in cand_conv_ids:
-                        w_id = f"sidebar.conversation.{cid}" if not cid.startswith("sidebar.conversation.") else cid
-                        ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=w_id, max_elements=100)
-                        if ok_d and direct_els:
-                            target_row = _find_sidebar_delete_single_row(direct_els, [cid], match_title)
-                            if target_row is not None:
-                                break
-                    if target_row is not None:
-                        break
                     ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
-                    if not ok_sb:
-                        continue
-                    target_row = _find_sidebar_delete_single_row(sb_els, cand_conv_ids, match_title)
-                    if target_row is not None:
-                        break
+                    if ok_sb:
+                        target_row = _find_sidebar_delete_single_row(sb_els, cand_conv_ids, match_title)
+                        if target_row is not None:
+                            break
+                    if not ok_sb or len(sb_els) >= 500:
+                        for cid in cand_conv_ids:
+                            w_id = f"sidebar.conversation.{cid}" if not cid.startswith("sidebar.conversation.") else cid
+                            ok_d, direct_els, _ = _read_elements(pid, win_id, session, query=w_id, max_elements=100)
+                            if ok_d and direct_els:
+                                target_row = _find_sidebar_delete_single_row(direct_els, [cid], match_title)
+                                if target_row is not None:
+                                    break
+                        if target_row is not None:
+                            break
+                    if ok_sb:
+                        cur_sig = _sidebar_boundary_signature(sb_els)
+                        if cur_sig != ("", "") and cur_sig == prev_sig:
+                            unchanged_steps += 1
+                            if unchanged_steps >= 2:
+                                break
+                        else:
+                            unchanged_steps = 0
+                        prev_sig = cur_sig
                 if target_row is not None:
                     break
 
         if target_row is None:
+            if conv_id and _conversation_exists_in_local_db(conv_id) is False:
+                return 0, json.dumps(
+                    {
+                        "status": "deleted",
+                        "conversation_id": conv_id,
+                        "title": match_title,
+                        "deleted_count": 0,
+                        "deleted": [],
+                        "idempotent": True,
+                        "detail": f"conversation {conv_id!r} absent from local ChatInfo2.store; idempotently converged",
+                    },
+                    ensure_ascii=False,
+                )
             return 1, json.dumps(
                 {"status": "failed", "detail": f"sidebar conversation not found for delete target={conv_id or match_title!r}"},
                 ensure_ascii=False,
@@ -7780,8 +8014,10 @@ def drain(opts: Options) -> dict[str, Any]:
         "max_open_source": max_open_src,
         "processed": [],
         "recovered": [],
+        "reconciled": [],
         "blocked_by": [],
     }
+    reconciled_attempted = False
     with worker_lock(root) as acquired:
         if not acquired:
             summary["skipped"] = "worker_busy"
@@ -7791,6 +8027,16 @@ def drain(opts: Options) -> dict[str, Any]:
             if not list_jobs(root, "pending"):
                 break
             gates = evaluate_global_gates(opts)
+            if not reconciled_attempted and any(
+                b.startswith("open_cap(") for b in (gates.get("dispatch_blocked_by") or [])
+            ):
+                reconciled_attempted = True
+                rec_res = _reconcile_tracker_slots()
+                freed = rec_res.get("reconciled_tasks") or []
+                if freed:
+                    summary["reconciled"].extend(freed)
+                    log(f"QUEUE auto-reconcile freed={len(freed)} ids={[r.get('id') for r in freed]}")
+                    gates = evaluate_global_gates(opts)
             summary["max_open"] = int(gates.get("details", {}).get("max_open", eff_max_open))
             summary["max_open_source"] = str(gates.get("details", {}).get("max_open_source", max_open_src))
             hard_blocked = gates.get("hard_blocked_by") or []
