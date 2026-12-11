@@ -3619,5 +3619,150 @@ class NSOpenPanelTruncationAndSecondaryWindowTests(unittest.TestCase):
                 self.assertEqual(out_defer["outcome"], "deferred_user_draft")
 
 
+
+class IgnoreQuotaAndHydrogenTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "state"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "GEMINI_DISPATCH_STATE_DIR": str(self.state_dir),
+                "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        os.environ.pop("GEMINI_IGNORE_QUOTA", None)
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def test_config_ignore_quota_toggle_and_quota_gate_bypass(self) -> None:
+        # Mark quota exhausted first
+        q.tracker.mark_quota_exhausted(reason="over quota / modes disabled")
+        self.assertFalse(q.probe_quota_available()["available"])
+
+        # Enable ignore_quota via cmd_config
+        rc, res = q.cmd_config(
+            argparse.Namespace(
+                max_open=None,
+                clear_max_open=False,
+                ignore_quota="on",
+                clear_ignore_quota=False,
+                show=False,
+            )
+        )
+        self.assertEqual(rc, 0)
+        self.assertTrue(res["effective_ignore_quota"])
+        self.assertEqual(res["ignore_quota_source"], "queue_config")
+        q_avail = q.probe_quota_available()
+        self.assertTrue(q_avail["available"])
+        self.assertTrue(q_avail.get("ignored"))
+
+        # Toggle off -> enforces quota again when re-marked
+        rc2, res2 = q.cmd_config(
+            argparse.Namespace(
+                max_open=None,
+                clear_max_open=False,
+                ignore_quota="toggle",
+                clear_ignore_quota=False,
+                show=False,
+            )
+        )
+        self.assertEqual(rc2, 0)
+        self.assertFalse(res2["effective_ignore_quota"])
+        q.tracker.mark_quota_exhausted(reason="over quota / modes disabled")
+        self.assertFalse(q.probe_quota_available()["available"])
+
+    def test_ensure_hydrogen_model_cua_switches_from_carbon_via_layer101_popup(self) -> None:
+        clicks: list[tuple[int, str]] = []
+        state = {"model": "Carbon, Choose model", "popup_open": False}
+
+        def fake_cua(tool, payload, timeout_s=10.0):
+            if tool == "click":
+                wid = int((payload.get("target") or {}).get("window_id") or 0)
+                tok = str(payload.get("element_token") or "")
+                clicks.append((wid, tok))
+                if tok == "tok_model_picker":
+                    state["popup_open"] = True
+                elif tok == "tok_hyd_item":
+                    state["popup_open"] = False
+                    state["model"] = "Hydrogen, Choose model"
+                return True, {"effect": "applied"}, ""
+            if tool == "list_windows":
+                wins = [{"window_id": 100, "pid": 55, "layer": 0, "is_on_screen": True}]
+                if state["popup_open"]:
+                    wins.append({"window_id": 901, "pid": 55, "layer": 101, "is_on_screen": True, "title": ""})
+                return True, {"windows": wins}, ""
+            return True, {}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=1000, since="", max_depth=None):
+            if wid == 901:
+                return True, [
+                    {"role": "AXMenuItem", "label": "Carbon", "element_token": "tok_carbon_item"},
+                    {"role": "AXMenuItem", "label": "Hydrogen", "element_token": "tok_hyd_item"},
+                ], "Carbon\nHydrogen"
+            return True, [
+                {"role": "AXButton", "label": state["model"], "element_token": "tok_model_picker"},
+            ], state["model"]
+
+        init_els = [{"role": "AXButton", "label": "Carbon, Choose model", "element_token": "tok_model_picker"}]
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua),              mock.patch.object(q, "_read_elements", side_effect=fake_read),              mock.patch.object(q.time, "sleep"):
+            ok, new_els, note = q._ensure_hydrogen_model_cua(55, 100, "s-hyd", init_els)
+
+        self.assertTrue(ok, note)
+        self.assertEqual(clicks, [(100, "tok_model_picker"), (901, "tok_hyd_item")])
+        self.assertIn("Hydrogen", new_els[0]["label"])
+
+    def test_failed_rename_dependency_does_not_deadlock_downstream_dispatch(self) -> None:
+        root = q.queue_root()
+        q.ensure_dirs(root)
+        failed_rn = {"version": 1, "kind": "rename", "id": "q_rn_failed", "title": "[已完成][Relay][X]W1"}
+        q.write_json_atomic(q.job_file(root, "failed", "q_rn_failed"), failed_rn)
+        work_dir = Path(self.tmp.name) / "wt"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        disp = {
+            "version": 1,
+            "kind": "dispatch",
+            "id": "q_disp_next",
+            "created_at": 1.0,
+            "priority": 20,
+            "title": "[进行中][Relay][X]W2",
+            "dir": str(work_dir),
+            "depends_on": ["q_rn_failed"],
+            "not_before": 0,
+        }
+        q.write_json_atomic(q.job_file(root, "pending", "q_disp_next"), disp)
+        ready, skipped = q.eligible_jobs(root, q.Options(min_idle=0), set(), allow_dispatch=True)
+        self.assertEqual([j["id"] for j in ready], ["q_disp_next"])
+        self.assertEqual(skipped, {})
+
+    def test_poll_spawned_window_skips_offscreen_or_empty_phantom_windows(self) -> None:
+        def fake_cua(tool, payload, timeout_s=10.0):
+            if tool == "invoke_menu":
+                return True, {}, ""
+            if tool == "list_windows":
+                return True, {
+                    "windows": [
+                        {"window_id": 100, "pid": 77, "title": "Gemini", "is_on_screen": True},
+                        {"window_id": 45246, "pid": 77, "title": "Gemini", "is_on_screen": False},
+                        {"window_id": 45248, "pid": 77, "title": "Gemini", "is_on_screen": True},
+                        {"window_id": 45249, "pid": 77, "title": "Gemini", "is_on_screen": True},
+                    ]
+                }, ""
+            return True, {}, ""
+
+        def fake_pick(pid, wins, session, *, require_gemini_ui=True):
+            w = wins[0]
+            return w if int(w["window_id"]) == 45249 else None
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua),              mock.patch.object(q, "_pick_verified_gemini_window", side_effect=fake_pick),              mock.patch.object(q.time, "sleep"):
+            wid = q._try_open_secondary_gemini_window(77, 100, {100}, "s-spawn", force=True)
+        self.assertEqual(wid, 45249)
+
+
 if __name__ == "__main__":
     unittest.main()

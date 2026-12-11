@@ -156,3 +156,11 @@ REMOTE_RESTART_MAX_MSG_LEN=60
 
 # 两次重启 Gemini.app 之间的全局最小冷却时间（秒，默认 60）。
 REMOTE_RESTART_COOLDOWN_SEC=60
+
+# 忽略限额继续自动允许与续命（Hydrogen 兜底开关，默认关闭 0）：
+# 部分账号即使 Pro / Task 额度耗尽（日志出现 over quota / modes disabled 或界面提示用量上限），
+# 在已有会话或 Hydrogen 模式下仍可继续执行命令并弹出「允许」按钮。
+# 开启后（设为 1，或运行 `gemini-allow quota ignore` / `gemini-dispatch-queue config --ignore-quota on`）：
+#   - gemini-allow 不再进入 LIMIT_PAUSE，继续原地点击「允许」、跨会话红旗跳转点「允许」、断连续命与 [Auto] 续命；
+#   - 仅忽略用量限额提示，遇到「需要重新登录」「你已让系统停止回答」等非限额硬停止依然正常拦截。
+IGNORE_QUOTA=0

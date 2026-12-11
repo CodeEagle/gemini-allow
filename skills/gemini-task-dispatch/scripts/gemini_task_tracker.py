@@ -160,6 +160,65 @@ def clear_quota_state(*, now: float | None = None) -> dict[str, Any]:
     return state
 
 
+
+
+def _resolve_real_user_home() -> Path:
+    import pwd
+    with contextlib.suppress(Exception):
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    return Path.home()
+
+
+def is_ignore_quota_enabled(state_dir: Path | None = None) -> tuple[bool, str]:
+    """Check whether IGNORE_QUOTA is active via env, queue-config.json, marker file, or ~/.gemini-allow.conf."""
+    raw_env = os.environ.get("GEMINI_IGNORE_QUOTA", "").strip().lower()
+    if raw_env in ("1", "true", "yes", "on"):
+        return True, "env"
+    if raw_env in ("0", "false", "no", "off"):
+        return False, "env"
+    sdir = state_dir or get_paths()["state_dir"]
+    qcfg_path = sdir / "queue-config.json"
+    if qcfg_path.exists():
+        with contextlib.suppress(OSError, ValueError, TypeError):
+            qcfg = json.loads(qcfg_path.read_text(encoding="utf-8"))
+            if isinstance(qcfg, dict) and isinstance(qcfg.get("ignore_quota"), bool):
+                return bool(qcfg["ignore_quota"]), "queue_config"
+    # In isolated unit tests (custom GEMINI_DISPATCH_STATE_DIR outside default state dirs), only check state_dir/env unless default state_dir or isolated HOME
+    home_candidates: list[Path] = [Path.home()]
+    default_state_dirs = {
+        (Path.home() / ".gemini" / "state").resolve(),
+        (Path.home() / ".local" / "state" / "gemini-dispatch").resolve(),
+        (_resolve_real_user_home() / ".local" / "state" / "gemini-dispatch").resolve(),
+    }
+    if sdir.resolve() in default_state_dirs and _resolve_real_user_home() not in home_candidates:
+        home_candidates.append(_resolve_real_user_home())
+    for h in home_candidates:
+        marker = h / ".gemini-allow.IGNORE_QUOTA"
+        if marker.exists():
+            with contextlib.suppress(OSError):
+                txt = marker.read_text(encoding="utf-8").strip().lower()
+                if txt in ("0", "false", "no", "off"):
+                    return False, "marker_file"
+            return True, "marker_file"
+    for h in home_candidates:
+        conf = h / ".gemini-allow.conf"
+        if conf.exists():
+            with contextlib.suppress(OSError):
+                val = None
+                for line in conf.read_text(encoding="utf-8").splitlines():
+                    s = line.strip()
+                    if not s or s.startswith("#") or "=" not in s:
+                        continue
+                    k, v = s.split("=", 1)
+                    if k.strip() == "IGNORE_QUOTA":
+                        val = v.split("#", 1)[0].strip().strip('"').strip("'").lower()
+                if val in ("1", "true", "yes", "on"):
+                    return True, "conf"
+                if val in ("0", "false", "no", "off"):
+                    return False, "conf"
+    return False, "default"
+
+
 def check_quota_availability(
     *,
     ledger_lookback_sec: float = DEFAULT_LEDGER_LOOKBACK_SEC,
@@ -167,6 +226,9 @@ def check_quota_availability(
 ) -> dict[str, Any]:
     """Check whether Gemini.app Task quota is believed available without touching UI."""
     paths = get_paths()
+    ign, ign_src = is_ignore_quota_enabled(paths["state_dir"])
+    if ign:
+        return {"ok": True, "action": "quota-check", "available": True, "ignored": True, "source": f"ignore_quota:{ign_src}"}
     ts = time.time() if now is None else now
     with ledger_lock(paths["lock_file"]):
         qstate = load_quota_state(paths["quota_file"])

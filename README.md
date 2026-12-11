@@ -176,3 +176,20 @@ HEARTBEAT_TICKS=25
 ## 开源协议
 
 本项目基于 [MIT 协议](LICENSE) 开源。
+
+## 忽略限额开关（Hydrogen 兜底模式）
+
+针对部分账号在 Pro / Task 额度耗尽后仍可使用 **Hydrogen** 继续运行并触发「允许」确认按钮的场景，提供双端互通热开关（`<= 1.5s` 热生效，无需重编译）：
+
+```bash
+# 开启忽略限额（继续自动点击「允许」、跨会话红旗跳转、断连续命，并在派发新对话时自动尝试切换至 Hydrogen）
+~/.local/bin/gemini-allow quota ignore
+# 或通过队列 CLI 同步切换
+~/.local/bin/gemini-dispatch-queue config --ignore-quota on
+
+# 查看当前状态 / 恢复默认限额暂停保护
+~/.local/bin/gemini-allow quota status
+~/.local/bin/gemini-allow quota enforce
+```
+
+也可在 `~/.gemini-allow.conf` 中设置 `IGNORE_QUOTA=1` 作为常驻默认值。开启后仅忽略用量限额提示，「需要重新登录」「你已让系统停止回答」等非限额硬停止依然正常拦截；P0 最高优先级的远程「重新上线 / 重新连接」在任何限额状态下均无条件响应。

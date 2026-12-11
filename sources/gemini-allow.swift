@@ -16,6 +16,7 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
     Usage:
       gemini-allow [options]
       gemini-allow auto <on|off|toggle|status>
+      gemini-allow quota <ignore|on|enforce|off|toggle|status>
       gemini-allow restart-gemini
 
     Options:
@@ -23,6 +24,10 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
       --resume-auto       Resume [Auto] auto-continue (removes ~/.gemini-allow.NOAUTO).
       --toggle-auto       Toggle [Auto] auto-continue hot switch and print the new status.
       --auto-status       Print current [Auto] auto-continue status (ON / PAUSED / DISABLED).
+      --ignore-quota      Ignore quota exhaustion and keep auto-clicking Allow / continuing (Hydrogen accounts).
+      --enforce-quota     Enforce normal quota pause behavior (default).
+      --toggle-ignore-quota Toggle ignore-quota hot switch and print the new status.
+      --quota-status      Print current ignore-quota status (IGNORE_QUOTA / ENFORCE_QUOTA).
       --restart-gemini    Gracefully quit and relaunch Gemini.app, then exit.
       --probe             Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
       --probe-chat <id>   Switch to sidebar conversation <id>, inspect latest rows and exit.
@@ -45,6 +50,8 @@ let targetBundleIds = ["com.google.GeminiMacOS", "com.google.GeminiMacOS.launche
 let home = ProcessInfo.processInfo.environment["HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? NSHomeDirectory()
 let stopPath = home + "/.gemini-allow.STOP"
 let autoStopPath = home + "/.gemini-allow.NOAUTO"
+let ignoreQuotaMarkerPath = home + "/.gemini-allow.IGNORE_QUOTA"
+let queueConfigPath = home + "/.local/state/gemini-dispatch/queue-config.json"
 let restartStatePath = home + "/.gemini-allow.restart-state.json"
 let dispatchStateDir = home + "/.local/state/gemini-dispatch"
 let dispatchQueueRunningDir = dispatchStateDir + "/dispatch-queue/running"
@@ -70,6 +77,7 @@ var sessionRetrySec = 60
 var switchWaitMs = 800
 var heartbeatTicks = 25
 var dedicatedWorkerWindowEnabled = true
+var ignoreQuotaConfigEnabled = false
 var autoContinueEnabled = true
 var autoContinueDiagWatchEnabled = true
 var autoContinueStructuralEnabled = true
@@ -169,6 +177,12 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             case "AUTO_CONTINUE_SWEEP_COOLDOWN_SEC": if let n = Int(val), n > 0 { autoContinueSweepCooldownSec = n }
             case "AUTO_CONTINUE_COOLDOWN_SEC": if let n = Int(val), n > 0 { autoContinueCooldownSec = n }
             case "AUTO_CONTINUE_MAX_RETRIES": if let n = Int(val), n > 0 { autoContinueMaxRetries = n }
+            case "IGNORE_QUOTA":
+                switch val.lowercased() {
+                    case "1", "true", "yes", "on": ignoreQuotaConfigEnabled = true
+                    case "0", "false", "no", "off": ignoreQuotaConfigEnabled = false
+                    default: break
+                }
             case "AUTO_RESUME_AFTER_LIMIT":
                 switch val.lowercased() {
                     case "1", "true", "yes": limitResumeEnabled = true
@@ -456,11 +470,20 @@ func normalizeSessionKey(_ raw: String) -> String {
         "，进行中", ", 进行中", ", In progress", "，In progress",
         "，失败", ", Failed", "，Failed",
         "，未读", ", Unread", "，Unread",
-        "，准备就绪", ", Ready", "，Ready",
+        "，准备就绪", ", Ready", "，Ready", "，就绪",
+        "，已固定", ", 已固定", ", Pinned", "，Pinned",
         "，将在恢复联网后发送", ", Sending when back online"
     ]
-    for suf in statusSuffixes where s.hasSuffix(suf) {
-        s = String(s.dropLast(suf.count))
+    var strippedAny = true
+    while strippedAny {
+        strippedAny = false
+        let trimmedCur = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedCur != s { s = trimmedCur }
+        for suf in statusSuffixes where s.hasSuffix(suf) {
+            s = String(s.dropLast(suf.count))
+            strippedAny = true
+            break
+        }
     }
     if ((s.hasPrefix("“") && s.hasSuffix("”")) || (s.hasPrefix("\"") && s.hasSuffix("\""))) && s.count >= 2 {
         s = String(s.dropFirst().dropLast())
@@ -1354,16 +1377,23 @@ func scanWindow(
         guard contentScanEnabled && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError else { return }
         if txt.count <= 300,
            autoContinueDenyNeedles.contains(where: { txt.localizedCaseInsensitiveContains($0) }) {
-            result.hasDenyError = true
-            result.denyIsQuota = isQuotaDenyText(txt)
-            return
+            let isQuotaTxt = isQuotaDenyText(txt)
+            if isQuotaTxt && isIgnoreQuotaRuntimeEnabled() {
+                result.denyIsQuota = false
+            } else {
+                result.hasDenyError = true
+                result.denyIsQuota = isQuotaTxt
+                return
+            }
         }
         if autoContinueStructuralEnabled {
             let sr = matchStructuralError(txt, isRemoteSynced: isRemoteSynced)
             if sr.blockedByQuota {
-                result.hasDenyError = true
-                result.denyIsQuota = isQuotaDenyText(txt.count > 400 ? String(txt.suffix(400)) : txt)
-                return
+                if !isIgnoreQuotaRuntimeEnabled() {
+                    result.hasDenyError = true
+                    result.denyIsQuota = isQuotaDenyText(txt.count > 400 ? String(txt.suffix(400)) : txt)
+                    return
+                }
             }
             if let sReason = sr.reason, result.errorReason == nil {
                 result.errorReason = sReason
@@ -1860,6 +1890,16 @@ func scanWindow(
                     result.resumeCandidates.append((el, ident, name, rf.origin))
                 }
 
+                if (remoteReconnectEnabled || remoteRestartEnabled) && ident.hasPrefix("sidebar.conversation.") && !isSidebarInProgress(name) {
+                    if ((remoteReconnectEnabled && isRemoteReconnectAllowedTitle(name))
+                        || (remoteRestartEnabled && isRemoteRestartAllowedTitle(name))) {
+                        let pt = copyFrame(el)?.origin ?? .zero
+                        if onlyPriorityIds != nil || (copyFrame(el).map { $0.width > 0 && $0.height > 0 } ?? false) {
+                            result.remoteReconnectSessions.append((el, ident, name, pt))
+                        }
+                    }
+                }
+
                 let matchedFlags = flagNeedles.filter { name.contains($0) }
                 if !matchedFlags.isEmpty {
                     let hasAttentionFlag = matchedFlags.contains(where: { $0 != "失败" && $0.caseInsensitiveCompare("Failed") != .orderedSame })
@@ -1877,13 +1917,6 @@ func scanWindow(
                     if isSidebarInProgress(name) {
                         result.inProgressConvIds.insert(ident)
                         return
-                    }
-                    if ((remoteReconnectEnabled && isRemoteReconnectAllowedTitle(name))
-                        || (remoteRestartEnabled && isRemoteRestartAllowedTitle(name))) {
-                        let pt = copyFrame(el)?.origin ?? .zero
-                        if onlyPriorityIds != nil || (copyFrame(el).map { $0.width > 0 && $0.height > 0 } ?? false) {
-                            result.remoteReconnectSessions.append((el, ident, name, pt))
-                        }
                     }
                     if isAutoTagAllowedTitle(name),
                        let frame = copyFrame(el), frame.width > 0, frame.height > 0 {
@@ -2094,6 +2127,73 @@ var axQuotaLimitedUntil: Date = .distantPast
 var lastQuotaStateCheck: Date = .distantPast
 var cachedExternalQuotaPaused = false
 var lastQuotaPauseLog: Date = .distantPast
+var lastQuotaIgnoreLog: Date = .distantPast
+var lastIgnoreQuotaCheck: Date = .distantPast
+var cachedIgnoreQuotaEnabled = false
+var cachedIgnoreQuotaSource = "default"
+
+func evaluateIgnoreQuotaSetting(
+    envValue: String?,
+    queueConfigIgnoreQuota: Bool?,
+    markerExists: Bool,
+    markerContent: String?,
+    confDefault: Bool
+) -> (enabled: Bool, source: String) {
+    if let rawEnv = envValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawEnv.isEmpty {
+        if ["1", "true", "yes", "on"].contains(rawEnv) { return (true, "env") }
+        if ["0", "false", "no", "off"].contains(rawEnv) { return (false, "env") }
+    }
+    if let qVal = queueConfigIgnoreQuota {
+        return (qVal, "queue_config")
+    }
+    if markerExists {
+        let trimmed = (markerContent ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["0", "false", "no", "off"].contains(trimmed) {
+            return (false, "marker_file")
+        }
+        return (true, "marker_file")
+    }
+    return (confDefault, confDefault ? "conf" : "default")
+}
+
+func resolveIgnoreQuotaRuntimeState(now: Date = Date(), force: Bool = false) -> (enabled: Bool, source: String) {
+    if !force && now.timeIntervalSince(lastIgnoreQuotaCheck) < 1.5 {
+        return (cachedIgnoreQuotaEnabled, cachedIgnoreQuotaSource)
+    }
+    lastIgnoreQuotaCheck = now
+    let envVal = ProcessInfo.processInfo.environment["GEMINI_IGNORE_QUOTA"]
+    var qCfgBool: Bool? = nil
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: queueConfigPath)),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let b = obj["ignore_quota"] as? Bool {
+        qCfgBool = b
+    }
+    let fm = FileManager.default
+    let mExists = fm.fileExists(atPath: ignoreQuotaMarkerPath)
+    let mContent = mExists ? (try? String(contentsOfFile: ignoreQuotaMarkerPath, encoding: .utf8)) : nil
+    let res = evaluateIgnoreQuotaSetting(
+        envValue: envVal,
+        queueConfigIgnoreQuota: qCfgBool,
+        markerExists: mExists,
+        markerContent: mContent,
+        confDefault: ignoreQuotaConfigEnabled
+    )
+    cachedIgnoreQuotaEnabled = res.enabled
+    cachedIgnoreQuotaSource = res.source
+    return res
+}
+
+func isIgnoreQuotaRuntimeEnabled(now: Date = Date()) -> Bool {
+    return resolveIgnoreQuotaRuntimeState(now: now).enabled
+}
+
+func logQuotaIgnoreThrottled(reason: String, now: Date = Date()) {
+    if now.timeIntervalSince(lastQuotaIgnoreLog) >= 60.0 {
+        lastQuotaIgnoreLog = now
+        let st = resolveIgnoreQuotaRuntimeState(now: now)
+        log("LIMIT_IGNORE 检测到限额信号（\(reason)），但忽略限额开关已开启（source=\(st.source)），继续自动允许与 Hydrogen 巡检")
+    }
+}
 
 func quotaStateFilePaths() -> [String] {
     return [
@@ -2123,6 +2223,9 @@ func isExternalQuotaExhausted(now: Date = Date()) -> Bool {
 }
 
 func isQuotaPaused(now: Date = Date()) -> Bool {
+    if isIgnoreQuotaRuntimeEnabled(now: now) {
+        return false
+    }
     return diagTailer.quotaMonitor.limited || now < axQuotaLimitedUntil || isExternalQuotaExhausted(now: now)
 }
 
@@ -2198,6 +2301,10 @@ func startLimitResumeEpoch(probe: Bool) {
 func noteLimitStall(_ scan: WindowScan, key: String) {
     guard scan.denyIsQuota else { return }
     let now = Date()
+    if isIgnoreQuotaRuntimeEnabled(now: now) {
+        logQuotaIgnoreThrottled(reason: "AX quota banner [\(key.prefix(40))]", now: now)
+        return
+    }
     let wasPaused = now < axQuotaLimitedUntil
     axQuotaLimitedUntil = now.addingTimeInterval(300)
     if !wasPaused {
@@ -2411,6 +2518,9 @@ var lastHandledReconnectSig: [String: String] = [:]
 var reconnectAttempts: [String: Date] = [:]
 var seenBootReconnectBaseline: [String: String] = [:]
 var pendingRemoteReconnectConvIds: Set<String> = []
+var pendingRemoteReconnectSince: [String: Date] = [:]
+var lastReconnectPreemptLog: Date = .distantPast
+var prevIgnoreQuotaLogged: Bool? = nil
 var lastRemoteReconnectInspect: [String: Date] = [:]
 var remoteReconnectUnloadedRetry: [String: Int] = [:]
 
@@ -2420,8 +2530,7 @@ func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessi
     guard remoteReconnectEnabled,
           !scan.isStreaming,
           scan.allowButtons.isEmpty,
-          !scan.hasDenyError,
-          !diagTailer.quotaMonitor.limited else { return false }
+          !scan.hasDenyError else { return false }
 
     let liveWinTitle = str(window, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
     let isGenericAppWinTitle = liveWinTitle.caseInsensitiveCompare("Gemini") == .orderedSame
@@ -2932,6 +3041,13 @@ func runQuotaSelfTest() -> Bool {
         check(!isQuotaDenyText("需要重新登录"), "F4 登录类不应视为限额")
         check(!isQuotaDenyText("Something went wrong"), "F5")
         check(normalizeSessionKey("Gemini – [进行中][X]abc, Needs attention") == "[进行中][X]abc", "F6 标题归一化")
+        check(normalizeSessionKey("[管理] BitDance, Pinned, Ready") == "[管理] BitDance", "F7 置顶+Ready复合后缀归一化")
+        check(normalizeSessionKey("Gemini — [管理] BitDance，已固定，需要注意") == "[管理] BitDance", "F8 中文已固定+需要注意复合后缀归一化")
+        check(evaluateIgnoreQuotaSetting(envValue: "1", queueConfigIgnoreQuota: false, markerExists: false, markerContent: nil, confDefault: false).enabled, "F9 环境变量优先开启 IGNORE_QUOTA")
+        check(!evaluateIgnoreQuotaSetting(envValue: "0", queueConfigIgnoreQuota: true, markerExists: true, markerContent: "1", confDefault: true).enabled, "F10 环境变量优先关闭 IGNORE_QUOTA")
+        check(evaluateIgnoreQuotaSetting(envValue: nil, queueConfigIgnoreQuota: true, markerExists: false, markerContent: nil, confDefault: false).enabled, "F11 queue-config.json 开启 IGNORE_QUOTA")
+        check(evaluateIgnoreQuotaSetting(envValue: nil, queueConfigIgnoreQuota: nil, markerExists: true, markerContent: "1", confDefault: false).enabled, "F12 热开关文件开启 IGNORE_QUOTA")
+        check(!evaluateIgnoreQuotaSetting(envValue: nil, queueConfigIgnoreQuota: nil, markerExists: false, markerContent: nil, confDefault: false).enabled, "F13 默认关闭 IGNORE_QUOTA")
     }
     do {  // G. [Auto] 标签自动续命标题匹配
         check(isAutoTagAllowedTitle("[进行中][Auto][EndlessInvok]素材工坊B", filePaused: false), "G1 标准 [进行中][Auto] 匹配")
@@ -3139,6 +3255,65 @@ if CommandLine.arguments.contains("--selftest-events") {
     exit(runEventsSelfTest() ? 0 : 1)
 }
 
+func handleQuotaToggleCLI() {
+    let args = Array(CommandLine.arguments.dropFirst())
+    enum QuotaAction { case ignore, enforce, toggle, status }
+    let action: QuotaAction?
+    if args.contains("--ignore-quota") || (args.count >= 2 && args[0] == "quota" && ["ignore", "on"].contains(args[1].lowercased())) {
+        action = .ignore
+    } else if args.contains("--enforce-quota") || (args.count >= 2 && args[0] == "quota" && ["enforce", "off"].contains(args[1].lowercased())) {
+        action = .enforce
+    } else if args.contains("--toggle-ignore-quota") || (args.count >= 2 && args[0] == "quota" && args[1].lowercased() == "toggle") {
+        action = .toggle
+    } else if args.contains("--quota-status") || (args.count >= 2 && args[0] == "quota" && args[1].lowercased() == "status") || (args.count == 1 && args[0] == "quota") {
+        action = .status
+    } else {
+        action = nil
+    }
+    guard let act = action else { return }
+
+    let fm = FileManager.default
+    func writeQueueConfigIgnore(_ flag: Bool) {
+        let dir = (queueConfigPath as NSString).deletingLastPathComponent
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        var obj: [String: Any] = [:]
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: queueConfigPath)),
+           let existing = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            obj = existing
+        }
+        obj["ignore_quota"] = flag
+        if let out = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]) {
+            try? out.write(to: URL(fileURLWithPath: queueConfigPath), options: .atomic)
+        }
+    }
+    func setIgnoreQuota(_ enable: Bool) {
+        if enable {
+            let stamp = "1\n"
+            try? stamp.write(toFile: ignoreQuotaMarkerPath, atomically: true, encoding: .utf8)
+            writeQueueConfigIgnore(true)
+            syncDispatchQuotaState(exhausted: false, reason: "gemini_allow: ignore_quota enabled")
+            print("[Quota] IGNORE_QUOTA: ON（已忽略限额暂停，继续自动允许与 Hydrogen 运行）")
+        } else {
+            try? fm.removeItem(atPath: ignoreQuotaMarkerPath)
+            writeQueueConfigIgnore(false)
+            print("[Quota] IGNORE_QUOTA: OFF（已恢复正常限额暂停保护）")
+        }
+    }
+    switch act {
+    case .ignore:
+        setIgnoreQuota(true)
+    case .enforce:
+        setIgnoreQuota(false)
+    case .toggle:
+        let cur = resolveIgnoreQuotaRuntimeState(force: true).enabled
+        setIgnoreQuota(!cur)
+    case .status:
+        let st = resolveIgnoreQuotaRuntimeState(force: true)
+        print("[Quota] IGNORE_QUOTA: \(st.enabled ? "ON" : "OFF") (source=\(st.source), conf_default=\(ignoreQuotaConfigEnabled ? "1" : "0"))")
+    }
+    exit(0)
+}
+
 func handleAutoToggleCLI() {
     let args = Array(CommandLine.arguments.dropFirst())
     enum AutoAction { case pause, resume, toggle, status }
@@ -3208,6 +3383,7 @@ func handleAutoToggleCLI() {
     exit(0)
 }
 handleAutoToggleCLI()
+handleQuotaToggleCLI()
 
 func handleRestartGeminiCLI() {
     let cliArgs = CommandLine.arguments
@@ -3290,7 +3466,7 @@ func tryOpenDedicatedWorkerWindow(axApp: AXUIElement, pid: Int32) -> Bool {
                     if err == .success {
                         Thread.sleep(forTimeInterval: 0.35)
                         let afterCount = ((attr(axApp, "AXWindows") as? [AXUIElement]) ?? []).filter {
-                            !isSettingsWindowTitle(str($0, "AXTitle"))
+                            isRealGeminiChatWindow($0)
                         }.count
                         log("WORKER_WIN 静默创建后台专用副窗口 pid=\(pid) -> \(afterCount >= 2 ? "ok" : "pending")")
                         return afterCount >= 2
@@ -3300,6 +3476,27 @@ func tryOpenDedicatedWorkerWindow(axApp: AXUIElement, pid: Int32) -> Bool {
         }
     }
     return false
+}
+
+func isRealGeminiChatWindow(_ win: AXUIElement) -> Bool {
+    let title = str(win, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+    if isSettingsWindowTitle(title) || title == "Open" || title == "打开" {
+        return false
+    }
+    if (attr(win, "AXMinimized") as? Bool) == true {
+        return false
+    }
+    let subrole = str(win, "AXSubrole")
+    if subrole == "AXDialog" || subrole == "AXSystemDialog" || subrole == "AXFloatingWindow" {
+        return false
+    }
+    if let frame = copyFrame(win), (frame.width < 320 || frame.height < 240) {
+        return false
+    }
+    guard let kids = attr(win, "AXChildren") as? [AXUIElement], !kids.isEmpty else {
+        return false
+    }
+    return true
 }
 
 func hasUserDraft(_ scan: WindowScan) -> Bool {
@@ -3593,17 +3790,25 @@ while true {
         let isGuardPause = stopBody.contains("paused_by=gemini-dispatch-guard")
         if isGuardPause && (remoteReconnectEnabled || remoteRestartEnabled) {
             let nowPre = Date()
+            for (cid, ts) in pendingRemoteReconnectSince where nowPre.timeIntervalSince(ts) > 15.0 {
+                pendingRemoteReconnectConvIds.remove(cid)
+                pendingRemoteReconnectSince.removeValue(forKey: cid)
+            }
             _ = metaObserver.refreshIfNeeded(now: nowPre)
             let shortIds = metaObserver.takeRemoteUserShortTurnConvIds()
             for cid in shortIds {
                 pendingRemoteReconnectConvIds.insert(cid)
+                pendingRemoteReconnectSince[cid] = nowPre
                 inspectedReconnectWatermark.removeValue(forKey: cid)
                 lastRemoteReconnectInspect.removeValue(forKey: cid)
                 remoteReconnectUnloadedRetry.removeValue(forKey: cid)
             }
             if !pendingRemoteReconnectConvIds.isEmpty || remoteRestartState.pendingReply != nil {
                 guardReconnectPreemptActive = true
-                log("RECONNECT_PREEMPT：检测到 P0 最高优先级远程重连/重启信号，抢占 dispatch-guard 锁立即执行")
+                if nowPre.timeIntervalSince(lastReconnectPreemptLog) >= 5.0 {
+                    lastReconnectPreemptLog = nowPre
+                    log("RECONNECT_PREEMPT：检测到 P0 最高优先级远程重连/重启信号，抢占 dispatch-guard 锁立即执行")
+                }
             }
         }
         if !guardReconnectPreemptActive {
@@ -3644,11 +3849,29 @@ while true {
             inspectedWatchWatermark.removeValue(forKey: cid)
             unloadedRetryCount.removeValue(forKey: cid)
         }
+        let curIgnoreSt = resolveIgnoreQuotaRuntimeState(now: loopNow)
+        if prevIgnoreQuotaLogged != curIgnoreSt.enabled {
+            if prevIgnoreQuotaLogged != nil {
+                log("QUOTA_SWITCH 忽略限额热开关已切换为 \(curIgnoreSt.enabled ? "ON" : "OFF") (source=\(curIgnoreSt.source))")
+            }
+            prevIgnoreQuotaLogged = curIgnoreSt.enabled
+        }
+        for (cid, ts) in pendingRemoteReconnectSince where loopNow.timeIntervalSince(ts) > 15.0 {
+            pendingRemoteReconnectConvIds.remove(cid)
+            pendingRemoteReconnectSince.removeValue(forKey: cid)
+        }
+        for cid in pendingRemoteReconnectConvIds where pendingRemoteReconnectSince[cid] == nil {
+            pendingRemoteReconnectSince[cid] = loopNow
+        }
         for ev in diagTailer.takeQuotaEvents() {
             switch ev {
             case .limited:
-                log("LIMIT_PAUSE 检测到限额（over quota / modes disabled），暂停所有自动重试与巡检")
-                syncDispatchQuotaState(exhausted: true, reason: "gemini_allow: over quota / modes disabled")
+                if curIgnoreSt.enabled {
+                    logQuotaIgnoreThrottled(reason: "over quota / modes disabled", now: loopNow)
+                } else {
+                    log("LIMIT_PAUSE 检测到限额（over quota / modes disabled），暂停所有自动重试与巡检")
+                    syncDispatchQuotaState(exhausted: true, reason: "gemini_allow: over quota / modes disabled")
+                }
             case .recovered(let dur):
                 axQuotaLimitedUntil = .distantPast
                 log(String(format: "LIMIT 限额已解除（持续约 %.0f 分钟），恢复自动重试与巡检", dur / 60.0))
@@ -3682,7 +3905,7 @@ while true {
                 restartSelf(after: 15)
             }
             guard let wins = winsVal as? [AXUIElement] else { continue }
-            let chatWins = wins.filter { !isSettingsWindowTitle(str($0, "AXTitle")) }
+            let chatWins = wins.filter { isRealGeminiChatWindow($0) }
             let hasDedicatedSecondaryWin = dedicatedWorkerWindowEnabled && chatWins.count >= 2
             for (chatWinIdx, w) in chatWins.enumerated() {
                 let isPrimaryProtectedWin = hasDedicatedSecondaryWin && (chatWinIdx == 0)
@@ -3747,6 +3970,8 @@ while true {
                         inspectedWatchWatermark.removeValue(forKey: cid)
                         unloadedRetryCount.removeValue(forKey: cid)
                         pendingIdleWatchConvIds.remove(cid)
+                        pendingRemoteReconnectConvIds.remove(cid)
+                        pendingRemoteReconnectSince.removeValue(forKey: cid)
                     }
                     previousInProgressConvIds = scan.inProgressConvIds
                 }
@@ -3788,7 +4013,7 @@ while true {
                         }
                     }
                     if checkCurrentErrorText, remoteReconnectEnabled, isRemoteReconnectAllowedTitle(curKey),
-                       !scan.hasDenyError, !diagTailer.quotaMonitor.limited, !hasUserDraft(scan) {
+                       !scan.hasDenyError, !hasUserDraft(scan) {
                         let didReconnectNow = tryRemoteReconnect(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: curSid, tag: "当前")
                         if let sid = curSid, (didReconnectNow || scan.textRowsChecked > 0 || !scan.latestUserText.isEmpty) {
                             pendingRemoteReconnectConvIds.remove(sid)
@@ -3847,7 +4072,6 @@ while true {
                             && isRemoteRestartAllowedTitle(name)
                             && !isRestartInGlobalCooldown(state: remoteRestartState, nowEpoch: now.timeIntervalSince1970)
                         let canReconnectHere = remoteReconnectEnabled
-                            && !diagTailer.quotaMonitor.limited
                             && isRemoteReconnectAllowedTitle(name)
                             && (reconnectAttempts[rk].map { now.timeIntervalSince($0) >= TimeInterval(remoteReconnectCooldownSec) } ?? true)
                         guard canRestartHere || canReconnectHere else {
@@ -3912,7 +4136,7 @@ while true {
                                 if remoteRestartEnabled && isRemoteRestartAllowedTitle(target.rk),
                                    tryRemoteRestart(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后") {
                                     didRestartApp = true
-                                } else if remoteReconnectEnabled && isRemoteReconnectAllowedTitle(target.rk) && !wr.hasDenyError && !diagTailer.quotaMonitor.limited {
+                                } else if remoteReconnectEnabled && isRemoteReconnectAllowedTitle(target.rk) && !wr.hasDenyError {
                                     _ = tryRemoteReconnect(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后")
                                 }
                             }

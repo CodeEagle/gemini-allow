@@ -448,7 +448,27 @@ def load_runtime_config() -> dict[str, Any]:
                     out["max_open"] = ival
                 else:
                     out.pop("max_open", None)
+    if "ignore_quota" in out and not isinstance(out.get("ignore_quota"), bool):
+        out.pop("ignore_quota", None)
     return out
+
+
+def resolve_effective_ignore_quota(*, ignore_runtime_config: bool = False) -> tuple[bool, str]:
+    raw_env = os.environ.get("GEMINI_IGNORE_QUOTA", "").strip().lower()
+    if raw_env in ("1", "true", "yes", "on"):
+        return True, "env"
+    if raw_env in ("0", "false", "no", "off"):
+        return False, "env"
+    if not ignore_runtime_config:
+        cfg = load_runtime_config()
+        if isinstance(cfg.get("ignore_quota"), bool):
+            return bool(cfg["ignore_quota"]), "queue_config"
+    if tracker is not None and hasattr(tracker, "is_ignore_quota_enabled"):
+        with contextlib.suppress(Exception), _with_tracker_state_dir():
+            en, src = tracker.is_ignore_quota_enabled(state_dir_path())
+            if src != "queue_config" or not ignore_runtime_config:
+                return bool(en), str(src)
+    return False, "default"
 
 
 def resolve_effective_max_open(
@@ -1343,6 +1363,9 @@ def _composer_query(*extra: str) -> str:
         "New notebook",
         "Students",
         "Scheduled",
+        "Choose model",
+        "选择模型",
+        "Hydrogen",
         "usage limit",
         "Tasks will be",
         "上限",
@@ -1558,9 +1581,13 @@ def _try_open_secondary_gemini_window(
             if not ok_w or not isinstance(win_data.get("windows"), list):
                 continue
             for w in _non_settings_windows(win_data["windows"], expected_pid=pid):
+                if w.get("is_on_screen") is False:
+                    continue
                 wid = int(w["window_id"])
                 if wid not in existing_ids:
-                    return wid
+                    verified = _pick_verified_gemini_window(pid, [w], session, require_gemini_ui=True)
+                    if verified is not None:
+                        return wid
         return None
 
     menu_invoked = False
@@ -1912,6 +1939,9 @@ def probe_idle_seconds() -> float:
 
 
 def probe_quota_available() -> dict[str, Any]:
+    ign_en, ign_src = resolve_effective_ignore_quota()
+    if ign_en:
+        return {"available": True, "ignored": True, "source": f"ignore_quota:{ign_src}"}
     if tracker is not None:
         with contextlib.suppress(Exception), _with_tracker_state_dir():
             return tracker.check_quota_availability()
@@ -1988,7 +2018,8 @@ def evaluate_global_gates(opts: Options) -> dict[str, Any]:
         ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False)),
     )
     quota = probe_quota_available()
-    details["quota"] = {"available": bool(quota.get("available")), "source": quota.get("source")}
+    ign_en, ign_src = resolve_effective_ignore_quota(ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False)))
+    details["quota"] = {"available": bool(quota.get("available")), "source": quota.get("source"), "ignore_quota": ign_en, "ignore_quota_source": ign_src}
     if not quota.get("available"):
         blocked.append("quota_exhausted")
         dispatch_blocked.append("quota_exhausted")
@@ -2028,6 +2059,10 @@ def eligible_jobs(
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     now = time.time()
     done_ids = {j["id"] for j in list_jobs(root, "done")}
+    failed_aux_ids = {
+        j["id"] for j in list_jobs(root, "failed") if job_kind(j) in ("rename", "delete")
+    }
+    satisfied_dep_ids = done_ids | failed_aux_ids
     running_dirs = {
         norm_dir(str(j.get("dir") or ""))
         for j in list_jobs(root, "running")
@@ -2050,7 +2085,7 @@ def eligible_jobs(
         if float(job.get("not_before", 0) or 0) > now:
             skipped[jid] = "backoff"
             continue
-        deps = [d for d in job.get("depends_on", []) if d not in done_ids]
+        deps = [d for d in job.get("depends_on", []) if d not in satisfied_dep_ids]
         if deps:
             skipped[jid] = "waiting_for:" + ",".join(deps)
             continue
@@ -2713,6 +2748,12 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 )
                 if rc_c == 0:
                     closed_tracker_ids.append(cid)
+            if not current_conv_id:
+                for cid in closed_tracker_ids:
+                    raw_cid = cid.split("sidebar.conversation.", 1)[-1]
+                    if raw_cid.startswith("c_"):
+                        current_conv_id = raw_cid
+                        break
 
     # Step 4: Circuit breaker (PAUSE file & --max-wave)
     pause_reason = _detect_relay_pause_reason(state_file, directory, wave, max_wave)
@@ -3200,12 +3241,35 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
 
 
+def _sync_ignore_quota_marker_file(enable: Optional[bool]) -> None:
+    """Keep ~/.gemini-allow.IGNORE_QUOTA in sync when running against default user state dir."""
+    sdir = state_dir_path().resolve()
+    real_home = _real_user_home()
+    default_dirs = {
+        (Path.home() / ".gemini" / "state").resolve(),
+        (Path.home() / ".local" / "state" / "gemini-dispatch").resolve(),
+        (real_home / ".local" / "state" / "gemini-dispatch").resolve(),
+    }
+    if sdir not in default_dirs:
+        return
+    marker = real_home / ".gemini-allow.IGNORE_QUOTA"
+    with contextlib.suppress(OSError):
+        if enable is True:
+            marker.write_text("1\n", encoding="utf-8")
+        else:
+            marker.unlink(missing_ok=True)
+
+
 def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     set_max_open = getattr(args, "max_open", None)
     clear_max_open = bool(getattr(args, "clear_max_open", False))
+    set_ignore_quota = getattr(args, "ignore_quota", None)
+    clear_ignore_quota = bool(getattr(args, "clear_ignore_quota", False))
     show_flag = bool(getattr(args, "show", False))
     if set_max_open is not None and clear_max_open:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --max-open and --clear-max-open"}
+    if set_ignore_quota is not None and clear_ignore_quota:
+        return 2, {"ok": False, "action": "config", "error": "cannot combine --ignore-quota and --clear-ignore-quota"}
     if set_max_open is not None:
         if isinstance(set_max_open, bool) or int(set_max_open) < 1:
             return 2, {"ok": False, "action": "config", "error": "--max-open must be >= 1"}
@@ -3216,39 +3280,47 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     woke_pending = False
     pending_dir_str = str(root / "pending")
 
-    if set_max_open is not None:
+    if set_max_open is not None or clear_max_open or set_ignore_quota is not None or clear_ignore_quota:
+        new_iq_bool: Optional[bool] = None
         with queue_lock(root):
             raw = read_json(cfg_path)
             data = dict(raw) if isinstance(raw, dict) else {}
-            data["max_open"] = int(set_max_open)
-            cfg_path.parent.mkdir(parents=True, exist_ok=True)
-            write_json_atomic(cfg_path, data)
-        pending_dir_str = wake_pending_dir(root)
-        updated = True
-        woke_pending = True
-        log(f"QUEUE config set max_open={int(set_max_open)} file={cfg_path}")
-    elif clear_max_open:
-        with queue_lock(root):
-            raw = read_json(cfg_path)
-            if isinstance(raw, dict):
-                data = dict(raw)
+            if set_max_open is not None:
+                data["max_open"] = int(set_max_open)
+            elif clear_max_open:
                 data.pop("max_open", None)
-                if data:
-                    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-                    write_json_atomic(cfg_path, data)
+            if set_ignore_quota is not None:
+                mode = str(set_ignore_quota).strip().lower()
+                if mode == "toggle":
+                    cur_en, _ = resolve_effective_ignore_quota()
+                    new_iq_bool = not cur_en
                 else:
-                    with contextlib.suppress(OSError):
-                        cfg_path.unlink()
+                    new_iq_bool = mode in ("on", "1", "true", "ignore")
+                data["ignore_quota"] = new_iq_bool
+            elif clear_ignore_quota:
+                data.pop("ignore_quota", None)
+                new_iq_bool = None
+            if data:
+                cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                write_json_atomic(cfg_path, data)
             elif cfg_path.exists():
                 with contextlib.suppress(OSError):
                     cfg_path.unlink()
+        if set_ignore_quota is not None:
+            _sync_ignore_quota_marker_file(new_iq_bool)
+            if new_iq_bool and tracker is not None:
+                with contextlib.suppress(Exception), _with_tracker_state_dir():
+                    tracker.clear_quota_state()
+        elif clear_ignore_quota:
+            _sync_ignore_quota_marker_file(None)
         pending_dir_str = wake_pending_dir(root)
         updated = True
         woke_pending = True
-        log(f"QUEUE config clear max_open file={cfg_path}")
+        log(f"QUEUE config updated file={cfg_path} data={load_runtime_config()}")
 
     cfg = load_runtime_config()
     eff_max_open, max_open_src, _ = resolve_effective_max_open(DEFAULT_MAX_OPEN, ignore_runtime_config=False)
+    eff_ignore_quota, ignore_quota_src = resolve_effective_ignore_quota(ignore_runtime_config=False)
     return 0, {
         "ok": True,
         "action": "config",
@@ -3263,6 +3335,9 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "effective_max_open": eff_max_open,
         "max_open_source": max_open_src,
         "default_max_open": DEFAULT_MAX_OPEN,
+        "ignore_quota": cfg.get("ignore_quota"),
+        "effective_ignore_quota": eff_ignore_quota,
+        "ignore_quota_source": ignore_quota_src,
     }
 
 
@@ -3294,6 +3369,110 @@ def _is_under_home(folder_path: str) -> bool:
 
 def _is_sidebar_el(el: dict[str, Any]) -> bool:
     return _el_ident(el).startswith("sidebar.")
+
+
+
+def _is_ignore_quota_enabled() -> bool:
+    return resolve_effective_ignore_quota()[0]
+
+
+def _ensure_hydrogen_model_cua(
+    pid: int,
+    win_id: int,
+    session: str,
+    els: list[dict[str, Any]],
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """When Carbon/Pro quota is exhausted and ignore_quota is enabled, switch Choose model picker to Hydrogen."""
+    def _find_model_btn(items: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        for e in items:
+            if _is_sidebar_el(e) or _el_role(e) not in FOLDER_BTN_ROLES:
+                continue
+            lbl = _el_label(e)
+            low = lbl.lower()
+            if ("choose model" in low or "选择模型" in lbl) and e.get("element_token"):
+                return e
+        return None
+
+    model_btn = _find_model_btn(els)
+    if model_btn is None:
+        ok_m, m_els, _ = _read_elements(pid, win_id, session, query="Choose model|选择模型", max_elements=160, timeout_ms=1200, max_depth=12)
+        if ok_m and m_els:
+            model_btn = _find_model_btn(m_els)
+    if model_btn is None:
+        return False, els, "choose_model_button_not_found"
+    cur_lbl = _el_label(model_btn)
+    if "hydrogen" in cur_lbl.lower():
+        return True, els, f"already_hydrogen:{cur_lbl}"
+
+    _trace_step("hydrogen_switch_click_picker", current_model_btn=cur_lbl)
+    cua_call(
+        "click",
+        {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": str(model_btn["element_token"]), "session": session},
+        timeout_s=8.0,
+    )
+    time.sleep(0.25)
+
+    def _pick_hydrogen_item(items: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        btn_tok = str(model_btn.get("element_token") or "")
+        for pref_roles in (
+            ("menuitem", "axmenuitem", "button", "axbutton", "radio", "axradiobutton", "checkbox", "axcheckbox"),
+            ("row", "axrow", "cell", "axcell", "group", "axgroup", "statictext", "axstatictext"),
+        ):
+            for e in items:
+                if _is_sidebar_el(e) or str(e.get("element_token") or "") == btn_tok:
+                    continue
+                role = _el_role(e)
+                if role not in pref_roles and "menuitem" not in role:
+                    continue
+                txt = f"{_el_label(e)} {e.get('value') or ''}".lower()
+                if "hydrogen" in txt and "choose model" not in txt and "选择模型" not in txt and e.get("element_token"):
+                    return e
+        return None
+
+    target_wid = win_id
+    hyd_item: Optional[dict[str, Any]] = None
+    ok_lw, lw_data, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=5.0)
+    if ok_lw and isinstance(lw_data.get("windows"), list):
+        for w in lw_data["windows"]:
+            if not isinstance(w, dict) or w.get("window_id") is None or w.get("is_on_screen") is False:
+                continue
+            cwid = int(w["window_id"])
+            if cwid == win_id:
+                continue
+            try:
+                clayer = int(w.get("layer") or 0)
+            except (TypeError, ValueError):
+                clayer = 0
+            ctitle = str(w.get("title") or "").strip()
+            if clayer == 0 or ctitle in ("Open", "打开") or w.get("identifier") == "open-panel":
+                continue
+            ok_pw, pw_els, _ = _read_elements(pid, cwid, session, max_elements=160, timeout_ms=500, max_depth=10)
+            if ok_pw and pw_els:
+                cand = _pick_hydrogen_item(pw_els)
+                if cand is not None:
+                    hyd_item = cand
+                    target_wid = cwid
+                    break
+
+    if hyd_item is None:
+        ok_in, in_els, _ = _read_elements(pid, win_id, session, query="Hydrogen|hydrogen", max_elements=200, timeout_ms=1000, max_depth=13)
+        if ok_in and in_els:
+            hyd_item = _pick_hydrogen_item(in_els)
+            target_wid = win_id
+
+    if hyd_item is None:
+        cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=4.0)
+        return False, els, "hydrogen_item_not_found"
+
+    ok_hc, _, err_hc = cua_call(
+        "click",
+        {"target": {"kind": "window", "pid": pid, "window_id": target_wid}, "element_token": str(hyd_item["element_token"]), "session": session},
+        timeout_s=8.0,
+    )
+    time.sleep(0.28)
+    ok_rf, rf_els, _ = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=1600, max_depth=12)
+    _trace_step("hydrogen_switch_done", ok_click=ok_hc, err=err_hc, target_wid=target_wid, item_label=_el_label(hyd_item))
+    return bool(ok_hc), (rf_els if ok_rf and rf_els else els), ("switched" if ok_hc else f"click_failed:{err_hc}")
 
 
 def _find_quota_banner(els: list[dict[str, Any]], md: str = "") -> str:
@@ -3503,7 +3682,7 @@ def _attach_one_folder_cua(
     if not ok:
         return False, f"cannot read composer before folder attach: {md}"
 
-    banner = _find_quota_banner(els, md)
+    banner = "" if _is_ignore_quota_enabled() else _find_quota_banner(els, md)
     if banner:
         return False, f"quota_exhausted:{banner}"
 
@@ -3516,7 +3695,7 @@ def _attach_one_folder_cua(
         # Unfiltered fallback read in case the attached folder chip label was excluded by comp_q
         ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=2000, max_depth=12)
         if ok_u and els_u:
-            banner_u = _find_quota_banner(els_u, md_u)
+            banner_u = "" if _is_ignore_quota_enabled() else _find_quota_banner(els_u, md_u)
             if banner_u:
                 return False, f"quota_exhausted:{banner_u}"
             if _folder_chip_attached(els_u, folder_path):
@@ -3544,7 +3723,7 @@ def _attach_one_folder_cua(
             ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, max_depth=12)
             if ok2:
                 els, md = els2, md2
-                banner = _find_quota_banner(els, md)
+                banner = "" if _is_ignore_quota_enabled() else _find_quota_banner(els, md)
                 if banner:
                     return False, f"quota_exhausted:{banner}"
                 if _folder_chip_attached(els, folder_path):
@@ -4648,13 +4827,33 @@ def _attach_one_folder_cua(
         )
         return attached_hm
 
-    # Fast ~ Home shortcut in live execution: skips transient GoToFolder popover completely (~1.2s vs ~16s)!
+    # Fast ~ Home shortcut in live execution (~1.2s); if list-view mis-selects a child folder, strip it and fall through to Cmd+Shift+G!
     if target_norm == home_norm and not hasattr(cua_call, "_mock_name"):
         if _try_home_shortcut_attach("fast_pre_goto"):
             _restore_prev_front_app()
             _ACTIVE_LAST_UI.pop("open_pid", None)
             _ACTIVE_LAST_UI.pop("open_wid", None)
             return True, ""
+        ok_chk_w, els_chk_w, _ = _read_elements(pid, win_id, session, max_elements=400, timeout_ms=1200, max_depth=12)
+        if ok_chk_w and _attached_folder_chip_count(els_chk_w) > before_chip_count and not _folder_chip_attached(els_chk_w, folder_path):
+            rm_wrong = next(
+                (
+                    e for e in els_chk_w
+                    if not _is_sidebar_el(e)
+                    and _el_role(e) in FOLDER_BTN_ROLES
+                    and _el_label(e).lower() in ("remove", "移除")
+                    and e.get("element_token")
+                ),
+                None,
+            )
+            if rm_wrong is not None:
+                cua_call(
+                    "click",
+                    {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": str(rm_wrong["element_token"]), "session": session},
+                    timeout_s=6.0,
+                )
+                _trace_step("removed_misselected_home_child_chip")
+                time.sleep(0.15)
         if _find_open_panel() is None:
             # Reopen NSOpenPanel via unified helper (covers BOTH add_item token AND layer-101 popup_win coords)
             re_open = _open_nsopenpanel_from_folders_menu(reopen_menu=True)
@@ -5104,20 +5303,23 @@ def cua_direct_executor(
             if ok_e2 and (_find_folder_menu_button(els2)[0] is not None or _find_quota_banner(els2, md2)):
                 break
 
-    for el in els2:
-        txt = f"{_el_label(el)} {el.get('value') or ''}"
-        m = QUOTA_BANNER_RE.search(txt)
-        if m:
+    detected_banner = _find_quota_banner(els2, md2)
+    if _is_ignore_quota_enabled():
+        has_non_hydrogen_picker = any(
+            not _is_sidebar_el(e)
+            and ("choose model" in _el_label(e).lower() or "选择模型" in _el_label(e))
+            and "hydrogen" not in _el_label(e).lower()
+            for e in els2
+        )
+        if detected_banner or has_non_hydrogen_picker:
+            ok_hyd, els2, hyd_note = _ensure_hydrogen_model_cua(pid, win_id, session, els2)
+            _trace_step("ignore_quota_hydrogen_fallback", banner=detected_banner, ok_hyd=ok_hyd, note=hyd_note)
+    else:
+        if detected_banner:
             return 0, json.dumps(
-                {"status": "quota_exhausted", "reset_hint": txt.strip()[:160], "detail": "quota banner detected"},
+                {"status": "quota_exhausted", "reset_hint": detected_banner[:160], "detail": "quota banner detected"},
                 ensure_ascii=False,
             )
-    if md2 and QUOTA_BANNER_RE.search(md2):
-        m2 = QUOTA_BANNER_RE.search(md2)
-        return 0, json.dumps(
-            {"status": "quota_exhausted", "reset_hint": (m2.group(0) if m2 else "quota limit"), "detail": "quota banner"},
-            ensure_ascii=False,
-        )
 
     # 3) Attach required folders (if a single unrelated stale folder chip like 'pxc_stage' is pre-attached, clear it first)
     req_folders = _required_folders(job)
@@ -5173,6 +5375,11 @@ def cua_direct_executor(
     inj_rc, inj_res = cmd_inject_prompt(
         argparse.Namespace(id=jid, pid=pid, window_id=win_id, element_token="", session=session)
     )
+    if (inj_rc != 0 or not inj_res.get("ok")) and _is_ignore_quota_enabled():
+        _ensure_hydrogen_model_cua(pid, win_id, session, els2)
+        inj_rc, inj_res = cmd_inject_prompt(
+            argparse.Namespace(id=jid, pid=pid, window_id=win_id, element_token="", session=session)
+        )
     if inj_rc != 0 or not inj_res.get("ok"):
         return 1, json.dumps(
             {"status": "failed", "detail": f"inject-prompt failed: {inj_res.get('error')}"},
@@ -7901,6 +8108,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--clear-max-open",
         action="store_true",
         help="Clear dynamic max_open override from <state_dir>/queue-config.json.",
+    )
+    cfg_iq_grp = cfg_p.add_mutually_exclusive_group()
+    cfg_iq_grp.add_argument(
+        "--ignore-quota",
+        choices=["on", "off", "toggle", "ignore", "enforce"],
+        help="Set or toggle dynamic ignore_quota switch (Hydrogen fallback) in <state_dir>/queue-config.json and ~/.gemini-allow.IGNORE_QUOTA.",
+    )
+    cfg_iq_grp.add_argument(
+        "--clear-ignore-quota",
+        action="store_true",
+        help="Clear dynamic ignore_quota override from <state_dir>/queue-config.json.",
     )
     cfg_p.add_argument(
         "--show",
