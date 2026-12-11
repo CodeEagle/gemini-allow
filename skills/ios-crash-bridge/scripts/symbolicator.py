@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from ips_parser import ParsedIPS, StackFrame, UsedImage, normalize_uuid
 
@@ -18,6 +20,7 @@ RunCmdFn = Callable[[Sequence[str]], Tuple[int, str, str]]
 
 
 XCODE_DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"
+DEFAULT_UUID_CACHE_PATH = Path("/tmp/ios-crash-bridge/.uuid-cache.json")
 
 
 def _default_run_cmd(cmd: Sequence[str], timeout: int = 15) -> Tuple[int, str, str]:
@@ -152,11 +155,47 @@ class UUIDSymbolicator:
         binary_hint: Optional[str] = None,
         extra_roots: Optional[Iterable[str]] = None,
         run_cmd: Optional[RunCmdFn] = None,
+        cache_path: Optional[Path] = DEFAULT_UUID_CACHE_PATH,
     ) -> None:
         self.binary_hint = binary_hint
         self.extra_roots = list(extra_roots or [])
         self.run_cmd: RunCmdFn = run_cmd or _default_run_cmd
+        self.cache_path: Optional[Path] = Path(cache_path) if cache_path is not None else None
         self._uuid_index: Optional[Dict[str, Tuple[Path, str]]] = None
+
+    def _load_uuid_cache(self) -> Dict[str, Dict[str, Any]]:
+        if self.cache_path is None:
+            return {}
+        try:
+            if not self.cache_path.is_file():
+                return {}
+            data = json.loads(self.cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("entries"), dict):
+                return dict(data["entries"])
+        except (OSError, ValueError, TypeError):
+            return {}
+        return {}
+
+    def _save_uuid_cache(self, entries: Dict[str, Dict[str, Any]]) -> None:
+        if self.cache_path is None:
+            return
+        try:
+            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps({"version": 1, "entries": entries}, ensure_ascii=False, indent=2) + "\n"
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{self.cache_path.name}.", dir=str(self.cache_path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(payload)
+                os.chmod(tmp_name, 0o644)
+                os.replace(tmp_name, self.cache_path)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            pass
 
     def _ensure_index(self) -> Dict[str, Tuple[Path, str]]:
         if self._uuid_index is not None:
@@ -165,11 +204,49 @@ class UUIDSymbolicator:
         candidates = discover_symbol_candidates(self.binary_hint, self.extra_roots)
         # Prefer .dSYM DWARF files over .app executables when both match the same UUID
         candidates.sort(key=lambda p: (0 if ".dSYM" in str(p) else 1, str(p)))
+
+        cache_entries = self._load_uuid_cache()
+        cache_dirty = False
+
         for cand in candidates:
-            uuids = read_binary_uuids(cand, run_cmd=self.run_cmd)
+            try:
+                st = cand.stat()
+            except OSError:
+                continue
+            key = str(cand)
+            cached = cache_entries.get(key)
+            if (
+                isinstance(cached, dict)
+                and cached.get("mtime_ns") == st.st_mtime_ns
+                and cached.get("size") == st.st_size
+                and isinstance(cached.get("uuids"), dict)
+            ):
+                uuids = {
+                    normalize_uuid(str(u)): str(arch)
+                    for u, arch in cached["uuids"].items()
+                    if u
+                }
+            else:
+                uuids = read_binary_uuids(cand, run_cmd=self.run_cmd)
+                cache_entries[key] = {
+                    "mtime_ns": st.st_mtime_ns,
+                    "size": st.st_size,
+                    "uuids": uuids,
+                }
+                cache_dirty = True
+
             for u, arch in uuids.items():
                 if u and u not in index:
                     index[u] = (cand, arch or "arm64")
+
+        stale_keys = [k for k in list(cache_entries.keys()) if not Path(k).exists()]
+        for k in stale_keys:
+            cache_entries.pop(k, None)
+            cache_dirty = True
+
+        if cache_dirty:
+            self._save_uuid_cache(cache_entries)
+
         self._uuid_index = index
         return index
 

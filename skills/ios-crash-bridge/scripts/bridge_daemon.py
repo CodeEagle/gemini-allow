@@ -6,6 +6,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -24,6 +25,51 @@ from renderer import render_summary_markdown
 from symbolicator import UUIDSymbolicator
 
 DEFAULT_BRIDGE_DIR = Path("/tmp/ios-crash-bridge")
+DEFAULT_RETENTION_DAYS = 7.0
+_REQ_ID_DISALLOWED_RE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def sanitize_req_id(raw_id: Any, fallback: str = "req") -> str:
+    """Sanitize request ID to [A-Za-z0-9._-] to prevent path traversal."""
+    text = str(raw_id or "").strip()
+    cleaned = _REQ_ID_DISALLOWED_RE.sub("_", text)
+    if not cleaned or cleaned in {".", ".."} or cleaned.strip(".") == "":
+        fb = _REQ_ID_DISALLOWED_RE.sub("_", str(fallback or "req").strip())
+        if not fb or fb in {".", ".."} or fb.strip(".") == "":
+            return "req"
+        return fb[:128]
+    return cleaned[:128]
+
+
+def cleanup_expired_files(
+    bridge_dir: Path = DEFAULT_BRIDGE_DIR,
+    retention_days: float = DEFAULT_RETENTION_DAYS,
+    now_ts: Optional[float] = None,
+) -> int:
+    """Remove archived/temporary files older than retention_days by mtime."""
+    if retention_days is None or retention_days <= 0:
+        return 0
+    paths = ensure_bridge_layout(bridge_dir)
+    cutoff = (now_ts if now_ts is not None else time.time()) - (float(retention_days) * 86400.0)
+    removed = 0
+    for target_dir in (paths["processed"], paths["responses"], paths["raw"]):
+        if not target_dir.is_dir():
+            continue
+        try:
+            entries = list(target_dir.iterdir())
+        except OSError:
+            continue
+        for item in entries:
+            try:
+                if not item.is_file() and not item.is_symlink():
+                    continue
+                st = item.lstat() if item.is_symlink() else item.stat()
+                if st.st_mtime < cutoff:
+                    item.unlink()
+                    removed += 1
+            except OSError:
+                continue
+    return removed
 
 
 def ensure_bridge_layout(bridge_dir: Path = DEFAULT_BRIDGE_DIR) -> Dict[str, Path]:
@@ -98,7 +144,10 @@ def execute_pull_and_analyze(
         ):
             matched_entries.append(parsed)
 
-    sym = symbolicator or UUIDSymbolicator(binary_hint=binary_hint)
+    sym = symbolicator or UUIDSymbolicator(
+        binary_hint=binary_hint,
+        cache_path=bridge_dir / ".uuid-cache.json",
+    )
     symbolicated_map: Dict[str, Dict[str, str]] = {}
     for entry in matched_entries:
         if entry.bug_type != "298":
@@ -160,6 +209,7 @@ def process_pending_requests(
     extra_local_dirs: Optional[List[Path]] = None,
     skip_usb_backends: bool = False,
     symbolicator: Optional[UUIDSymbolicator] = None,
+    retention_days: float = DEFAULT_RETENTION_DAYS,
 ) -> List[Dict[str, Any]]:
     """Consume all pending requests/*.json under exclusive flock and write responses/<id>.json."""
     paths = ensure_bridge_layout(bridge_dir)
@@ -172,12 +222,12 @@ def process_pending_requests(
             p for p in paths["requests"].glob("*.json") if p.is_file() and not p.name.startswith(".")
         )
         for req_file in req_files:
-            req_id = req_file.stem
+            req_id = sanitize_req_id(req_file.stem)
             try:
                 raw_req = json.loads(req_file.read_text(encoding="utf-8"))
                 if not isinstance(raw_req, dict):
                     raise ValueError("Request JSON must be an object")
-                req_id = str(raw_req.get("id") or req_id).strip() or req_file.stem
+                req_id = sanitize_req_id(raw_req.get("id") or req_file.stem, fallback=req_id)
                 process_filter = raw_req.get("process_filter")
                 since_hours_raw = raw_req.get("since_hours", 24)
                 since_hours = float(since_hours_raw) if since_hours_raw is not None else None
@@ -214,6 +264,8 @@ def process_pending_requests(
                     req_file.unlink()
                 except OSError:
                     pass
+
+        cleanup_expired_files(bridge_dir=bridge_dir, retention_days=retention_days)
     finally:
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -229,11 +281,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Host daemon for /tmp/ios-crash-bridge")
     parser.add_argument("--bridge-dir", default=str(DEFAULT_BRIDGE_DIR), help="Exchange directory")
     parser.add_argument("--skip-usb", action="store_true", help="Skip USB pull backends")
+    parser.add_argument(
+        "--retention-days",
+        type=float,
+        default=DEFAULT_RETENTION_DAYS,
+        help="Delete processed/responses/raw files older than N days (default: 7)",
+    )
     args = parser.parse_args(argv)
 
     bridge_dir = Path(args.bridge_dir)
     ensure_bridge_layout(bridge_dir)
-    processed = process_pending_requests(bridge_dir=bridge_dir, skip_usb_backends=args.skip_usb)
+    processed = process_pending_requests(
+        bridge_dir=bridge_dir,
+        skip_usb_backends=args.skip_usb,
+        retention_days=args.retention_days,
+    )
     if processed:
         print(
             f"[ios-crash-bridge] processed {len(processed)} request(s): "
