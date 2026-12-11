@@ -4166,5 +4166,67 @@ class RelayAndPerfFixesTests(unittest.TestCase):
         self.assertEqual(scroll_dirs, ["down", "down", "up", "up"])
 
 
+    def test_add_allow_mgmt_title_skips_tracker_and_propagates_verify_rename(self) -> None:
+        repo = Path(self.tmp.name) / "mgmt_repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        # Without --allow-mgmt-title, [管理] title is rejected
+        rc_bad, bad = q.cmd_add(add_args(title="[管理] Gemini Allow", dir=str(repo), prompt="init mgmt"))
+        self.assertEqual(rc_bad, 2, bad)
+
+        # With --allow-mgmt-title via CLI parser, accepted and stored
+        ns = q.build_parser().parse_args([
+            "add", "--allow-mgmt-title", "--title", "[管理] Gemini Allow",
+            "--dir", str(repo), "--prompt", "init mgmt",
+        ])
+        rc_ok, ok = q.cmd_add(ns)
+        self.assertEqual(rc_ok, 0, ok)
+        job = q.read_json(q.job_file(self.root, "pending", ok["id"]))
+        self.assertTrue(job["allow_mgmt_title"])
+
+        def ok_exec(j, prompt_path, opts):
+            return 0, json.dumps({"status": "dispatched", "conversation_id": "c_new_mgmt_1", "title": j["title"]})
+
+        with mock.patch.object(q, "register_in_tracker") as m_reg, \
+             mock.patch.object(q, "probe_gemini_running", return_value=True), \
+             mock.patch.object(q, "probe_screen_locked", return_value=False), \
+             mock.patch.object(q, "probe_quota_available", return_value={"available": True, "source": "test"}), \
+             mock.patch.object(q, "probe_idle_seconds", return_value=999.0):
+            summary = q.drain(q.Options(max_open=5, min_idle=0.0, use_guard=False, executor=ok_exec, ignore_runtime_config=True))
+
+        self.assertEqual(summary["processed"][0]["outcome"], "dispatched")
+        m_reg.assert_not_called()
+        pending_after = q.list_jobs(self.root, "pending")
+        verify_jobs = [j for j in pending_after if j.get("owner") == "post-dispatch-verify"]
+        self.assertEqual(len(verify_jobs), 1)
+        self.assertTrue(verify_jobs[0]["allow_mgmt_rename"])
+
+    def test_delete_allow_retire_mgmt_and_delay_sec(self) -> None:
+        parser = q.build_parser()
+        # Missing conversation-id -> exit 2
+        ns_no_id = parser.parse_args(["delete", "--match-title", "[管理] Gemini Allow", "--allow-retire-mgmt"])
+        rc1, r1 = q.cmd_delete(ns_no_id)
+        self.assertEqual(rc1, 2, r1)
+
+        # Combined with --prefix -> exit 2
+        ns_pf = parser.parse_args(["delete", "--prefix", "[已完成]", "--allow-global-prefix", "--allow-retire-mgmt"])
+        rc2, r2 = q.cmd_delete(ns_pf)
+        self.assertEqual(rc2, 2, r2)
+
+        # Explicit conversation-id + --delay-sec -> accepted
+        ns_ok = parser.parse_args(["delete", "--conversation-id", "c_92a8e42da3e30d4c", "--allow-retire-mgmt", "--delay-sec", "30"])
+        rc3, r3 = q.cmd_delete(ns_ok)
+        self.assertEqual(rc3, 0, r3)
+        del_job = q.read_json(q.job_file(self.root, "pending", r3["id"]))
+        self.assertTrue(del_job["allow_retire_mgmt"])
+        self.assertGreater(del_job["not_before"], time.time() + 10.0)
+
+        # Safety firewall: [管理] row immune by default, allowed only with allow_retire_mgmt_single=True
+        mgmt_row = {"identifier": "sidebar.conversation.c_92a8e42da3e30d4c", "label": "[管理] Gemini Allow", "element_token": "tok1"}
+        safe_default, _ = q._check_row_delete_safety(mgmt_row)
+        self.assertFalse(safe_default)
+        safe_retire, _ = q._check_row_delete_safety(mgmt_row, allow_retire_mgmt_single=True)
+        self.assertTrue(safe_retire)
+
+
 if __name__ == "__main__":
     unittest.main()

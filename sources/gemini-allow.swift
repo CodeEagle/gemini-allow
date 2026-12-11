@@ -3350,7 +3350,7 @@ func handleQuotaToggleCLI() {
         action = .ignore
     } else if args.contains("--enforce-quota") || (args.count >= 2 && args[0] == "quota" && ["enforce", "off"].contains(args[1].lowercased())) {
         action = .enforce
-    } else if args.contains("--toggle-ignore-quota") || (args.count >= 2 && args[0] == "quota" && args[1].lowercased() == "toggle") {
+    } else if args.contains("--toggle-ignore-quota") || args.contains("--toggle-quota") || (args.count >= 2 && args[0] == "quota" && args[1].lowercased() == "toggle") {
         action = .toggle
     } else if args.contains("--quota-status") || (args.count >= 2 && args[0] == "quota" && args[1].lowercased() == "status") || (args.count == 1 && args[0] == "quota") {
         action = .status

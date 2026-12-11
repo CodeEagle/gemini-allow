@@ -92,6 +92,7 @@ except Exception:  # pragma: no cover
 
 STATES = ("pending", "running", "done", "failed", "review")
 TITLE_RE = re.compile(r"^\[进行中\]\[[^\]]+\].+$")
+MGMT_TITLE_RE = re.compile(r"^\[管理\]\s*\S.*")
 RENAME_TITLE_RE = re.compile(
     r"^(\[(待开始|进行中|已完成|已完结|阻塞|已废弃)\]\[[^\]]+\].+|\[管理\](\s*\S.*|\[[^\]]+\].+))$"
 )
@@ -2289,7 +2290,11 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if not prompt:
         return 2, {"ok": False, "action": "add", "error": "empty prompt"}
     title = args.title.strip()
-    if not TITLE_RE.match(title):
+    allow_mgmt_title = bool(getattr(args, "allow_mgmt_title", False))
+    if allow_mgmt_title:
+        if not (TITLE_RE.match(title) or MGMT_TITLE_RE.match(title)):
+            return 2, {"ok": False, "action": "add", "error": "title with --allow-mgmt-title must match ^\\[管理\\]\\s*\\S.* or ^\\[进行中\\]\\[项目\\]<内容>", "title": title}
+    elif not TITLE_RE.match(title):
         return 2, {"ok": False, "action": "add", "error": "title must match ^\\[进行中\\]\\[项目\\]<内容>", "title": title}
     directory = norm_dir(args.dir)
     no_home = bool(getattr(args, "no_home", False))
@@ -2325,6 +2330,7 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "priority": int(args.priority),
             "urgent": bool(args.urgent),
             "title": title,
+            "allow_mgmt_title": allow_mgmt_title,
             "dir": directory,
             "branch": args.branch or "",
             "extra_dirs": merged_extra_dirs,
@@ -2436,6 +2442,7 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         s_pf = str(raw_pf or "").strip()
         prefixes = [s_pf] if s_pf else []
     allow_untagged = bool(getattr(args, "allow_untagged", False))
+    allow_retire_mgmt = bool(getattr(args, "allow_retire_mgmt", False))
     allow_global_prefix = bool(getattr(args, "allow_global_prefix", False))
     max_delete = max(1, int(getattr(args, "max_delete", 50) or 50))
 
@@ -2456,6 +2463,12 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "ok": False,
             "action": "delete",
             "error": "--allow-untagged requires an explicit --conversation-id",
+        }
+    if allow_retire_mgmt and (not conv_id or prefixes):
+        return 2, {
+            "ok": False,
+            "action": "delete",
+            "error": "--allow-retire-mgmt requires an explicit --conversation-id and cannot be used with --prefix",
         }
 
     for p in prefixes:
@@ -2538,6 +2551,7 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "max_delete": max_delete,
             "allow_global_prefix": allow_global_prefix,
             "allow_untagged": bool(allow_untagged and conv_id),
+            "allow_retire_mgmt": bool(allow_retire_mgmt and conv_id and not prefixes),
             "close_tracker": bool(args.close_tracker),
             "summary": (args.summary or "").strip(),
             "dir": "",
@@ -5541,7 +5555,7 @@ def cua_direct_executor(
 
     conv_id = new_conv_ident.replace("sidebar.conversation.", "", 1)
     time.sleep(0.12)
-    ok_ren, ren_detail, _ = _perform_sidebar_row_rename_cua(pid, win_id, new_conv_row, job["title"], session)
+    ok_ren, ren_detail, _ = _perform_sidebar_row_rename_cua(pid, win_id, new_conv_row, job["title"], session, allow_mgmt_rename=bool(job.get("allow_mgmt_title", False)))
     if ok_ren:
         write_phase_atomic(root, jid, "renamed")
 
@@ -6906,20 +6920,22 @@ def _check_row_delete_safety(
     el: dict[str, Any],
     *,
     allow_untagged_single: bool = False,
+    allow_retire_mgmt_single: bool = False,
 ) -> tuple[bool, str]:
     """4-layer deletion safety firewall:
-    1. [管理] conversations have permanent deletion immunity.
+    1. [管理] conversations have permanent deletion immunity (unless single-ID --allow-retire-mgmt).
     2. [进行中]/[待开始]/[阻塞] or live ', In progress'/', Needs attention' rows are immune.
-    3. Row must carry [已完成]/[已完结]/[已废弃] unless allow_untagged_single is explicitly True.
+    3. Row must carry [已完成]/[已完结]/[已废弃] unless allow_untagged_single or allow_retire_mgmt_single is explicitly True.
     """
     raw_lbl = _el_label(el) or ""
     clean = _clean_sidebar_label(raw_lbl)
     found_id = _el_ident(el).replace("sidebar.conversation.", "", 1)
     if _is_protected_mgmt_label(clean) or clean.startswith("[管理]"):
-        return False, f"refused_protected_mgmt: permanent immunity for [管理] row {clean!r} ({found_id})"
+        if not allow_retire_mgmt_single:
+            return False, f"refused_protected_mgmt: permanent immunity for [管理] row {clean!r} ({found_id})"
     if ACTIVE_TASK_STATUS_RE.match(clean) or any(sfx in raw_lbl for sfx in ACTIVE_RAW_SUFFIXES):
         return False, f"refused_active_task: cannot delete active/in-progress/blocked row {clean!r} ({found_id})"
-    if not DELETABLE_TERMINAL_RE.match(clean) and not allow_untagged_single:
+    if not DELETABLE_TERMINAL_RE.match(clean) and not allow_untagged_single and not allow_retire_mgmt_single:
         return False, f"refused_non_terminal: row {clean!r} ({found_id}) lacks [已完成]/[已完结]/[已废弃] tag"
     return True, ""
 
@@ -6984,13 +7000,18 @@ def _perform_sidebar_row_delete_cua(
     *,
     win_geom: Optional[dict[str, int]] = None,
     allow_untagged: bool = False,
+    allow_retire_mgmt: bool = False,
 ) -> tuple[bool, str]:
     """Delete a single Gemini.app sidebar conversation row after passing the 4-layer safety firewall."""
     found_ident = _el_ident(target_row)
     found_conv_id = found_ident.replace("sidebar.conversation.", "", 1)
     current_clean = _clean_sidebar_label(_el_label(target_row))
 
-    ok_safe, safe_err = _check_row_delete_safety(target_row, allow_untagged_single=allow_untagged)
+    ok_safe, safe_err = _check_row_delete_safety(
+        target_row,
+        allow_untagged_single=allow_untagged,
+        allow_retire_mgmt_single=allow_retire_mgmt,
+    )
     if not ok_safe:
         return False, safe_err
 
@@ -7476,6 +7497,7 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
     prefixes = [str(p).strip() for p in raw_job_pf if str(p).strip()]
     max_delete = max(1, int(job.get("max_delete") or 50))
     allow_untagged = bool(job.get("allow_untagged", False) and conv_id)
+    allow_retire_mgmt = bool(job.get("allow_retire_mgmt", False) and conv_id and not prefixes)
 
     pid: Optional[int] = None
     win_id: Optional[int] = None
@@ -7768,7 +7790,7 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
         found_title = _clean_sidebar_label(_el_label(target_row))
         with _short_delete_row_guard(jid, str(job.get("title") or "delete"), enabled=opts.use_guard):
             ok_del, detail = _perform_sidebar_row_delete_cua(
-                pid, win_id, target_row, session, win_geom=win_geom, allow_untagged=allow_untagged
+                pid, win_id, target_row, session, win_geom=win_geom, allow_untagged=allow_untagged, allow_retire_mgmt=allow_retire_mgmt
             )
         if not is_secondary_win and parent_conv_ident and parent_conv_ident != found_ident:
             _restore_selected_conversation(pid, win_id, parent_conv_ident, session)
@@ -7987,11 +8009,12 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
             cleanup_sidecars(root, jid)
             return {"id": jid, "outcome": "review"}
         tracker_error = ""
-        try:
-            register_in_tracker(job, conv, final_title)
-        except Exception as exc:  # keep the job done: it IS dispatched
-            tracker_error = str(exc)
-            log(f"QUEUE tracker-register-failed {jid}: {exc}")
+        if not job.get("allow_mgmt_title"):
+            try:
+                register_in_tracker(job, conv, final_title)
+            except Exception as exc:  # keep the job done: it IS dispatched
+                tracker_error = str(exc)
+                log(f"QUEUE tracker-register-failed {jid}: {exc}")
         job["finished_at"] = time.time()
         job["result"] = {"conversation_id": conv, "title": final_title, "tracker_error": tracker_error}
         add_history(job, "dispatched", conv)
@@ -8012,6 +8035,7 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
                 "priority": 90,
                 "urgent": False,
                 "title": final_title,
+                "allow_mgmt_rename": bool(job.get("allow_mgmt_title", False)),
                 "conversation_id": conv,
                 "match_title": verify_match,
                 "close_tracker": False,
@@ -8319,6 +8343,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--dedupe-key", default="")
     a.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     a.add_argument("--allow-missing-dir", action="store_true")
+    a.add_argument("--allow-mgmt-title", action="store_true", help="Allow [管理] <Title> for management orchestrator handoff (skips task tracker).")
     a.add_argument("--force", action="store_true", help="Skip duplicate detection.")
 
     rn = sub.add_parser("rename", help="Enqueue a pure-background Gemini.app sidebar rename job (exempt from quota/open_cap).")
@@ -8350,6 +8375,7 @@ def build_parser() -> argparse.ArgumentParser:
     dl.add_argument("--max-delete", type=int, default=50, help="Maximum conversations to delete in batch mode (default 50).")
     dl.add_argument("--allow-global-prefix", action="store_true", help="Allow cross-project bare terminal prefixes like '[已完成]' or '[已废弃]' ([管理] and [进行中] remain 100%% immune).")
     dl.add_argument("--allow-untagged", action="store_true", help="Allow deleting an untagged conversation ONLY with explicit --conversation-id (never overrides [管理] or [进行中]/[阻塞]).")
+    dl.add_argument("--allow-retire-mgmt", action="store_true", help="Allow retiring a single [管理] conversation ONLY with explicit --conversation-id (forbidden with --prefix).")
     dl.add_argument("--close-tracker", dest="close_tracker", action="store_true", default=True, help="Close deleted conversations in gemini-task-tracker (default: enabled).")
     dl.add_argument("--no-close-tracker", dest="close_tracker", action="store_false", help="Do not touch gemini-task-tracker.")
     dl.add_argument("--summary", default="", help="Optional close summary for gemini-task-tracker.")
