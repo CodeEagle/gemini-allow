@@ -2934,5 +2934,690 @@ class DynamicRuntimeConfigTests(unittest.TestCase):
             self.assertEqual(st["max_open_source"], "cli_or_default")
 
 
+class NSOpenPanelTruncationAndSecondaryWindowTests(unittest.TestCase):
+    """Regression coverage for the 4 telemetry-verified NSOpenPanel & secondary-window root causes."""
+
+    def setUp(self) -> None:
+        q._NEW_WINDOW_MENU_UNSUPPORTED = False
+        q._reset_active_trace()
+
+    def tearDown(self) -> None:
+        q._NEW_WINDOW_MENU_UNSUPPORTED = False
+        q._reset_active_trace()
+
+    def test_rc1_large_dir_shallow_scan_hits_pathtextfield_and_okbutton_without_truncation(self) -> None:
+        """Root Cause 1b: >800 Finder file rows truncate full DFS scan, but shallow max_depth=7/6 targeted scans hit PathTextField & OKButton."""
+        target_dir = "/Volumes/WorkSSD/large-workspace"
+        file_list_rows = [
+            {"role": "AXTextField", "value": f"item_{i:04d}.txt", "element_token": f"tok_row_{i}"}
+            for i in range(800)
+        ]
+        state = {
+            "open_panel": False,
+            "goto_open": False,
+            "typed_path": "",
+            "chip": "Folders",
+            "open_panel_reads": [],
+        }
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 20.0):
+            if tool == "list_windows":
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if state["open_panel"]:
+                    wins.append({"window_id": 45430, "pid": 123, "layer": 0, "title": "Open", "identifier": "open-panel", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "tok_add":
+                    state["open_panel"] = True
+                elif tok == "tok_ok_shallow" and state["typed_path"] == target_dir and not state["goto_open"]:
+                    state["open_panel"] = False
+                    state["chip"] = "large-workspace"
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                state["goto_open"] = True
+                return True, {"effect": "applied"}, ""
+            if tool == "set_value" and state["goto_open"] and payload.get("element_token") == "tok_path_shallow":
+                state["typed_path"] = str(payload.get("value") or "")
+                return True, {"effect": "applied"}, ""
+            if tool == "press_key" and payload.get("key") == "return" and state["goto_open"]:
+                state["goto_open"] = False
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 45430:
+                state["open_panel_reads"].append((max_depth, query, max_elements, since))
+                if since == "latest":
+                    # Simulate non-delta full dump (> pre_total_els) or empty delta
+                    return True, [], ""
+                if max_depth == 7 and "PathTextField" in query and max_elements == 250:
+                    els_sh = [{"role": "AXTextField", "identifier": "NSSearchField", "placeholder": "Search", "element_token": "tok_search"}]
+                    if state["goto_open"]:
+                        els_sh.append(
+                            {
+                                "role": "AXTextField",
+                                "identifier": "PathTextField",
+                                "value": state["typed_path"] or "/Users/lincoln/",
+                                "focused": True,
+                                "element_token": "tok_path_shallow",
+                            }
+                        )
+                    return True, els_sh, "ShallowPathScan"
+                if max_depth == 6:
+                    # Shallow OKButton scan returns bottom Open button without 800-row Finder truncation
+                    return True, [
+                        {"role": "AXButton", "identifier": "OKButton", "label": "Open", "enabled": True, "element_token": "tok_ok_shallow"},
+                    ], "ShallowOkScan"
+                # Full DFS scan (max_depth=None, max_elements=800) is truncated by 800 Finder file-list items!
+                # Neither PathTextField nor OKButton appears in the first 800 elements.
+                return True, list(file_list_rows), "Truncated800FileRows"
+            if "Add new folder" in query:
+                return True, [{"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add"}], "menu"
+            return True, [{"role": "AXButton", "label": state["chip"], "enabled": True, "element_token": "tok_folders"}], state["chip"]
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            ok, reason = q._attach_one_folder_cua(123, 1, target_dir, "s-rc1-large")
+
+        self.assertTrue(ok, reason)
+        self.assertEqual(state["typed_path"], target_dir)
+        self.assertEqual(state["chip"], "large-workspace")
+        # Confirm shallow targeted scan (max_depth=7, max_elements=250) was issued
+        self.assertTrue(
+            any(
+                md == 7 and "PathTextField|Go to|goto|path|前往|路径|AXSheet|AXTextField|AXComboBox" == qry and me == 250
+                for md, qry, me, _ in state["open_panel_reads"]
+            ),
+            f"expected max_depth=7 shallow PathTextField scan, got {state['open_panel_reads']}",
+        )
+
+    def test_rc1_home_shortcut_shallow_okbutton_and_forbids_blind_return_when_okbutton_missing(self) -> None:
+        """Root Cause 1a: _try_home_shortcut_attach uses shallow max_depth=6 OKButton scan and NEVER sends blind Return when hm_ok_btn is None."""
+        home_dir = str(Path.home())
+        home_name = Path(home_dir).name
+        truncated_rows = [
+            {"role": "AXTextField", "value": f"home_file_{i}.md", "element_token": f"hf_{i}"}
+            for i in range(800)
+        ]
+
+        # Subcase A: Full scan truncated at 800 rows, shallow max_depth=6 finds '打开' button -> attaches immediately
+        st_a = {"open_panel": False, "at_home": False, "chip": "Folders"}
+
+        def fake_cua_a(tool: str, payload: dict, timeout_s: float = 20.0):
+            if tool == "list_windows":
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if st_a["open_panel"]:
+                    wins.append({"window_id": 45431, "pid": 123, "layer": 0, "title": "打开", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "tok_add":
+                    st_a["open_panel"] = True
+                elif tok == "tok_hm_ok_shallow" and st_a["at_home"]:
+                    st_a["open_panel"] = False
+                    st_a["chip"] = home_name
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "h"]:
+                st_a["at_home"] = True
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read_a(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 45431:
+                if max_depth == 6 and query:
+                    return True, [{"role": "AXButton", "label": "打开", "enabled": True, "element_token": "tok_hm_ok_shallow"}], "shallow6"
+                return True, list(truncated_rows), "truncated800"
+            if "Add new folder" in query:
+                return True, [{"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add"}], "menu"
+            return True, [{"role": "AXButton", "label": st_a["chip"], "enabled": True, "element_token": "tok_folders"}], st_a["chip"]
+
+        # Note: use new=fake_cua_a (plain function without _mock_name) to exercise live fast_pre_goto path!
+        with mock.patch.object(q, "cua_call", new=fake_cua_a), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_a), \
+             mock.patch.object(q.time, "sleep"):
+            ok_a, reason_a = q._attach_one_folder_cua(123, 1, home_dir, "s-rc1-hm-ok")
+        self.assertTrue(ok_a, reason_a)
+        self.assertEqual(st_a["chip"], home_name)
+
+        # Subcase B: hm_ok_btn is None across all scans -> MUST NOT send press_key('return') during Home shortcut!
+        st_b = {
+            "open_panel": False,
+            "in_home_shortcut": False,
+            "goto_open": False,
+            "blind_returns_during_home": 0,
+            "typed_path": "",
+            "chip": "Folders",
+        }
+
+        def fake_cua_b(tool: str, payload: dict, timeout_s: float = 20.0):
+            if tool == "list_windows":
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if st_b["open_panel"]:
+                    wins.append({"window_id": 45432, "pid": 123, "layer": 0, "title": "Open", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "tok_add":
+                    st_b["open_panel"] = True
+                elif tok == "tok_goto_ok" and st_b["typed_path"] == home_dir:
+                    st_b["open_panel"] = False
+                    st_b["chip"] = home_name
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "h"]:
+                st_b["in_home_shortcut"] = True
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                st_b["in_home_shortcut"] = False
+                st_b["goto_open"] = True
+                return True, {"effect": "applied"}, ""
+            if tool == "press_key" and payload.get("key") == "return":
+                if st_b["in_home_shortcut"] and not st_b["goto_open"]:
+                    st_b["blind_returns_during_home"] += 1
+                    # If blind return were sent, it would enter a subfolder or close panel!
+                    st_b["open_panel"] = False
+                elif st_b["goto_open"]:
+                    st_b["goto_open"] = False
+                return True, {"effect": "applied"}, ""
+            if tool == "set_value" and st_b["goto_open"]:
+                st_b["typed_path"] = str(payload.get("value") or "")
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read_b(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 45432:
+                if st_b["in_home_shortcut"]:
+                    # OKButton temporarily missing / truncated -> hm_ok_btn is None
+                    return True, [{"role": "AXTextField", "value": "SubfolderA", "element_token": "sub1"}], "no_ok"
+                els = []
+                if st_b["goto_open"]:
+                    els.append({"role": "AXTextField", "identifier": "PathTextField", "value": st_b["typed_path"], "element_token": "tok_pf"})
+                if st_b["typed_path"] == home_dir and not st_b["goto_open"]:
+                    els.append({"role": "AXButton", "identifier": "OKButton", "label": "Open", "enabled": True, "element_token": "tok_goto_ok"})
+                return True, els, "goto"
+            if "Add new folder" in query:
+                return True, [{"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add"}], "menu"
+            return True, [{"role": "AXButton", "label": st_b["chip"], "enabled": True, "element_token": "tok_folders"}], st_b["chip"]
+
+        with mock.patch.object(q, "cua_call", new=fake_cua_b), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_b), \
+             mock.patch.object(q.time, "sleep"):
+            ok_b, reason_b = q._attach_one_folder_cua(123, 1, home_dir, "s-rc1-no-blind-ret")
+        self.assertTrue(ok_b, reason_b)
+        self.assertEqual(st_b["blind_returns_during_home"], 0)
+        self.assertEqual(st_b["typed_path"], home_dir)
+
+    def test_rc2_popup_win_coord_click_reopens_nsopenpanel_after_close_or_window_not_found(self) -> None:
+        """Root Cause 2: layer-101 popup_win coordinate click reopens NSOpenPanel & refreshes open_wid when panel closes or hits window_not_found."""
+        home_dir = str(Path.home())
+        home_name = Path(home_dir).name
+
+        # Subcase A: add_item is None (layer-101 popup_win els_count=0); fast_pre_goto closes first panel (45430),
+        # _open_nsopenpanel_from_folders_menu(reopen_menu=True) reopens via popup_win relative coords -> new wid 45500!
+        st_a = {
+            "popup_open": False,
+            "open_wid": None,
+            "next_open_wid": 45430,
+            "goto_open": False,
+            "typed_path": "",
+            "chip": "Folders",
+            "cmd_shift_g_targets": [],
+            "coord_clicks": 0,
+        }
+
+        def fake_cua_a(tool: str, payload: dict, timeout_s: float = 20.0):
+            if tool == "list_windows":
+                wins = [
+                    {
+                        "window_id": 1,
+                        "pid": 123,
+                        "layer": 0,
+                        "title": "Gemini",
+                        "is_on_screen": True,
+                        "bounds": {"x": 100, "y": 100, "width": 1200, "height": 900},
+                    }
+                ]
+                if st_a["popup_open"]:
+                    wins.append(
+                        {
+                            "window_id": 45444,
+                            "pid": 123,
+                            "layer": 101,
+                            "title": "",
+                            "is_on_screen": True,
+                            "bounds": {"x": 220, "y": 260, "width": 360, "height": 420},
+                        }
+                    )
+                if st_a["open_wid"] is not None:
+                    wins.append(
+                        {
+                            "window_id": st_a["open_wid"],
+                            "pid": 123,
+                            "layer": 0,
+                            "title": "Open",
+                            "identifier": "open-panel",
+                            "is_on_screen": True,
+                        }
+                    )
+                return True, {"windows": wins}, ""
+            if tool == "get_window_state" and payload.get("include_screenshot"):
+                return True, {"screenshot_width": 1200, "screenshot_height": 900}, ""
+            if tool == "click":
+                if payload.get("element_token") == "tok_folders":
+                    st_a["popup_open"] = True
+                    return True, {"effect": "applied"}, ""
+                if "x" in payload and "y" in payload and st_a["popup_open"]:
+                    st_a["coord_clicks"] += 1
+                    st_a["popup_open"] = False
+                    st_a["open_wid"] = st_a["next_open_wid"]
+                    st_a["next_open_wid"] = 45500
+                    return True, {"effect": "applied"}, ""
+                if payload.get("element_token") == "tok_hm_ok_bad" and st_a["open_wid"] == 45430:
+                    # Simulate first NSOpenPanel (45430) closing unexpectedly without attaching chip!
+                    st_a["open_wid"] = None
+                    return True, {"effect": "applied"}, ""
+                if payload.get("element_token") == "tok_ok_45500" and st_a["open_wid"] == 45500 and st_a["typed_path"] == home_dir:
+                    st_a["open_wid"] = None
+                    st_a["chip"] = home_name
+                    return True, {"effect": "applied"}, ""
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                tgt_wid = (payload.get("target") or {}).get("window_id")
+                st_a["cmd_shift_g_targets"].append(tgt_wid)
+                if tgt_wid == 45430:
+                    return False, {}, "window_not_found: Window 45430 closed"
+                st_a["goto_open"] = True
+                return True, {"effect": "applied"}, ""
+            if tool == "set_value" and st_a["goto_open"]:
+                st_a["typed_path"] = str(payload.get("value") or "")
+                return True, {"effect": "applied"}, ""
+            if tool == "press_key" and payload.get("key") == "return" and st_a["goto_open"]:
+                st_a["goto_open"] = False
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read_a(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 45444:
+                # Layer-101 SwiftUI popup has 0 AX elements -> add_item is None, forcing popup_win coordinate click!
+                return True, [], ""
+            if wid == 45430:
+                return True, [{"role": "AXButton", "identifier": "OKButton", "label": "Open", "enabled": True, "element_token": "tok_hm_ok_bad"}], "op1"
+            if wid == 45500:
+                els = [{"role": "AXButton", "identifier": "OKButton", "label": "Open", "enabled": True, "element_token": "tok_ok_45500"}]
+                if st_a["goto_open"]:
+                    els.append({"role": "AXTextField", "identifier": "PathTextField", "value": st_a["typed_path"], "element_token": "tok_pf_45500"})
+                return True, els, "op2"
+            if "Add new folder" in query:
+                return True, [], ""
+            return True, [{"role": "AXButton", "label": st_a["chip"], "enabled": True, "element_token": "tok_folders"}], st_a["chip"]
+
+        with mock.patch.object(q, "cua_call", new=fake_cua_a), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_a), \
+             mock.patch.object(q.time, "sleep"):
+            ok_a, reason_a = q._attach_one_folder_cua(123, 1, home_dir, "s-rc2-popup-reopen")
+
+        self.assertTrue(ok_a, reason_a)
+        self.assertEqual(st_a["coord_clicks"], 2)  # Opened 45430, then reopened 45500 via popup_win coords!
+        self.assertNotIn(45430, st_a["cmd_shift_g_targets"])  # NEVER sent Cmd+Shift+G to dead 45430!
+        self.assertEqual(st_a["cmd_shift_g_targets"], [45500])
+
+        # Subcase B: Mid-goto_attempts window_not_found on non-home folder reopens via popup_win and refreshes open_wid
+        ext_dir = "/Volumes/WorkSSD/subproj"
+        st_b = {
+            "popup_open": False,
+            "open_wid": None,
+            "next_open_wid": 45430,
+            "goto_open": False,
+            "typed_path": "",
+            "chip": "Folders",
+            "cmd_shift_g_targets": [],
+        }
+
+        def fake_cua_b(tool: str, payload: dict, timeout_s: float = 20.0):
+            if tool == "list_windows":
+                wins = [
+                    {
+                        "window_id": 1,
+                        "pid": 123,
+                        "layer": 0,
+                        "title": "Gemini",
+                        "is_on_screen": True,
+                        "bounds": {"x": 0, "y": 0, "width": 1200, "height": 900},
+                    }
+                ]
+                if st_b["popup_open"]:
+                    wins.append(
+                        {
+                            "window_id": 45445,
+                            "pid": 123,
+                            "layer": 101,
+                            "title": "",
+                            "is_on_screen": True,
+                            "bounds": {"x": 150, "y": 200, "width": 360, "height": 420},
+                        }
+                    )
+                if st_b["open_wid"] is not None:
+                    wins.append({"window_id": st_b["open_wid"], "pid": 123, "layer": 0, "title": "Open", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "get_window_state" and payload.get("include_screenshot"):
+                return True, {"screenshot_width": 1200, "screenshot_height": 900}, ""
+            if tool == "click":
+                if payload.get("element_token") == "tok_folders":
+                    st_b["popup_open"] = True
+                elif "x" in payload and "y" in payload and st_b["popup_open"]:
+                    st_b["popup_open"] = False
+                    st_b["open_wid"] = st_b["next_open_wid"]
+                    st_b["next_open_wid"] = 45600
+                elif payload.get("element_token") == "tok_ok_45600" and st_b["open_wid"] == 45600:
+                    st_b["open_wid"] = None
+                    st_b["chip"] = "subproj"
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                tgt_wid = (payload.get("target") or {}).get("window_id")
+                st_b["cmd_shift_g_targets"].append(tgt_wid)
+                if tgt_wid == 45430:
+                    st_b["open_wid"] = None
+                    return False, {}, "window_not_found: Window 45430 vanished"
+                st_b["goto_open"] = True
+                return True, {"effect": "applied"}, ""
+            if tool == "set_value" and st_b["goto_open"]:
+                st_b["typed_path"] = str(payload.get("value") or "")
+                return True, {"effect": "applied"}, ""
+            if tool == "press_key" and payload.get("key") == "return" and st_b["goto_open"]:
+                st_b["goto_open"] = False
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read_b(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 45445:
+                return True, [], ""
+            if wid == 45430:
+                return True, [], ""
+            if wid == 45600:
+                els = [{"role": "AXButton", "identifier": "OKButton", "label": "Open", "enabled": True, "element_token": "tok_ok_45600"}]
+                if st_b["goto_open"]:
+                    els.append({"role": "AXTextField", "identifier": "PathTextField", "value": st_b["typed_path"], "element_token": "tok_pf_45600"})
+                return True, els, "op45600"
+            if "Add new folder" in query:
+                return True, [], ""
+            return True, [{"role": "AXButton", "label": st_b["chip"], "enabled": True, "element_token": "tok_folders"}], st_b["chip"]
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_b), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_b), \
+             mock.patch.object(q.time, "sleep"):
+            ok_b, reason_b = q._attach_one_folder_cua(123, 1, ext_dir, "s-rc2-wnf-mid")
+
+        self.assertTrue(ok_b, reason_b)
+        self.assertEqual(st_b["cmd_shift_g_targets"], [45430, 45600])
+        self.assertEqual(st_b["chip"], "subproj")
+
+    def test_rc3_lingering_layer0_open_panel_dismissed_and_never_scanned_as_folders_popup(self) -> None:
+        """Root Cause 3: Lingering layer=0 'Open' window is dismissed via Escape before Folders click, and layer=0 / 'Open' windows are strictly skipped in popup scan."""
+        home_dir = str(Path.home())
+        home_name = Path(home_dir).name
+
+        # Verify _non_settings_windows also filters lingering Open / open-panel windows
+        wins_raw = [
+            {"window_id": 101, "pid": 123, "layer": 0, "title": "Gemini", "width": 1200, "is_on_screen": True},
+            {"window_id": 45449, "pid": 123, "layer": 0, "title": "Open", "width": 900, "is_on_screen": True},
+            {"window_id": 45450, "pid": 123, "layer": 0, "title": "打开", "width": 900, "is_on_screen": True},
+            {"window_id": 45451, "pid": 123, "layer": 0, "title": "", "identifier": "open-panel", "width": 900, "is_on_screen": True},
+        ]
+        self.assertEqual([w["window_id"] for w in q._non_settings_windows(wins_raw, expected_pid=123)], [101])
+
+        state = {
+            "stale_open_alive": True,
+            "escape_targets": [],
+            "folders_clicked": False,
+            "clicked_tokens": [],
+            "scanned_popup_wids": [],
+            "chip": "Folders",
+        }
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 20.0):
+            if tool == "press_key" and payload.get("key") == "escape":
+                tgt_wid = (payload.get("target") or {}).get("window_id")
+                state["escape_targets"].append((tgt_wid, state["folders_clicked"]))
+                if tgt_wid == 45449 and not state["folders_clicked"]:
+                    state["stale_open_alive"] = False
+                return True, {"effect": "applied"}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                state["clicked_tokens"].append(tok)
+                if tok == "tok_folders":
+                    state["folders_clicked"] = True
+                elif tok == "tok_real_popup_home":
+                    state["chip"] = home_name
+                return True, {"effect": "applied"}, ""
+            if tool == "list_windows":
+                wins = [
+                    {"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True},
+                    # Another normal layer=0 Gemini window that must ALSO be skipped by Folders popup scan
+                    {"window_id": 2, "pid": 123, "layer": 0, "title": "Gemini Secondary", "is_on_screen": True},
+                ]
+                if state["stale_open_alive"]:
+                    wins.append({"window_id": 45449, "pid": 123, "layer": 0, "title": "Open", "is_on_screen": True})
+                if state["folders_clicked"]:
+                    # Even if an 'Open' titled window appeared at non-zero layer alongside real layer-101 popup, skip it!
+                    wins.append({"window_id": 45499, "pid": 123, "layer": 101, "title": "Open", "bounds": {"width": 800, "height": 600}, "is_on_screen": True})
+                    wins.append({"window_id": 45444, "pid": 123, "layer": 101, "title": "", "bounds": {"width": 320, "height": 420}, "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid in (2, 45449, 45499):
+                state["scanned_popup_wids"].append(wid)
+                # Poison trap: Finder sidebar AXCell labeled home_name ('lincoln')
+                return True, [
+                    {"role": "AXCell", "label": home_name, "element_token": f"tok_poison_axcell_{wid}"},
+                ], "FinderSidebarPoison"
+            if wid == 45444:
+                state["scanned_popup_wids"].append(wid)
+                return True, [
+                    {"role": "AXButton", "label": home_name, "element_token": "tok_real_popup_home"},
+                ], "RealFoldersPopup"
+            if query == "action-button-1|Allow|允许|Connect|连接|Trust|信任":
+                return True, [], ""
+            return True, [{"role": "AXButton", "label": state["chip"], "enabled": True, "element_token": "tok_folders"}], state["chip"]
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            ok, reason = q._attach_one_folder_cua(123, 1, home_dir, "s-rc3-stale-open")
+
+        self.assertTrue(ok, reason)
+        # 1) Lingering Open panel (45449) was dismissed with Escape BEFORE clicking Folders (folders_clicked == False)
+        self.assertIn((45449, False), state["escape_targets"])
+        self.assertFalse(state["stale_open_alive"])
+        # 2) Popup scan ONLY inspected real layer-101 popup 45444 — NEVER layer=0 win 2 or Open-titled 45449/45499
+        self.assertEqual(state["scanned_popup_wids"], [45444])
+        self.assertIn("tok_real_popup_home", state["clicked_tokens"])
+        self.assertFalse(any(str(t).startswith("tok_poison_axcell_") for t in state["clicked_tokens"]))
+
+    def test_rc4_env_var_compat_launchd_dual_vars_and_user_draft_auto_switches_to_secondary_window(self) -> None:
+        """Root Cause 4: GEMINI_QUEUE_TRY_NEW_WINDOW/SPAWN_NEW_WINDOW dual support, install-launchd writes both, and primary draft auto-spawns/switches to secondary window."""
+        import plistlib
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_home = base / "fake_home"
+            state_dir = base / "state"
+            repo = base / "repo"
+            fake_home.mkdir(parents=True)
+            repo.mkdir(parents=True)
+
+            # 4a-1) cmd_install_launchd writes BOTH GEMINI_QUEUE_TRY_NEW_WINDOW=1 and GEMINI_QUEUE_SPAWN_NEW_WINDOW=1
+            fake_proc = mock.MagicMock(returncode=0, stdout="", stderr="")
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir), "GEMINI_DISPATCH_QUEUE_QUIET": "1"}), \
+                 mock.patch.object(q.Path, "home", return_value=fake_home), \
+                 mock.patch.object(q.subprocess, "run", return_value=fake_proc):
+                ns_inst = q.build_parser().parse_args(["install-launchd", "--interval", "30", "--max-open", "7"])
+                rc_inst, res_inst = q.cmd_install_launchd(ns_inst)
+                self.assertEqual(rc_inst, 0, res_inst)
+                plist_data = plistlib.loads(Path(res_inst["plist"]).read_bytes())
+                env_vars = plist_data["EnvironmentVariables"]
+                self.assertEqual(env_vars.get("GEMINI_QUEUE_TRY_NEW_WINDOW"), "1")
+                self.assertEqual(env_vars.get("GEMINI_QUEUE_SPAWN_NEW_WINDOW"), "1")
+                self.assertEqual(env_vars.get("GEMINI_QUEUE_KEEP_SECONDARY_WINDOW"), "1")
+
+            # 4a-2) GEMINI_QUEUE_TRY_NEW_WINDOW=1 alone triggers proactive secondary window in offscreen_gemini_workspace
+            proactive_state = {"sec_spawned": False}
+
+            def fake_cua_proactive(tool: str, payload: dict, timeout_s: float = 20.0):
+                if tool == "invoke_menu" and payload.get("path") == ["File", "New Window"]:
+                    proactive_state["sec_spawned"] = True
+                    return True, {}, ""
+                if tool == "list_windows":
+                    wins = [{"pid": 777, "bundle_id": q.GEMINI_BUNDLE_ID, "window_id": 101, "title": "Gemini", "width": 1400, "is_on_screen": True}]
+                    if proactive_state["sec_spawned"]:
+                        wins.append({"pid": 777, "bundle_id": q.GEMINI_BUNDLE_ID, "window_id": 202, "title": "Gemini", "width": 1200, "is_on_screen": True})
+                    return True, {"windows": wins}, ""
+                if tool == "get_window_state":
+                    wid = payload.get("window_id")
+                    return True, {
+                        "snapshot_id": f"sp{wid}",
+                        "elements": [
+                            {"role": "AXButton", "label": "New chat", "element_token": f"sp{wid}:1"},
+                            {"role": "AXTextArea", "identifier": "chat_input_text_field", "value": "Assign a task", "element_token": f"sp{wid}:2"},
+                        ],
+                    }, ""
+                return True, {}, ""
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+                    "GEMINI_QUEUE_TRY_NEW_WINDOW": "1",
+                },
+                clear=False,
+            ):
+                os.environ.pop("GEMINI_QUEUE_SPAWN_NEW_WINDOW", None)
+                self.assertTrue(q._should_try_new_window())
+                with mock.patch.object(q, "resolve_cua_bin", return_value="/fake/cua"), \
+                     mock.patch.object(q, "probe_gemini_pids", return_value={777}), \
+                     mock.patch.object(q, "cua_call", side_effect=fake_cua_proactive), \
+                     mock.patch.object(q.time, "sleep"):
+                    with q.offscreen_gemini_workspace("job_try_env", enabled=True) as wctx:
+                        self.assertEqual(wctx["window_id"], 202)
+                        self.assertTrue(wctx["secondary_window"])
+                        self.assertFalse(wctx["has_user_draft"])
+
+            # 4b-1) Primary window has unsent user draft + invoke_menu unsupported -> Cmd+N fallback spawns secondary window 303
+            #       and run_job dispatches cleanly instead of looping deferred_user_draft!
+            draft_state = {"cmd_n_spawned": False, "tools_on_101": []}
+
+            def fake_cua_draft_escape(tool: str, payload: dict, timeout_s: float = 20.0):
+                tgt_wid = (payload.get("target") or {}).get("window_id") or payload.get("window_id")
+                if tgt_wid == 101:
+                    draft_state["tools_on_101"].append(tool)
+                if tool == "invoke_menu":
+                    return False, {}, "menu_item_not_found"
+                if tool == "hotkey" and payload.get("keys") == ["cmd", "n"]:
+                    draft_state["cmd_n_spawned"] = True
+                    return True, {"effect": "applied"}, ""
+                if tool == "list_windows":
+                    wins = [{"pid": 777, "bundle_id": q.GEMINI_BUNDLE_ID, "window_id": 101, "title": "[管理] 总控", "width": 1400, "is_on_screen": True}]
+                    if draft_state["cmd_n_spawned"]:
+                        wins.append({"pid": 777, "bundle_id": q.GEMINI_BUNDLE_ID, "window_id": 303, "title": "Gemini", "width": 1200, "is_on_screen": True})
+                    return True, {"windows": wins}, ""
+                if tool == "get_window_state":
+                    if payload.get("window_id") == 101:
+                        return True, {
+                            "snapshot_id": "s101",
+                            "elements": [
+                                {"role": "AXButton", "label": "New chat", "element_token": "s101:1"},
+                                {"role": "AXRow", "identifier": "sidebar.conversation.c_mgmt", "label": "[管理] 总控", "selected": True, "element_token": "s101:2"},
+                                {"role": "AXTextArea", "identifier": "chat_input_text_field", "value": "我正在主窗口输入长草稿，绝不能阻塞或覆盖", "element_token": "s101:3"},
+                                {"role": "AXButton", "identifier": "send_button", "label": "Submit", "enabled": True, "element_token": "s101:4"},
+                            ],
+                        }, ""
+                    return True, {
+                        "snapshot_id": "s303",
+                        "elements": [
+                            {"role": "AXButton", "label": "New chat", "element_token": "s303:1"},
+                            {"role": "AXRow", "identifier": "sidebar.conversation.c_mgmt", "label": "[管理] 总控", "element_token": "s303:2"},
+                            {"role": "AXTextArea", "identifier": "chat_input_text_field", "value": "Assign a task", "element_token": "s303:3"},
+                        ],
+                    }, ""
+                return True, {}, ""
+
+            dispatched_wids: list[int] = []
+
+            def fake_exec_on_sec(job, pfile, opts, workspace_ctx=None):
+                wctx_in = workspace_ctx or {}
+                dispatched_wids.append(int(wctx_in.get("window_id") or 0))
+                return 0, json.dumps({"status": "dispatched", "conversation_id": "c_from_sec303", "title": job["title"]})
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+                },
+                clear=False,
+            ):
+                os.environ.pop("GEMINI_QUEUE_TRY_NEW_WINDOW", None)
+                os.environ.pop("GEMINI_QUEUE_SPAWN_NEW_WINDOW", None)
+                q.ensure_dirs(q.queue_root())
+                rc_add, added = q.cmd_add(
+                    add_args(title="[进行中][Demo]主窗草稿自动切副窗", dir=str(repo), prompt="dispatch in secondary win", no_home=True, force=True)
+                )
+                self.assertEqual(rc_add, 0, added)
+                job_obj = q.read_json(q.job_file(q.queue_root(), "pending", added["id"]))
+                assert job_obj is not None
+
+                with mock.patch.object(q, "resolve_cua_bin", return_value="/fake/cua"), \
+                     mock.patch.object(q, "probe_gemini_pids", return_value={777}), \
+                     mock.patch.object(q, "cua_call", side_effect=fake_cua_draft_escape), \
+                     mock.patch.object(q, "dispatch_executor", side_effect=fake_exec_on_sec), \
+                     mock.patch.object(q, "register_in_tracker", return_value={}), \
+                     mock.patch.object(q.time, "sleep"):
+                    out_escape = q.run_job(
+                        q.queue_root(),
+                        job_obj,
+                        q.Options(use_guard=False, use_agent_display=True),
+                    )
+
+                self.assertEqual(out_escape["outcome"], "dispatched", out_escape)
+                self.assertEqual(dispatched_wids, [303])
+                self.assertTrue(draft_state["cmd_n_spawned"])
+                # Primary window 101 was NEVER clicked or typed into!
+                self.assertNotIn("click", draft_state["tools_on_101"])
+                self.assertNotIn("set_value", draft_state["tools_on_101"])
+
+            # 4b-2) When secondary window is explicitly forbidden (GEMINI_QUEUE_TRY_NEW_WINDOW=0), primary draft safely defers
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+                    "GEMINI_QUEUE_TRY_NEW_WINDOW": "0",
+                },
+                clear=False,
+            ):
+                os.environ.pop("GEMINI_QUEUE_SPAWN_NEW_WINDOW", None)
+                self.assertFalse(q._allow_new_window_on_user_draft())
+                rc_add2, added2 = q.cmd_add(
+                    add_args(title="[进行中][Demo]禁副窗保留草稿退避", dir=str(repo), prompt="defer when disabled", no_home=True, force=True)
+                )
+                self.assertEqual(rc_add2, 0, added2)
+                job_obj2 = q.read_json(q.job_file(q.queue_root(), "pending", added2["id"]))
+                assert job_obj2 is not None
+                draft_state["cmd_n_spawned"] = False
+
+                with mock.patch.object(q, "resolve_cua_bin", return_value="/fake/cua"), \
+                     mock.patch.object(q, "probe_gemini_pids", return_value={777}), \
+                     mock.patch.object(q, "cua_call", side_effect=fake_cua_draft_escape), \
+                     mock.patch.object(q.time, "sleep"):
+                    out_defer = q.run_job(
+                        q.queue_root(),
+                        job_obj2,
+                        q.Options(use_guard=False, use_agent_display=True),
+                    )
+                self.assertEqual(out_defer["outcome"], "deferred_user_draft")
+
+
 if __name__ == "__main__":
     unittest.main()
