@@ -23,6 +23,16 @@ for arg in "$@"; do
     esac
 done
 
+REAL_HOME="$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+REAL_HOME="${REAL_HOME:-$HOME}"
+
+if [ "$HOME" != "$REAL_HOME" ] && [[ "$HOME" == *"/.gemini/users/"* ]]; then
+    echo "❌ 检测到当前在 Gemini Desktop 沙盒终端中运行（HOME=$HOME != $REAL_HOME），无法正确写入宿主机目录与 LaunchAgent。"
+    echo "   请在系统自带 Terminal / iTerm2 中执行："
+    echo "   bash \"$ROOT_DIR/scripts/install.sh\""
+    exit 1
+fi
+
 if [ "$MODE" = "dispatch" ]; then
     exec "$ROOT_DIR/scripts/install-dispatch.sh"
 fi

@@ -20,7 +20,14 @@ launchctl bootout "gui/$UID_NUM/$LEGACY_CRASH_BRIDGE_LABEL" 2>/dev/null || true
 rm -f "$PLIST_PATH" "$DISPATCH_PLIST_PATH" "$CRASH_BRIDGE_PLIST_PATH" "$LEGACY_CRASH_BRIDGE_PLIST_PATH"
 
 echo "==> 正在删除二进制、临时状态文件与组件入口软链..."
-rm -f "$BIN_PATH" "$HOME/.gemini-allow.STOP"
+rm -f "$BIN_PATH" \
+    "$HOME/.gemini-allow.STOP" \
+    "$HOME/.gemini-allow.NOAUTO" \
+    "$HOME/.gemini-allow.IGNORE_QUOTA" \
+    "$HOME/.gemini-allow.restart-state.json"
+rm -f "$HOME/Library/Logs/gemini-allow.stdout.log" \
+    "$HOME/Library/Logs/gemini-allow.stderr.log" \
+    "$HOME/Library/Logs/gemini-allow.log.1"
 rm -f "$HOME/.local/bin/gemini-dispatch-queue" "$HOME/.local/bin/gemini-dispatch-guard" "$HOME/.local/bin/gemini-task-tracker" "$HOME/.local/bin/ios-crash-bridge"
 
 echo "==> 正在清理 SwiftBar 插件符号链接..."

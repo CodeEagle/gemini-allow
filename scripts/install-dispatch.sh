@@ -49,11 +49,13 @@ else
   mkdir -p "$NEW_STATE_DIR"
 fi
 
-echo "==> [2/6] 安装双宿主版 SKILL.md、gemini-ui-map.md 与 gemini_dispatch_queue.py"
+echo "==> [2/6] 安装双宿主版 SKILL.md、gemini-ui-map.md 与全部队列/守卫/追踪脚本"
 mkdir -p "$NEW_SKILL_DIR/references" "$NEW_SKILL_DIR/scripts"
 cp "$SRC_SKILL_DIR/SKILL.md" "$NEW_SKILL_DIR/SKILL.md"
 cp "$SRC_SKILL_DIR/references/gemini-ui-map.md" "$NEW_SKILL_DIR/references/gemini-ui-map.md"
 cp "$SRC_SKILL_DIR/scripts/gemini_dispatch_queue.py" "$NEW_SKILL_DIR/scripts/gemini_dispatch_queue.py"
+cp "$SRC_SKILL_DIR/scripts/gemini_dispatch_guard.py" "$NEW_SKILL_DIR/scripts/gemini_dispatch_guard.py"
+cp "$SRC_SKILL_DIR/scripts/gemini_task_tracker.py" "$NEW_SKILL_DIR/scripts/gemini_task_tracker.py"
 chmod +x "$NEW_SKILL_DIR/scripts/"*.py
 
 # 让 guard 和 tracker 自动优先识别 ~/.local/state/gemini-dispatch
