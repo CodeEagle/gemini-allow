@@ -422,6 +422,106 @@ class GeminiTaskTrackerTests(unittest.TestCase):
             self.assertTrue(listed["db_accessible"])
             self.assertEqual(listed["tasks"][0]["local_db"]["max_message_index"], 3)
 
+    def test_patrol_no_ui_auto_reconcile_reclaims_missing_and_stale(self) -> None:
+        import argparse
+        import sqlite3
+        from unittest import mock
+
+        cache_base = self.root / "GeminiCacheRec"
+        user0 = cache_base / "user0"
+        logs_dir = self.root / "GeminiLogsRec"
+        user0.mkdir(parents=True)
+        logs_dir.mkdir(parents=True)
+
+        now_ts = 1_800_020_000.0
+        db_path = user0 / "ChatInfo2.store"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZLASTUPDATEDTIME REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE ZCHATMESSAGESTOREDMODEL (ZCHATUUID TEXT, ZMESSAGEINDEX INTEGER, ZISUSERTURN INTEGER, ZCREATEDTIME REAL, ZBYTESIZE INTEGER, ZHASTASKARTIFACTS INTEGER)"
+        )
+        conn.execute("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('u-live', 'c_live_run', ?)", (now_ts - 5.0,))
+        conn.execute("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('u-live', 2, 1, ?, 100, 0)", (now_ts - 5.0,))
+        conn.execute("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('u-stale', 'c_stale_zombie', ?)", (now_ts - 18000.0,))
+        conn.execute("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('u-stale', 4, 0, ?, 200, 0)", (now_ts - 18000.0,))
+        conn.execute("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('u-fresh', 'c_fresh_review', ?)", (now_ts - 300.0,))
+        conn.execute("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('u-fresh', 4, 0, ?, 200, 0)", (now_ts - 300.0,))
+        conn.commit()
+        conn.close()
+
+        self.env["GEMINI_CACHE_BASE"] = str(cache_base)
+        self.env["GEMINI_DIAG_LOGS_DIR"] = str(logs_dir)
+        self.env["GEMINI_TRACKER_ASSUME_NO_ACTIVE_PROC"] = "1"
+
+        sys.path.insert(0, str(SCRIPT_DIR))
+        import gemini_task_tracker as tracker
+
+        with mock.patch.dict(os.environ, self.env):
+            with mock.patch.object(tracker.time, "time", return_value=now_ts - 18000.0):
+                tracker.register_task_entry(conversation_id="c_stale_zombie", title="[进行中][Demo]超时僵尸")
+            with mock.patch.object(tracker.time, "time", return_value=now_ts - 300.0):
+                tracker.register_task_entry(conversation_id="c_live_run", title="[进行中][Demo]运行中")
+                tracker.register_task_entry(conversation_id="c_missing_db", title="[进行中][Demo]DB已删")
+                tracker.register_task_entry(conversation_id="c_fresh_review", title="[进行中][Demo]待审阅")
+
+            with mock.patch.object(tracker.time, "time", return_value=now_ts):
+                code, payload = tracker.cmd_patrol(
+                    argparse.Namespace(fixture=None, no_ui=True, auto_reconcile=True, stale_sec=14400.0)
+                )
+
+            self.assertEqual(code, tracker.EXIT_ACTIONABLE)
+            self.assertEqual(payload["reconciled_count"], 2)
+            rec_by_id = {r["conversation_id"]: r for r in payload["reconciled_tasks"]}
+            self.assertEqual(rec_by_id["c_missing_db"]["reason"], "auto-reconcile: missing_from_db")
+            self.assertEqual(rec_by_id["c_stale_zombie"]["reason"], "auto-reconcile: stale_no_active_process")
+            open_ids = {t["conversation_id"] for t in payload["open_tasks"]}
+            self.assertEqual(open_ids, {"c_live_run", "c_fresh_review"})
+
+    def test_patrol_ui_auto_reconcile_reclaims_terminal_and_missing(self) -> None:
+        import argparse
+        from unittest import mock
+
+        sys.path.insert(0, str(SCRIPT_DIR))
+        import gemini_task_tracker as tracker
+
+        with mock.patch.dict(os.environ, self.env):
+            tracker.register_task_entry(conversation_id="c_ui_term", title="[进行中][Demo]终态")
+            tracker.register_task_entry(conversation_id="c_ui_missing", title="[进行中][Demo]侧栏已删")
+            tracker.register_task_entry(conversation_id="c_ui_run", title="[进行中][Demo]活跃")
+
+            probe = {
+                "ok": True,
+                "pid": 123,
+                "window_id": 1,
+                "rows": {
+                    "c_ui_term": {
+                        "conversation_id": "c_ui_term",
+                        "title": "[已完成][Demo]终态",
+                        "title_status": "已完成",
+                        "ui_state": "idle",
+                    },
+                    "c_ui_run": {
+                        "conversation_id": "c_ui_run",
+                        "title": "[进行中][Demo]活跃",
+                        "title_status": "进行中",
+                        "ui_state": "in_progress",
+                    },
+                },
+            }
+            with mock.patch.object(tracker, "probe_sidebar", return_value=probe):
+                code, payload = tracker.cmd_patrol(
+                    argparse.Namespace(fixture=None, no_ui=False, auto_reconcile=True, stale_sec=14400.0)
+                )
+
+            self.assertEqual(code, tracker.EXIT_STILL_RUNNING)
+            self.assertEqual(payload["reconciled_count"], 2)
+            rec_by_id = {r["conversation_id"]: r for r in payload["reconciled_tasks"]}
+            self.assertEqual(rec_by_id["c_ui_term"]["status"], "已完成")
+            self.assertEqual(rec_by_id["c_ui_missing"]["status"], "已废弃")
+            self.assertEqual([t["conversation_id"] for t in payload["open_tasks"]], ["c_ui_run"])
+
 
 if __name__ == "__main__":
     unittest.main()

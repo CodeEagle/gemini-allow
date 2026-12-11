@@ -28,6 +28,7 @@ ALL_STATUSES = ACTIVE_STATUSES + TERMINAL_STATUSES
 
 DEFAULT_QUOTA_COOLDOWN_SEC = 4 * 3600
 DEFAULT_LEDGER_LOOKBACK_SEC = 4 * 3600
+DEFAULT_STALE_RECONCILE_SEC = 4 * 3600
 EXIT_QUOTA_EXHAUSTED = 40
 QUOTA_EXHAUSTED_RE = re.compile(
     r"额度耗尽|额度已用完|无额度|没有额度|达到.*上限|usage limit|quota.*exhausted|Tasks will be available again|任务将于.*恢复",
@@ -568,11 +569,21 @@ def probe_local_db_and_logs(
             byte_expr = "ZBYTESIZE" if "ZBYTESIZE" in msg_cols else "0"
             art_expr = "ZHASTASKARTIFACTS" if "ZHASTASKARTIFACTS" in msg_cols else "0"
 
-            info_rows = cur.execute(
-                "SELECT ZCHATUUID, ZROBINCONVERSATIONID, ZLASTUPDATEDTIME "
-                "FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID IS NOT NULL "
-                "ORDER BY ZLASTUPDATEDTIME DESC LIMIT 200"
-            ).fetchall()
+            if wanted:
+                placeholders = ",".join("?" for _ in wanted)
+                wanted_list = sorted(wanted)
+                info_rows = cur.execute(
+                    "SELECT ZCHATUUID, ZROBINCONVERSATIONID, ZLASTUPDATEDTIME "
+                    "FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID IS NOT NULL "
+                    f"AND (ZCHATUUID IN ({placeholders}) OR ZROBINCONVERSATIONID IN ({placeholders}))",
+                    wanted_list + wanted_list,
+                ).fetchall()
+            else:
+                info_rows = cur.execute(
+                    "SELECT ZCHATUUID, ZROBINCONVERSATIONID, ZLASTUPDATEDTIME "
+                    "FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID IS NOT NULL "
+                    "ORDER BY ZLASTUPDATEDTIME DESC LIMIT 200"
+                ).fetchall()
             for raw_uuid, raw_robin, raw_upd in info_rows:
                 cuuid = str(raw_uuid or "").strip()
                 robin = str(raw_robin or "").strip()
@@ -812,10 +823,75 @@ def cmd_list(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
 
 
+def _has_active_task_process(task: dict[str, Any]) -> bool:
+    """Return True if a live worker/agent process appears to be running for this task."""
+    if os.environ.get("GEMINI_TRACKER_ASSUME_NO_ACTIVE_PROC") == "1":
+        return False
+    conv_id = str(task.get("conversation_id") or "").strip()
+    worktree = str(task.get("worktree") or "").strip()
+    if not conv_id and not worktree:
+        return False
+    try:
+        proc = subprocess.run(["ps", "-axo", "args="], text=True, capture_output=True, check=False, timeout=4)
+        if proc.returncode != 0:
+            return False
+        for line in proc.stdout.splitlines():
+            if "gemini_task_tracker.py" in line or "gemini_dispatch_queue.py" in line:
+                continue
+            if conv_id and conv_id in line:
+                return True
+            if worktree and len(worktree) > 3 and worktree in line:
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _evaluate_auto_reconcile(
+    task: dict[str, Any],
+    *,
+    now: float,
+    stale_sec: float,
+    action: str,
+    db_accessible: bool,
+    db_rec: dict[str, Any] | None,
+    sidebar_row: dict[str, Any] | None,
+    no_ui: bool,
+) -> tuple[bool, str, str]:
+    """Decide whether an open ledger task is a zombie slot eligible for auto-reclamation."""
+    conv_id = str(task.get("conversation_id") or "").strip()
+    title_status = parse_title_status(str(task.get("title") or ""))
+    if sidebar_row is not None and sidebar_row.get("title_status") in TERMINAL_STATUSES and sidebar_row.get("ui_state") != "in_progress":
+        return True, str(sidebar_row["title_status"]), "auto-reconcile: sidebar_terminal"
+    if task.get("status") in TERMINAL_STATUSES:
+        return True, str(task["status"]), "auto-reconcile: ledger_terminal"
+    if title_status in TERMINAL_STATUSES:
+        return True, title_status, "auto-reconcile: title_terminal"
+    if db_accessible and conv_id and db_rec is None:
+        return True, "已废弃", "auto-reconcile: missing_from_db"
+    if not no_ui and sidebar_row is None and conv_id and (not db_accessible or db_rec is None):
+        return True, "已废弃", "auto-reconcile: missing_from_sidebar"
+    if action != "still_running" and not _has_active_task_process(task):
+        created_at = float(task.get("created_at") or 0.0)
+        updated_at = float(task.get("updated_at") or 0.0)
+        last_patrol_at = float(task.get("last_patrol_at") or 0.0)
+        db_upd = float((db_rec or {}).get("last_updated_at") or 0.0)
+        db_msg = float((db_rec or {}).get("latest_created_at") or 0.0)
+        candidates = [created_at, db_upd, db_msg]
+        if updated_at > 0.0 and abs(updated_at - last_patrol_at) > 1e-3:
+            candidates.append(updated_at)
+        last_ts = max(candidates)
+        if last_ts > 0.0 and (now - last_ts) >= stale_sec:
+            return True, "已废弃", "auto-reconcile: stale_no_active_process"
+    return False, "", ""
+
+
 def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    """CLI handler for read-only `patrol` (supports `--no-ui` zero-AX SQLite + log mode)."""
+    """CLI handler for read-only `patrol` (supports `--no-ui` zero-AX SQLite + log mode and `--auto-reconcile`)."""
     paths = get_paths()
     no_ui = bool(getattr(args, "no_ui", False))
+    auto_reconcile = bool(getattr(args, "auto_reconcile", False))
+    stale_sec = max(60.0, float(getattr(args, "stale_sec", DEFAULT_STALE_RECONCILE_SEC) or DEFAULT_STALE_RECONCILE_SEC))
     now = time.time()
 
     if no_ui:
@@ -831,6 +907,8 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "all_terminal": True,
                 "open_count": 0,
                 "actionable_count": 0,
+                "reconciled_count": 0,
+                "reconciled_tasks": [],
                 "open_tasks": [],
                 "actionable_tasks": [],
                 "untracked_active": [],
@@ -850,6 +928,8 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             }
         open_tasks_db: list[dict[str, Any]] = []
         actionable_db: list[dict[str, Any]] = []
+        reconciled_db: list[dict[str, Any]] = []
+        mutated_db = False
         with ledger_lock(paths["lock_file"]):
             ledger = load_ledger(paths["ledger_file"])
             for task in ledger["tasks"]:
@@ -859,10 +939,41 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 db_rec = db_probe["records"].get(conv_id) if conv_id else None
                 action = classify_db_patrol_action(db_rec, now=now)
                 git_info = probe_git_worktree(str(task.get("worktree") or ""))
+                do_close, close_status, close_reason = (
+                    _evaluate_auto_reconcile(
+                        task,
+                        now=now,
+                        stale_sec=stale_sec,
+                        action=action,
+                        db_accessible=True,
+                        db_rec=db_rec,
+                        sidebar_row=None,
+                        no_ui=True,
+                    )
+                    if auto_reconcile
+                    else (False, "", "")
+                )
                 task["last_patrol_at"] = now
                 if git_info is not None:
                     task["last_git"] = git_info
                 task["updated_at"] = now
+                mutated_db = True
+
+                if do_close:
+                    task["status"] = close_status
+                    task["closed"] = True
+                    task["closed_at"] = now
+                    task["close_summary"] = close_reason
+                    reconciled_db.append(
+                        {
+                            "id": task["id"],
+                            "conversation_id": conv_id,
+                            "status": close_status,
+                            "reason": close_reason,
+                        }
+                    )
+                    continue
+
                 report_item = {
                     "id": task["id"],
                     "conversation_id": conv_id,
@@ -876,17 +987,25 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 open_tasks_db.append(report_item)
                 if action != "still_running":
                     actionable_db.append(report_item)
-            if open_tasks_db:
+            if mutated_db:
                 save_ledger(paths["ledger_file"], ledger)
-        code_db = EXIT_ACTIONABLE if actionable_db else EXIT_STILL_RUNNING
+        all_terminal_db = len(open_tasks_db) == 0
+        if all_terminal_db:
+            code_db = EXIT_ALL_TERMINAL
+        elif actionable_db:
+            code_db = EXIT_ACTIONABLE
+        else:
+            code_db = EXIT_STILL_RUNNING
         return code_db, {
             "ok": True,
             "action": "patrol",
             "mode": "no_ui_sqlite",
             "checked_at": now,
-            "all_terminal": False,
+            "all_terminal": all_terminal_db,
             "open_count": len(open_tasks_db),
             "actionable_count": len(actionable_db),
+            "reconciled_count": len(reconciled_db),
+            "reconciled_tasks": reconciled_db,
             "open_tasks": open_tasks_db,
             "actionable_tasks": actionable_db,
             "untracked_active": [],
@@ -915,7 +1034,9 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         db_probe = probe_local_db_and_logs(wanted_conv_ids) if wanted_conv_ids else {"accessible": False, "records": {}}
         open_tasks: list[dict[str, Any]] = []
         actionable_tasks: list[dict[str, Any]] = []
+        reconciled_tasks: list[dict[str, Any]] = []
         tracked_conv_ids: set[str] = set()
+        mutated_ui = False
 
         for task in ledger["tasks"]:
             if task.get("closed"):
@@ -928,6 +1049,21 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             action = classify_patrol_action(row)
             git_info = probe_git_worktree(str(task.get("worktree") or ""))
 
+            do_close, close_status, close_reason = (
+                _evaluate_auto_reconcile(
+                    task,
+                    now=now,
+                    stale_sec=stale_sec,
+                    action=action,
+                    db_accessible=bool(db_probe.get("accessible")),
+                    db_rec=db_rec,
+                    sidebar_row=row,
+                    no_ui=False,
+                )
+                if auto_reconcile
+                else (False, "", "")
+            )
+
             task["last_patrol_at"] = now
             if row is not None:
                 task["last_sidebar_title"] = row["title"]
@@ -938,6 +1074,24 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if git_info is not None:
                 task["last_git"] = git_info
             task["updated_at"] = now
+            mutated_ui = True
+
+            if do_close:
+                task["status"] = close_status
+                task["closed"] = True
+                task["closed_at"] = now
+                task["close_summary"] = close_reason
+                if row is not None:
+                    task["title"] = row["title"]
+                reconciled_tasks.append(
+                    {
+                        "id": task["id"],
+                        "conversation_id": conv_id,
+                        "status": close_status,
+                        "reason": close_reason,
+                    }
+                )
+                continue
 
             report_item = {
                 "id": task["id"],
@@ -953,7 +1107,7 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if action != "still_running":
                 actionable_tasks.append(report_item)
 
-        if open_tasks:
+        if mutated_ui:
             save_ledger(paths["ledger_file"], ledger)
 
     untracked_active = [
@@ -982,6 +1136,8 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "all_terminal": all_terminal,
         "open_count": len(open_tasks),
         "actionable_count": len(actionable_tasks),
+        "reconciled_count": len(reconciled_tasks),
+        "reconciled_tasks": reconciled_tasks,
         "open_tasks": open_tasks,
         "actionable_tasks": actionable_tasks,
         "untracked_active": untracked_active,
@@ -1144,6 +1300,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-ui",
         action="store_true",
         help="Zero-UI mode: inspect ChatInfo2.store SQLite metadata, diagnostic*.log, and git worktrees without AX calls.",
+    )
+    p_patrol.add_argument(
+        "--auto-reconcile",
+        action="store_true",
+        help="Automatically close zombie ledger entries confirmed missing/terminal in DB/sidebar or stale without active process.",
+    )
+    p_patrol.add_argument(
+        "--stale-sec",
+        type=float,
+        default=DEFAULT_STALE_RECONCILE_SEC,
+        help=f"Stale age threshold in seconds for --auto-reconcile when no active process is found (default: {DEFAULT_STALE_RECONCILE_SEC}).",
     )
 
     p_close = sub.add_parser("close", help="Close a tracked task ONLY when it has reached a terminal state.")
