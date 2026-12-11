@@ -1542,7 +1542,7 @@ func scanWindow(
         var reachedUserBoundary = false
 
         for idx in stride(from: kids.count - 1, through: 0, by: -1) {
-            if foundAllow || visited >= maxNodes || consecutiveTimeouts >= 3 || rowsChecked >= 8 || invalidRowStreak >= 5 { break }
+            if foundAllow || visited >= maxNodes || consecutiveTimeouts >= 3 || (result.latestUserText.isEmpty ? rowsChecked >= 24 : rowsChecked >= 8) || invalidRowStreak >= 5 { break }
             if visited % 16 == 0 && Date() >= deadline {
                 result.timedOut = true
                 break
@@ -3844,6 +3844,82 @@ if probe {
     exit(0)
 }
 
+func findSidebarButtonByIdentifier(in window: AXUIElement, sidebarId: String) -> AXUIElement? {
+    guard !sidebarId.isEmpty else { return nil }
+    let deadline = Date().addingTimeInterval(0.45)
+    var outlines: [AXUIElement] = []
+    var finderVisited = 0
+    var timeouts = 0
+
+    func findOutline(_ el: AXUIElement, _ depth: Int) {
+        if !outlines.isEmpty || finderVisited >= 350 || timeouts >= 3 || Date() >= deadline || depth > 14 { return }
+        finderVisited += 1
+        let (role, _, err) = copyRoleAndId(el)
+        if err == .cannotComplete {
+            timeouts += 1
+            return
+        }
+        timeouts = 0
+        if role == "AXOutline" {
+            outlines.append(el)
+            return
+        }
+        if (depth > 0 && role == "AXApplication") || role == "AXButton" || leafRoles.contains(role) {
+            return
+        }
+        guard let kids = attrWithError(el, "AXChildren").0 as? [AXUIElement] else { return }
+        for k in kids.prefix(2500) {
+            if !outlines.isEmpty || finderVisited >= 350 || timeouts >= 3 || Date() >= deadline { break }
+            findOutline(k, depth + 1)
+        }
+    }
+    findOutline(window, 0)
+    guard !outlines.isEmpty else { return nil }
+
+    var visited = 0
+    func searchButton(_ el: AXUIElement, _ depth: Int) -> AXUIElement? {
+        if depth > 12 || visited >= 1500 || timeouts >= 3 || Date() >= deadline { return nil }
+        visited += 1
+        let (role, ident, err) = copyRoleAndId(el)
+        if err == .cannotComplete {
+            timeouts += 1
+            return nil
+        }
+        timeouts = 0
+        if role == "AXButton" {
+            return ident == sidebarId ? el : nil
+        }
+        if leafRoles.contains(role) { return nil }
+        guard let kids = attrWithError(el, "AXChildren").0 as? [AXUIElement] else { return nil }
+        for k in kids {
+            if let hit = searchButton(k, depth + 1) {
+                return hit
+            }
+        }
+        return nil
+    }
+    for ol in outlines {
+        if let hit = searchButton(ol, 0) {
+            return hit
+        }
+    }
+    return nil
+}
+
+func pressSidebarRowWithRelocate(_ el: AXUIElement, sidebarId: String, in window: AXUIElement, logLabel: String) -> AXError {
+    var err = AXUIElementPerformAction(el, "AXPress" as CFString)
+    log("  \(logLabel) AXPress -> \(err == .success ? "ok" : "err(\(err.rawValue))")")
+    if err == .invalidUIElement && !sidebarId.isEmpty {
+        if let freshEl = findSidebarButtonByIdentifier(in: window, sidebarId: sidebarId) {
+            err = AXUIElementPerformAction(freshEl, "AXPress" as CFString)
+            log("  \(logLabel) 重定位 AXPress -> \(err == .success ? "ok" : "err(\(err.rawValue))")")
+        } else {
+            log("  \(logLabel) 重定位未找到目标行 (\(sidebarId))")
+        }
+    }
+    return err
+}
+
 func rescanAfterSwitch(
     ax: AXUIElement,
     fallbackWindow: AXUIElement,
@@ -3925,6 +4001,7 @@ let minSweepGapSec: TimeInterval = 2.0
 log("START targets=\(targetBundleIds.joined(separator: ",")) workerWin=\(dedicatedWorkerWindowEnabled ? 1 : 0) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms autoContinue=\(autoContinueEnabled ? 1 : 0)(text=\(autoContinueText),prefix=\(autoContinueTitlePrefixRaw.isEmpty ? "*" : autoContinueTitlePrefixRaw),cd=\(autoContinueCooldownSec)s,max=\(autoContinueMaxRetries),sweepTop=\(autoContinueSweepTopN)/\(autoContinueSweepCooldownSec)s,diag=\(autoContinueDiagWatchEnabled ? 1 : 0),struct=\(autoContinueStructuralEnabled ? 1 : 0)) limitResume=\(limitResumeEnabled ? 1 : 0)(prefix=\(limitResumeTitlePrefixRaw.isEmpty ? "-" : limitResumeTitlePrefixRaw),max=\(limitResumeMaxPerSession),gap=\(limitResumeGapSec)s,win=\(limitResumeWindowMin)m,probe=\(limitResumeProbeSec)s) autoTag=\(autoTagContinueEnabled ? 1 : 0)(prefix=\(autoTagTitlePrefixRaw),tag=\(autoTagNeedleRaw),settle=\(autoTagSettleSec)s,cd=\(autoTagCooldownSec)s,max=\(autoTagMaxRetries)) remoteReconnect=\(remoteReconnectEnabled ? 1 : 0)(prefix=\(remoteReconnectTitlePrefixRaw),text=\(remoteReconnectText),cd=\(remoteReconnectCooldownSec)s,eventDriven=1) remoteRestart=\(remoteRestartEnabled ? 1 : 0)(prefix=\(remoteRestartTitlePrefixRaw),reply=\(remoteRestartReplyText),maxLen=\(remoteRestartMaxMsgLen),cd=\(remoteRestartCooldownSec)s)")
 var ticks = 0
 var paused = false
+var pausedStartedAt: Date? = nil
 var autoPaused = false
 var scanTimeSum: TimeInterval = 0
 var scanNodesSum = 0
@@ -3936,12 +4013,25 @@ while true {
         if !paused {
             log("PAUSED：STOP 文件或派发队列运行中，完全静默礼让")
             paused = true
+            if pausedStartedAt == nil { pausedStartedAt = Date() }
         }
         Thread.sleep(forTimeInterval: 0.5)
         continue
     }
     if paused {
         clearPausedAck()
+        let resumeNow = Date()
+        if let pStart = pausedStartedAt {
+            let pausedDuration = max(0, resumeNow.timeIntervalSince(pStart))
+            if pausedDuration > 0 {
+                for cid in Array(pendingRemoteReconnectSince.keys) {
+                    if let oldTs = pendingRemoteReconnectSince[cid] {
+                        pendingRemoteReconnectSince[cid] = oldTs.addingTimeInterval(pausedDuration)
+                    }
+                }
+            }
+            pausedStartedAt = nil
+        }
         log("RESUME：STOP 文件已删除且派发队列空闲")
         paused = false
     }
@@ -3991,7 +4081,7 @@ while true {
             }
             prevIgnoreQuotaLogged = curIgnoreSt.enabled
         }
-        for (cid, ts) in pendingRemoteReconnectSince where loopNow.timeIntervalSince(ts) > 15.0 {
+        for (cid, ts) in pendingRemoteReconnectSince where loopNow.timeIntervalSince(ts) > 300.0 {
             pendingRemoteReconnectConvIds.remove(cid)
             pendingRemoteReconnectSince.removeValue(forKey: cid)
         }
@@ -4048,6 +4138,7 @@ while true {
                     if !paused {
                         log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
                         paused = true
+                        if pausedStartedAt == nil { pausedStartedAt = Date() }
                     }
                     break
                 }
@@ -4083,6 +4174,7 @@ while true {
                     if !paused {
                         log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
                         paused = true
+                        if pausedStartedAt == nil { pausedStartedAt = Date() }
                     }
                     break
                 }
@@ -4142,6 +4234,7 @@ while true {
                         if !paused {
                             log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
                             paused = true
+                            if pausedStartedAt == nil { pausedStartedAt = Date() }
                         }
                         break
                     }
@@ -4159,6 +4252,7 @@ while true {
                         if !paused {
                             log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
                             paused = true
+                            if pausedStartedAt == nil { pausedStartedAt = Date() }
                         }
                         break
                     }
@@ -4189,11 +4283,43 @@ while true {
                     }
                     if checkCurrentErrorText, remoteReconnectEnabled, isRemoteReconnectAllowedTitle(curKey),
                        !scan.hasDenyError, !hasUserDraft(scan) {
+                        let hasPendingRec = curSid.map {
+                            pendingRemoteReconnectConvIds.contains($0) ||
+                            metaObserver.shouldInspectForReconnect(sidebarId: $0, hasUnreadBadge: false, lastInspectedWatermark: inspectedReconnectWatermark[$0])
+                        } ?? false
+                        if hasPendingRec && scan.latestUserText.isEmpty, let sb = scan.scrollToBottomButton {
+                            let sErr = AXUIElementPerformAction(sb, "AXPress" as CFString)
+                            log("  SCROLL_BOTTOM[当前重连] -> \(sErr == .success ? "ok" : "err(\(sErr.rawValue))")")
+                            if let sid = curSid {
+                                let nextUnloaded = (remoteReconnectUnloadedRetry[sid] ?? 0) + 1
+                                remoteReconnectUnloadedRetry[sid] = nextUnloaded
+                                lastRemoteReconnectInspect[sid] = now
+                                if nextUnloaded >= 5 {
+                                    pendingRemoteReconnectConvIds.remove(sid)
+                                    remoteReconnectUnloadedRetry.removeValue(forKey: sid)
+                                    inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
+                                }
+                            }
+                            Thread.sleep(forTimeInterval: 0.35)
+                            continue
+                        }
                         let didReconnectNow = tryRemoteReconnect(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: curSid, tag: "当前")
-                        if let sid = curSid, (didReconnectNow || scan.textRowsChecked > 0 || !scan.latestUserText.isEmpty) {
-                            pendingRemoteReconnectConvIds.remove(sid)
-                            lastRemoteReconnectInspect[sid] = now
-                            inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
+                        if let sid = curSid {
+                            if didReconnectNow || !scan.latestUserText.isEmpty {
+                                pendingRemoteReconnectConvIds.remove(sid)
+                                remoteReconnectUnloadedRetry.removeValue(forKey: sid)
+                                lastRemoteReconnectInspect[sid] = now
+                                inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
+                            } else if hasPendingRec {
+                                let nextUnloaded = (remoteReconnectUnloadedRetry[sid] ?? 0) + 1
+                                remoteReconnectUnloadedRetry[sid] = nextUnloaded
+                                lastRemoteReconnectInspect[sid] = now
+                                if nextUnloaded >= 5 {
+                                    pendingRemoteReconnectConvIds.remove(sid)
+                                    remoteReconnectUnloadedRetry.removeValue(forKey: sid)
+                                    inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
+                                }
+                            }
                         }
                         if didReconnectNow {
                             continue
@@ -4296,6 +4422,7 @@ while true {
                             if !paused {
                                 log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
                                 paused = true
+                                if pausedStartedAt == nil { pausedStartedAt = Date() }
                             }
                             break
                         }
@@ -4303,8 +4430,10 @@ while true {
                             break
                         }
                         log("RECONNECT 事件巡检 [\(target.name.prefix(50))] prio=\(target.prio)")
-                        let rjr = AXUIElementPerformAction(target.el, "AXPress" as CFString)
-                        log("  巡检 AXPress -> \(rjr == .success ? "ok" : "err(\(rjr.rawValue))")")
+                        let rjr = pressSidebarRowWithRelocate(target.el, sidebarId: target.cid, in: w, logLabel: "巡检")
+                        if rjr == .invalidUIElement {
+                            continue
+                        }
                         let (recWin, recRescan, recHitAllow) = rescanAfterSwitch(
                             ax: ax,
                             fallbackWindow: w,
@@ -4321,7 +4450,7 @@ while true {
                         var didRestartApp = false
                         if !recHitAllow, let wr = recRescan, let ww = recWin {
                             stillStreamingRec = wr.isStreaming
-                            loadedRec = (wr.composerInput != nil && (wr.textRowsChecked > 0 || !wr.latestUserText.isEmpty)) || wr.hasDenyError
+                            loadedRec = (wr.composerInput != nil && !wr.latestUserText.isEmpty) || wr.hasDenyError
                             let wt = str(ww, "AXTitle").replacingOccurrences(of: "\n", with: " ")
                             log("  重连巡检结果 [\(wt.prefix(40))] streaming=\(wr.isStreaming) deny=\(wr.hasDenyError) latestUser=[\(wr.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] input=\(wr.composerInput != nil)")
                             if !wr.isStreaming {
@@ -4351,7 +4480,7 @@ while true {
                             let nextUnloaded = (remoteReconnectUnloadedRetry[target.cid] ?? 0) + 1
                             remoteReconnectUnloadedRetry[target.cid] = nextUnloaded
                             lastRemoteReconnectInspect[target.cid] = Date()
-                            if nextUnloaded >= 3 {
+                            if nextUnloaded >= 4 {
                                 pendingRemoteReconnectConvIds.remove(target.cid)
                                 remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
                                 inspectedReconnectWatermark[target.cid] = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
@@ -4397,6 +4526,7 @@ while true {
                         if !paused {
                             log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
                             paused = true
+                            if pausedStartedAt == nil { pausedStartedAt = Date() }
                         }
                         break
                     }
@@ -4407,8 +4537,10 @@ while true {
                     let contKey = normKey.isEmpty ? sessionId : normKey
 
                     log("FLAG 跳转 [\(sessionName.prefix(50))]")
-                    let jr = AXUIElementPerformAction(sessionEl, "AXPress" as CFString)
-                    log("  跳转 AXPress -> \(jr == .success ? "ok" : "err(\(jr.rawValue))")")
+                    let jr = pressSidebarRowWithRelocate(sessionEl, sidebarId: sessionId, in: w, logLabel: "跳转")
+                    if jr == .invalidUIElement {
+                        continue
+                    }
 
                     let jumpStart = Date()
                     let jumpDeadline = jumpStart.addingTimeInterval(3.8)
@@ -4491,6 +4623,7 @@ while true {
                             if !paused {
                                 log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
                                 paused = true
+                                if pausedStartedAt == nil { pausedStartedAt = Date() }
                             }
                             break
                         }
@@ -4562,6 +4695,7 @@ while true {
                             if !paused {
                                 log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
                                 paused = true
+                                if pausedStartedAt == nil { pausedStartedAt = Date() }
                             }
                             break
                         }
@@ -4667,6 +4801,7 @@ while true {
                     if !paused {
                         log("PAUSED：检测到派发队列接管，立即中止本轮 UI 操作并礼让")
                         paused = true
+                        if pausedStartedAt == nil { pausedStartedAt = Date() }
                     }
                     break
                 }
