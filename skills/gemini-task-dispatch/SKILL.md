@@ -251,7 +251,9 @@ GEMINI_DISPATCH_STATE_DIR=/Users/lincoln/.local/state/gemini-dispatch \
   --priority 22
 ```
 
-- **Pause / Brake Valve**: `touch ~/tasks/endless_relay/PAUSE` (global) or `touch ~/tasks/endless_relay/<track>/PAUSE` (single track) gracefully archives the finishing wave without enqueuing the next wave (`"paused": true`).
+- **Multi-Project State Isolation (`--state-file`)**: Default state ledger is `~/tasks/endless_relay/<track>/relay_state.json`. For any other project, place its 4-file kit (`base_contract.md`, `handoff.json`, `next_wave_spec.md`, `relay_state.json`) under `~/tasks/<project>_relay/<track>/` and pass `--state-file ~/tasks/<project>_relay/<track>/relay_state.json` (with `PAUSE` at `~/tasks/<project>_relay/PAUSE` or `~/tasks/<project>_relay/<track>/PAUSE`).
+- **Pause / Brake Valve & Wave Cap**: `touch <relay_root>/PAUSE` (global), `touch <relay_root>/<track>/PAUSE` (single track), or `--max-wave <N>` gracefully archives the finishing wave without enqueuing the next wave (`"paused": true`).
+- **Non-Blocking Soft Rename/Delete Dependency**: `relay` auto-fills `conversation_id` from `gemini-task-tracker` when closing the wave so client-translated titles still rename cleanly, and any `rename`/`delete` dependency that enters `failed` is treated as non-blocking so downstream waves never deadlock. Full guide, `base_contract.md` skeleton, and copy-paste `[管理]` setup/pause/resume prompts live in `docs/RELAY.md`.
 
 ## 4. Safety Guardrails
 

@@ -38,6 +38,8 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 gemini-allow/
 ├── config/
 │   └── gemini-allow.conf.example         # 配置文件模板 (~/.gemini-allow.conf)
+├── docs/
+│   └── RELAY.md                          # 单轮零历史原子接力 [Relay] 使用指南与提示词模板
 ├── launchagent/
 │   ├── local.gemini-allow.plist.template     # gemini-allow LaunchAgent 描述模板
 │   └── local.ios-crash-bridge.plist.template # ios-crash-bridge WatchPaths 守护模板
@@ -176,6 +178,32 @@ HEARTBEAT_TICKS=25
 ## 开源协议
 
 本项目基于 [MIT 协议](LICENSE) 开源。
+
+## 单轮零历史原子接力（`gemini-dispatch-queue relay`）
+
+针对需要连续多轮迭代的大型专项工程，使用 `[进行中][Relay][项目]<轨道与波次>` 配合 `gemini-dispatch-queue relay` 实现**一轮一新窗、零历史上下文膨胀、双层无损规则拼装与旧完成窗自动清理**（完整目录约定、参数表、`base_contract.md` 骨架与给任意 `[管理]` 会话复制即用的提示词模板见 **[`docs/RELAY.md`](docs/RELAY.md)**）：
+
+```bash
+# 当前波次测试通过并 git push 干净后，单条命令完成：释放账本锁 + 20s 后归档当前窗 + 自动淘汰旧完成窗 + 拼装派发下一波
+HOME="$HOME" \
+GEMINI_DISPATCH_STATE_DIR="$HOME/.local/state/gemini-dispatch" \
+~/.local/bin/gemini-dispatch-queue relay \
+  --track "engine-core" \
+  --wave 1 \
+  --state-file "$HOME/tasks/myproj_relay/engine-core/relay_state.json" \
+  --current-match-title "[进行中][Relay][MyProj]引擎专项 W1" \
+  --completed-title "[已完成][Relay][MyProj]引擎专项 W1 核心骨骼焊接" \
+  --next-title "[进行中][Relay][MyProj]引擎专项 W2 步态缓冲与碰撞门禁" \
+  --dir "/abs/path/to/MyProj-wt-engine-core" \
+  --branch "feat/relay-engine-core" \
+  --base-contract "$HOME/tasks/myproj_relay/engine-core/base_contract.md" \
+  --handoff-json "$HOME/tasks/myproj_relay/engine-core/handoff.json" \
+  --next-spec "$HOME/tasks/myproj_relay/engine-core/next_wave_spec.md" \
+  --keep-history 1 \
+  --delay-sec 20
+```
+
+- **无损停表刹车阀**：`touch ~/tasks/<proj>_relay/<track>/PAUSE`（单轨）或 `touch ~/tasks/<proj>_relay/PAUSE`（全轨），当前波次完整提交归档后自动停稳，不强杀运行中任务；删除 `PAUSE` 后按现有 `base_contract.md + handoff.json + next_wave_spec.md` 重新 `add` 即可无缝续跑。
 
 ## 忽略限额开关（Hydrogen 兜底模式）
 
