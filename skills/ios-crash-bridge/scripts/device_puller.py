@@ -98,10 +98,27 @@ def _find_tool(name: str) -> Optional[str]:
     return None
 
 
+_IPS_COMPOUND_EXT_RE = re.compile(r"\.ips(?:\.(?:beta|ca|synced|[0-9]+))+$", re.IGNORECASE)
+_TELEMETRY_PREFIXES = (
+    "wifilqm",
+    "wifilqmmetrics",
+    "wificonnectionquality",
+    "analytics",
+    "xp_amp_",
+    "sfa-",
+    "proactive_event_tracker",
+    "stacks-",
+    "diagnosticrequest_",
+    "logd.",
+    "duetexpertd.",
+    "mobileassetd.",
+)
+
+
 def is_crash_log_filename(filename: str) -> bool:
-    """Return True if filename is an iOS .ips / .ips.ca / .ips.synced / JetsamEvent crash file."""
+    """Return True if filename is an iOS .ips / .ips.beta / .ips.ca / .ips.synced / JetsamEvent crash file."""
     low = filename.lower()
-    if low.endswith((".ips", ".ips.synced", ".ips.ca", ".ips.ca.synced")):
+    if low.endswith(".ips") or _IPS_COMPOUND_EXT_RE.search(low) is not None:
         return True
     if low.startswith("jetsamevent") and (".ips" in low or low.endswith(".log")):
         return True
@@ -109,16 +126,9 @@ def is_crash_log_filename(filename: str) -> bool:
 
 
 def normalize_raw_filename(filename: str) -> str:
-    """Normalize .ips.synced / .ips.ca / .ips.ca.synced into a canonical .ips filename."""
+    """Normalize .ips.beta / .ips.synced / .ips.ca / .ips.ca.synced into a canonical .ips filename."""
     name = Path(filename).name
-    low = name.lower()
-    if low.endswith(".ips.ca.synced"):
-        return name[:-10]  # strip ".ca.synced" -> ".ips"
-    if low.endswith(".ips.synced"):
-        return name[:-7]  # strip ".synced" -> ".ips"
-    if low.endswith(".ips.ca"):
-        return name[:-3]  # strip ".ca" -> ".ips"
-    return name
+    return _IPS_COMPOUND_EXT_RE.sub(".ips", name)
 
 
 def _sync_ips_tree(src_dir: Path, raw_dir: Path) -> List[str]:
@@ -485,13 +495,20 @@ def _extract_process_filter_tokens(process_filter: Optional[str]) -> List[str]:
 
 
 def _devicectl_entry_priority(entry: Dict[str, object], process_tokens: Sequence[str]) -> int:
-    """Priority tier for copying: 0=matches process_filter, 1=JetsamEvent, 2=other crash/diagnostic."""
+    """Priority tier: 0=matches process_filter, 1=JetsamEvent (or non-telemetry app crash when unfiltered), 2=app crash, 3=telemetry."""
     low_name = str(entry.get("name") or "").lower()
     if process_tokens and any(tok in low_name for tok in process_tokens):
         return 0
-    if low_name.startswith("jetsamevent"):
+    is_telemetry = low_name.startswith(_TELEMETRY_PREFIXES) or ".diskwrites_resource" in low_name or ".cpu_resource" in low_name
+    if process_tokens:
+        if low_name.startswith("jetsamevent"):
+            return 1
+        return 3 if is_telemetry else 2
+    if not low_name.startswith("jetsamevent") and not is_telemetry:
         return 1
-    return 2
+    if low_name.startswith("jetsamevent"):
+        return 2
+    return 3
 
 
 def _pull_devicectl(
@@ -675,13 +692,17 @@ def _pull_devicectl(
 
             all_entries, top_subdirs = _parse_devicectl_file_entries(root_payload, subdir_prefix="")
 
-            # Also inspect 1st-level subdirectories (e.g. Retired) if present
+            # Inspect up to 2 levels of subdirectories (e.g. Retired, DiagnosticLogs/*)
             visited_subdirs: set[str] = set()
-            for sub_idx, subdir in enumerate(top_subdirs):
-                if subdir in visited_subdirs:
+            subdir_queue: List[Tuple[str, int]] = [(s, 1) for s in top_subdirs]
+            sub_idx = 0
+            while subdir_queue:
+                subdir, depth = subdir_queue.pop(0)
+                if subdir in visited_subdirs or depth > 2:
                     continue
                 visited_subdirs.add(subdir)
                 sub_json = tmp_root / f"files_{dev_idx}_sub_{sub_idx}.json"
+                sub_idx += 1
                 rc_sub, _, err_sub = _exec(
                     [
                         xcrun,
@@ -703,14 +724,33 @@ def _pull_devicectl(
                 if rc_sub == 0 and sub_json.exists():
                     try:
                         sub_payload = json.loads(sub_json.read_text(encoding="utf-8", errors="replace"))
-                        sub_entries, _ = _parse_devicectl_file_entries(sub_payload, subdir_prefix=subdir)
+                        sub_entries, child_dirs = _parse_devicectl_file_entries(sub_payload, subdir_prefix=subdir)
                         all_entries.extend(sub_entries)
+                        if depth < 2:
+                            for cd in child_dirs:
+                                if cd not in visited_subdirs:
+                                    subdir_queue.append((cd, depth + 1))
                     except Exception:
                         pass
                 elif err_sub.strip():
                     result.warnings.append(
                         f"devicectl 子目录 {subdir} 枚举失败 (rc={rc_sub}): {err_sub.strip()[:140]}"
                     )
+
+            try:
+                inv_path = raw_dir.parent / "device_files_inventory.json"
+                inv_data = [
+                    {
+                        "remote_path": str(e.get("remote_path")),
+                        "name": str(e.get("name")),
+                        "size": int(e.get("file_size") or 0),
+                        "mtime": e["mtime"].isoformat() if isinstance(e.get("mtime"), datetime) else None,
+                    }
+                    for e in all_entries
+                ]
+                inv_path.write_text(json.dumps({"subdirs": sorted(visited_subdirs), "count": len(inv_data), "files": inv_data}, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
 
             crash_entries = [e for e in all_entries if is_crash_log_filename(str(e["name"]))]
             if not crash_entries:
