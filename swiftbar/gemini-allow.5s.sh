@@ -10,6 +10,8 @@
 # Queue:   LaunchAgent local.gemini-dispatch-queue (~/.local/bin/gemini-dispatch-queue)
 
 STOP="$HOME/.gemini-allow.STOP"
+NORELAY_FILE="$HOME/.gemini-allow.NORELAY"
+RELAY_PAUSE_FILE="$HOME/tasks/endless_relay/PAUSE"
 AUTO_STOP="$HOME/.gemini-allow.NOAUTO"
 IGNORE_QUOTA_FILE="$HOME/.gemini-allow.IGNORE_QUOTA"
 CONF="$HOME/.gemini-allow.conf"
@@ -42,20 +44,20 @@ case "$1" in
         fi
         exit 0
         ;;
-    toggle-auto)
+    toggle-relay|toggle-auto)
         if [ -x "$BIN" ]; then
-            "$BIN" --toggle-auto >/dev/null 2>&1 || {
-                if [ -f "$AUTO_STOP" ]; then
-                    /bin/rm -f "$AUTO_STOP"
+            "$BIN" --toggle-relay >/dev/null 2>&1 || {
+                if [ -f "$NORELAY_FILE" ] || [ -f "$RELAY_PAUSE_FILE" ] || [ -f "$AUTO_STOP" ]; then
+                    /bin/rm -f "$NORELAY_FILE" "$RELAY_PAUSE_FILE" "$AUTO_STOP"
                 else
-                    /usr/bin/touch "$AUTO_STOP"
+                    /usr/bin/touch "$NORELAY_FILE"
                 fi
             }
         else
-            if [ -f "$AUTO_STOP" ]; then
-                /bin/rm -f "$AUTO_STOP"
+            if [ -f "$NORELAY_FILE" ] || [ -f "$RELAY_PAUSE_FILE" ] || [ -f "$AUTO_STOP" ]; then
+                /bin/rm -f "$NORELAY_FILE" "$RELAY_PAUSE_FILE" "$AUTO_STOP"
             else
-                /usr/bin/touch "$AUTO_STOP"
+                /usr/bin/touch "$NORELAY_FILE"
             fi
         fi
         exit 0
@@ -137,8 +139,20 @@ RUNNING=0
 /usr/bin/pgrep -x gemini-allow >/dev/null 2>&1 && RUNNING=1
 PAUSED=0
 [ -f "$STOP" ] && PAUSED=1
-AUTO_FILE_PAUSED=0
-[ -f "$AUTO_STOP" ] && AUTO_FILE_PAUSED=1
+RELAY_FILE_PAUSED=0
+RELAY_PAUSE_HINT=""
+if [ -f "$NORELAY_FILE" ]; then
+    RELAY_FILE_PAUSED=1
+    RELAY_PAUSE_HINT="~/.gemini-allow.NORELAY"
+fi
+if [ -f "$RELAY_PAUSE_FILE" ]; then
+    RELAY_FILE_PAUSED=1
+    RELAY_PAUSE_HINT="${RELAY_PAUSE_HINT:+$RELAY_PAUSE_HINT, }~/tasks/endless_relay/PAUSE"
+fi
+if [ -f "$AUTO_STOP" ]; then
+    RELAY_FILE_PAUSED=1
+    RELAY_PAUSE_HINT="${RELAY_PAUSE_HINT:+$RELAY_PAUSE_HINT, }~/.gemini-allow.NOAUTO"
+fi
 AUTO_CONF_DISABLED=0
 if [ -f "$CONF" ]; then
     AUTO_CONF_VAL=$(/usr/bin/grep -E '^[[:space:]]*AUTO_TAG_CONTINUE_ENABLED[[:space:]]*=' "$CONF" 2>/dev/null | /usr/bin/tail -1 | /usr/bin/sed 's/^[^=]*=//' | /usr/bin/tr -d ' \t\r"' | /usr/bin/tr '[:upper:]' '[:lower:]')
@@ -146,9 +160,10 @@ if [ -f "$CONF" ]; then
         0|false|no|off) AUTO_CONF_DISABLED=1 ;;
     esac
 fi
-AUTO_PAUSED=0
-if [ "$AUTO_FILE_PAUSED" = 1 ] || [ "$AUTO_CONF_DISABLED" = 1 ]; then
-    AUTO_PAUSED=1
+RELAY_PAUSED=0
+if [ "$RELAY_FILE_PAUSED" = 1 ] || [ "$AUTO_CONF_DISABLED" = 1 ]; then
+    RELAY_PAUSED=1
+    [ "$AUTO_CONF_DISABLED" = 1 ] && RELAY_PAUSE_HINT="${RELAY_PAUSE_HINT:+$RELAY_PAUSE_HINT, }AUTO_TAG_CONTINUE_ENABLED=0"
 fi
 
 TODAY=$(/bin/date -u +%Y-%m-%d)
@@ -421,9 +436,9 @@ if [ "$QUEUE_ACTIVE_COUNT" -gt 0 ] 2>/dev/null; then
     QUEUE_BADGE=" · 队列 $QUEUE_ACTIVE_COUNT"
 fi
 
-AUTO_BADGE=""
-if [ "$AUTO_PAUSED" = 1 ]; then
-    AUTO_BADGE=" · Auto关"
+RELAY_BADGE=""
+if [ "$RELAY_PAUSED" = 1 ]; then
+    RELAY_BADGE=" · Relay关"
 fi
 
 if [ "$RUNNING" = 0 ]; then
@@ -433,7 +448,7 @@ elif [ "$PAUSED" = 1 ]; then
 elif [ "$WAITING" = 1 ]; then
     printf '自动允许 未授权%s | sfimage=exclamationmark.triangle.fill color=red\n' "$QUEUE_BADGE"
 else
-    printf '自动允许 %s%s%s | sfimage=hand.raised.fill color=green\n' "$COUNT" "$AUTO_BADGE" "$QUEUE_BADGE"
+    printf '自动允许 %s%s%s | sfimage=hand.raised.fill color=green\n' "$COUNT" "$RELAY_BADGE" "$QUEUE_BADGE"
 fi
 
 printf -- '---\n'
@@ -450,10 +465,10 @@ elif [ "$WAITING" = 1 ]; then
 else
     printf '运行中：自动点击 Gemini.app 的「允许」 | size=11 color=green\n'
 fi
-if [ "$AUTO_PAUSED" = 1 ]; then
-    printf '[Auto] 自动发继续：已暂停（仅停发 [Auto] 继续） | size=11 color=orange\n'
+if [ "$RELAY_PAUSED" = 1 ]; then
+    printf 'Relay 自动接力：已暂停（%s） | size=11 color=orange\n' "${RELAY_PAUSE_HINT:-已关闭}"
 else
-    printf '[Auto] 自动发继续：开启中（今日 %s 次） | size=11 color=green\n' "$AUTO_CONTINUE_COUNT"
+    printf 'Relay 自动接力：开启中（今日 %s 次） | size=11 color=green\n' "$AUTO_CONTINUE_COUNT"
 fi
 if [ "$IGNORE_QUOTA" = 1 ]; then
     printf 'Hydrogen 忽略限额: ON | size=11 color=orange\n'
@@ -500,10 +515,10 @@ printf -- '---\n'
 if [ "$WAITING" = 1 ]; then
     printf '打开辅助功能设置 | bash="%s" param1=accessibility terminal=false refresh=false\n' "$SELF"
 fi
-if [ "$AUTO_PAUSED" = 1 ]; then
-    printf '开启 [Auto] 自动发继续 | bash="%s" param1=toggle-auto terminal=false refresh=true\n' "$SELF"
+if [ "$RELAY_PAUSED" = 1 ]; then
+    printf '开启 Relay 自动接力 | bash="%s" param1=toggle-relay terminal=false refresh=true\n' "$SELF"
 else
-    printf '暂停 [Auto] 自动发继续 | bash="%s" param1=toggle-auto terminal=false refresh=true\n' "$SELF"
+    printf '暂停 Relay 自动接力 | bash="%s" param1=toggle-relay terminal=false refresh=true\n' "$SELF"
 fi
 if [ "$IGNORE_QUOTA" = 1 ]; then
     printf '关闭 Hydrogen 忽略限额 | bash="%s" param1=toggle-quota terminal=false refresh=true\n' "$SELF"

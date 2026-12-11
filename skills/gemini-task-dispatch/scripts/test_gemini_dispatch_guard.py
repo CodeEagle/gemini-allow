@@ -284,5 +284,50 @@ class GeminiDispatchGuardTests(unittest.TestCase):
         )
 
 
+    def test_residual_guard_stop_file_self_heals_in_begin_end_and_prune(self) -> None:
+        # Simulate stale STOP file written by guard while queue json says paused_by_guard=False
+        queue_file = self.state_dir / "gemini-dispatch-queue.json"
+        self.stop_file.write_text("paused_by=gemini-dispatch-guard\n", encoding="utf-8")
+        queue_file.parent.mkdir(parents=True, exist_ok=True)
+        queue_file.write_text(
+            json.dumps({"tasks": [], "paused_by_guard": False, "manual_stop_preexisting": False}),
+            encoding="utf-8",
+        )
+        # 1) begin should take ownership instead of marking manual_stop_preexisting=True
+        rc, res_begin = self.run_guard("begin", "--id", "heal-1", "--title", "heal")
+        self.assertEqual(rc, 0)
+        self.assertTrue(res_begin["paused_by_guard"])
+        self.assertFalse(res_begin["manual_stop_preexisting"])
+        self.assertTrue(self.stop_file.exists())
+
+        # 2) end should clean up the STOP file
+        rc, res_end = self.run_guard("end", "--id", "heal-1")
+        self.assertEqual(rc, 0)
+        self.assertTrue(res_end["resumed"])
+        self.assertFalse(self.stop_file.exists())
+
+        # 3) prune on empty queue with residual guard-owned STOP file should also clean it
+        self.stop_file.write_text("paused_by=gemini-dispatch-guard\n", encoding="utf-8")
+        queue_file.write_text(
+            json.dumps({"tasks": [], "paused_by_guard": False, "manual_stop_preexisting": False}),
+            encoding="utf-8",
+        )
+        rc, res_prune = self.run_guard("prune")
+        self.assertEqual(rc, 0)
+        self.assertTrue(res_prune["resumed"])
+        self.assertFalse(self.stop_file.exists())
+
+        # 4) manual STOP (without guard marker) must still be preserved
+        self.stop_file.write_text("manual pause\n", encoding="utf-8")
+        rc, res_manual = self.run_guard("begin", "--id", "manual-1")
+        self.assertEqual(rc, 0)
+        self.assertTrue(res_manual["manual_stop_preexisting"])
+        self.assertFalse(res_manual["paused_by_guard"])
+        rc, res_manual_end = self.run_guard("end", "--id", "manual-1")
+        self.assertEqual(rc, 0)
+        self.assertFalse(res_manual_end["resumed"])
+        self.assertTrue(self.stop_file.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

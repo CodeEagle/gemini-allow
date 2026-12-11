@@ -4228,5 +4228,50 @@ class RelayAndPerfFixesTests(unittest.TestCase):
         self.assertTrue(safe_retire)
 
 
+    def test_global_relay_switch_norelay_and_pause_compat(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td)
+            endless_pause = fake_home / "tasks" / "endless_relay" / "PAUSE"
+            norelay = fake_home / ".gemini-allow.NORELAY"
+            relay_dir = fake_home / "tasks" / "endless_relay" / "track-a"
+            relay_dir.mkdir(parents=True)
+            state_file = relay_dir / "relay_state.json"
+
+            with mock.patch.object(q, "_real_user_home", return_value=fake_home):
+                parser = q.build_parser()
+                # Initial status: enabled
+                rc, st0 = q.cmd_relay_switch(parser.parse_args(["relay-switch", "status"]))
+                self.assertEqual(rc, 0)
+                self.assertTrue(st0["relay_enabled"])
+                self.assertEqual(q._detect_relay_pause_reason(state_file, str(relay_dir), 1, 0), "")
+
+                # Pause via config --relay off -> creates NORELAY and triggers _detect_relay_pause_reason
+                rc, cfg_off = q.cmd_config(parser.parse_args(["config", "--relay", "off"]))
+                self.assertEqual(rc, 0)
+                self.assertTrue(norelay.exists())
+                self.assertFalse(cfg_off["relay"]["relay_enabled"])
+                reason = q._detect_relay_pause_reason(state_file, str(relay_dir), 1, 0)
+                self.assertIn(".gemini-allow.NORELAY", reason)
+
+                # Touch PAUSE as well, then resume via relay-switch on -> cleans both NORELAY and PAUSE
+                endless_pause.write_text("1\n", encoding="utf-8")
+                rc, st_on = q.cmd_relay_switch(parser.parse_args(["relay-switch", "on"]))
+                self.assertEqual(rc, 0)
+                self.assertTrue(st_on["relay_enabled"])
+                self.assertFalse(norelay.exists())
+                self.assertFalse(endless_pause.exists())
+                self.assertEqual(q._detect_relay_pause_reason(state_file, str(relay_dir), 1, 0), "")
+
+                # Toggle off and back on
+                rc, st_tog1 = q.cmd_relay_switch(parser.parse_args(["relay-switch", "toggle"]))
+                self.assertEqual(rc, 0)
+                self.assertFalse(st_tog1["relay_enabled"])
+                self.assertTrue(norelay.exists())
+                rc, st_tog2 = q.cmd_relay_switch(parser.parse_args(["relay-switch", "toggle"]))
+                self.assertEqual(rc, 0)
+                self.assertTrue(st_tog2["relay_enabled"])
+                self.assertFalse(norelay.exists())
+
+
 if __name__ == "__main__":
     unittest.main()
