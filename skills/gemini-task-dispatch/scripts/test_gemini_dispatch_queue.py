@@ -3140,13 +3140,85 @@ class NSOpenPanelTruncationAndSecondaryWindowTests(unittest.TestCase):
                 return True, [{"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add"}], "menu"
             return True, [{"role": "AXButton", "label": st_b["chip"], "enabled": True, "element_token": "tok_folders"}], st_b["chip"]
 
-        with mock.patch.object(q, "cua_call", new=fake_cua_b), \
+        with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_FAST_PRE_GOTO": "1"}), \
+             mock.patch.object(q, "cua_call", new=fake_cua_b), \
              mock.patch.object(q, "_read_elements", side_effect=fake_read_b), \
              mock.patch.object(q.time, "sleep"):
             ok_b, reason_b = q._attach_one_folder_cua(123, 1, home_dir, "s-rc1-no-blind-ret")
         self.assertTrue(ok_b, reason_b)
         self.assertEqual(st_b["blind_returns_during_home"], 0)
         self.assertEqual(st_b["typed_path"], home_dir)
+
+    def test_default_skips_fast_pre_goto_and_retries_okbutton_across_xpc_panel_service(self) -> None:
+        """Default attach for ~ skips Cmd+Shift+H fast_pre_goto and scans delayed/XPC OpenAndSavePanelService OKButton."""
+        home_dir = str(Path.home())
+        home_name = Path(home_dir).name
+        st = {
+            "open_panel": False,
+            "goto_open": False,
+            "typed_path": "",
+            "chip": "Folders",
+            "home_shortcuts": 0,
+            "ok_scans": 0,
+            "clicked_xpc": False,
+        }
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 20.0):
+            if tool == "list_windows":
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if st["open_panel"]:
+                    wins.append({"window_id": 45600, "pid": 123, "layer": 0, "title": "Open", "is_on_screen": True})
+                    wins.append({"window_id": 45601, "pid": 999, "layer": 0, "app_name": "Open and Save Panel Service", "title": "Open", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                tgt = payload.get("target") or {}
+                if tok == "tok_add":
+                    st["open_panel"] = True
+                elif tok == "tok_xpc_ok" and tgt.get("pid") == 999 and tgt.get("window_id") == 45601:
+                    st["clicked_xpc"] = True
+                    st["open_panel"] = False
+                    st["chip"] = home_name
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "h"]:
+                st["home_shortcuts"] += 1
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                st["goto_open"] = True
+                return True, {"effect": "applied"}, ""
+            if tool == "set_value" and st["goto_open"]:
+                st["typed_path"] = str(payload.get("value") or "")
+                return True, {"effect": "applied"}, ""
+            if tool == "press_key" and payload.get("key") == "return" and st["goto_open"]:
+                st["goto_open"] = False
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 45600:
+                if st["goto_open"]:
+                    return True, [{"role": "AXTextField", "identifier": "PathTextField", "value": st["typed_path"], "element_token": "tok_pf"}], "goto"
+                if st["typed_path"] == home_dir:
+                    st["ok_scans"] += 1
+                    return True, [{"role": "AXButton", "identifier": "OKButton", "label": "Select folder", "enabled": False, "element_token": "tok_dis"}], "disabled_ok"
+                return True, [], "empty"
+            if wid == 45601:
+                if st["typed_path"] == home_dir and not st["goto_open"] and st["ok_scans"] >= 5:
+                    return True, [{"role": "AXButton", "identifier": "OKButton", "label": "Select folder", "enabled": True, "element_token": "tok_xpc_ok"}], "xpc_ok"
+                return True, [], "xpc_wait"
+            if "Add new folder" in query:
+                return True, [{"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add"}], "menu"
+            return True, [{"role": "AXButton", "label": st["chip"], "enabled": True, "element_token": "tok_folders"}], st["chip"]
+
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(q, "cua_call", new=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            os.environ.pop("GEMINI_DISPATCH_FAST_PRE_GOTO", None)
+            ok_res, reason_res = q._attach_one_folder_cua(123, 1, home_dir, "s-skip-fast-xpc-ok")
+        self.assertTrue(ok_res, reason_res)
+        self.assertEqual(st["home_shortcuts"], 0)
+        self.assertTrue(st["clicked_xpc"])
 
     def test_rc2_popup_win_coord_click_reopens_nsopenpanel_after_close_or_window_not_found(self) -> None:
         """Root Cause 2: layer-101 popup_win coordinate click reopens NSOpenPanel & refreshes open_wid when panel closes or hits window_not_found."""
@@ -3252,7 +3324,8 @@ class NSOpenPanelTruncationAndSecondaryWindowTests(unittest.TestCase):
                 return True, [], ""
             return True, [{"role": "AXButton", "label": st_a["chip"], "enabled": True, "element_token": "tok_folders"}], st_a["chip"]
 
-        with mock.patch.object(q, "cua_call", new=fake_cua_a), \
+        with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_FAST_PRE_GOTO": "1"}), \
+             mock.patch.object(q, "cua_call", new=fake_cua_a), \
              mock.patch.object(q, "_read_elements", side_effect=fake_read_a), \
              mock.patch.object(q.time, "sleep"):
             ok_a, reason_a = q._attach_one_folder_cua(123, 1, home_dir, "s-rc2-popup-reopen")

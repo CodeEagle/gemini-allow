@@ -4937,8 +4937,9 @@ def _attach_one_folder_cua(
         )
         return attached_hm
 
-    # Fast ~ Home shortcut in live execution (~1.2s); if list-view mis-selects a child folder, strip it and fall through to Cmd+Shift+G!
-    if target_norm == home_norm and not hasattr(cua_call, "_mock_name"):
+    # Skip flaky Cmd+Shift+H fast_pre_goto by default (it can mis-select a child folder or close NSOpenPanel);
+    # Cmd+Shift+G handles ~ deterministically, with _try_home_shortcut_attach("fallback_no_path_field") as fallback.
+    if target_norm == home_norm and os.environ.get("GEMINI_DISPATCH_FAST_PRE_GOTO") == "1" and not hasattr(cua_call, "_mock_name"):
         if _try_home_shortcut_attach("fast_pre_goto"):
             _restore_prev_front_app()
             _ACTIVE_LAST_UI.pop("open_pid", None)
@@ -5128,7 +5129,7 @@ def _attach_one_folder_cua(
         {"key": "return", "session": session},
         target_pid=path_pid,
         target_wid=path_wid,
-        prefer_fg=used_fg_type,
+        prefer_fg=bool(used_fg_type or used_goto.startswith("fg_")),
         timeout_s=8.0,
     )
     time.sleep(0.25)
@@ -5137,7 +5138,7 @@ def _attach_one_folder_cua(
         still_val = str(pf_still.get("value") or "").strip()
         if folder_path in still_val:
             # Second Return confirms Sonoma/Sequoia/Tahoe GoToFolder autocomplete selection
-            _panel_action("press_key", {"key": "return", "session": session}, target_pid=path_pid2, target_wid=path_wid2, prefer_fg=used_fg_type, timeout_s=6.0)
+            _panel_action("press_key", {"key": "return", "session": session}, target_pid=path_pid2, target_wid=path_wid2, prefer_fg=bool(used_fg_type or used_goto.startswith("fg_")), timeout_s=6.0)
             time.sleep(0.25)
         elif not used_fg_type:
             used_fg_type = True
@@ -5176,33 +5177,58 @@ def _attach_one_folder_cua(
                 timeout_s=8.0,
             )
             time.sleep(0.25)
-    _, op_els2, op_md2 = _read_elements(
-        open_pid, open_wid, session, query=open_panel_q, max_elements=250, timeout_ms=1200, max_depth=6
-    )
 
     def _pick_ok_btn(items: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
         return _pick_ok_btn_early(items)
 
-    ok_btn = _pick_ok_btn(op_els2)
+    def _scan_ok_btn() -> tuple[Optional[dict[str, Any]], int, int, str, bool]:
+        ok_t, ok_p, ok_w, md_out, disabled_seen = None, open_pid, open_wid, "", False
+        for q_arg, m_els, t_ms, m_dep in (
+            (open_panel_q, 250, 1200, 6),
+            (None, 300, 1200, 6),
+            (open_panel_q, 250, 1500, None),
+            (None, 800, 1500, None),
+        ):
+            kw: dict[str, Any] = {"max_elements": m_els, "timeout_ms": t_ms, "max_depth": m_dep}
+            if q_arg is not None:
+                kw["query"] = q_arg
+            _, els_scan, md_scan = _read_elements(open_pid, open_wid, session, **kw)
+            if md_scan:
+                md_out = md_scan
+            ok_t = _pick_ok_btn(els_scan)
+            if ok_t is not None:
+                return ok_t, ok_p, ok_w, md_out, disabled_seen
+            if any(
+                (_el_ident(e) == "OKButton" or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in ok_btn_labels))
+                and e.get("enabled") is False
+                for e in els_scan
+            ):
+                disabled_seen = True
+        # Also scan sibling Open / OpenAndSavePanelService windows if OKButton lives on an XPC service window
+        ok_lwa_ok, lwa_ok, _ = cua_call("list_windows", {"session": session}, timeout_s=4.0)
+        for ow in (lwa_ok.get("windows") or []) if ok_lwa_ok else []:
+            if not isinstance(ow, dict) or ow.get("window_id") is None or ow.get("is_on_screen") is False:
+                continue
+            c_pid = int(ow.get("pid") or 0)
+            c_wid = int(ow["window_id"])
+            if c_pid <= 0 or (c_pid, c_wid) in ((open_pid, open_wid), (pid, win_id)):
+                continue
+            title_s = str(ow.get("title") or "")
+            if not (_is_panel_service_win(ow) or title_s in ("Open", "打开", "Choose", "选择")):
+                continue
+            _, svc_els, svc_md = _read_elements(c_pid, c_wid, session, query=open_panel_q, max_elements=250, timeout_ms=1000, max_depth=8)
+            ok_t = _pick_ok_btn(svc_els)
+            if ok_t is not None:
+                return ok_t, c_pid, c_wid, (svc_md or md_out), disabled_seen
+        return None, ok_p, ok_w, md_out, disabled_seen
+
+    ok_btn, ok_pid, ok_wid, op_md2, ok_disabled_seen = _scan_ok_btn()
     if ok_btn is None:
-        _, op_els2_sh, op_md2_sh = _read_elements(
-            open_pid, open_wid, session, max_elements=300, timeout_ms=1200, max_depth=6
-        )
-        ok_btn = _pick_ok_btn(op_els2_sh)
-        if op_md2_sh:
-            op_md2 = op_md2_sh
-    if ok_btn is None:
-        _, op_els2_q, op_md2_q = _read_elements(
-            open_pid, open_wid, session, query=open_panel_q, max_elements=250, timeout_ms=1500, max_depth=None
-        )
-        ok_btn = _pick_ok_btn(op_els2_q)
-        if op_md2_q:
-            op_md2 = op_md2_q
-    if ok_btn is None:
-        _, op_els2_full, op_md2_full = _read_elements(open_pid, open_wid, session, max_elements=800, timeout_ms=1500, max_depth=None)
-        ok_btn = _pick_ok_btn(op_els2_full)
-        if op_md2_full:
-            op_md2 = op_md2_full
+        time.sleep(0.35)
+        ok_btn, ok_pid, ok_wid, op_md2_retry, ok_disabled_seen2 = _scan_ok_btn()
+        if op_md2_retry:
+            op_md2 = op_md2_retry
+        ok_disabled_seen = ok_disabled_seen or ok_disabled_seen2
     _trace_step(
         "nsopenpanel_goto_done",
         used_goto=used_goto,
@@ -5211,12 +5237,14 @@ def _attach_one_folder_cua(
         basename_in_panel=bool(basename and basename in op_md2),
         ok_btn_found=bool(ok_btn),
         ok_btn_label=_el_label(ok_btn) if ok_btn else "",
+        ok_disabled_seen=ok_disabled_seen,
+        ok_target=(ok_pid, ok_wid) if ok_btn else None,
     )
     if ok_btn:
         cua_call(
             "click",
             {
-                "target": {"kind": "window", "pid": open_pid, "window_id": open_wid},
+                "target": {"kind": "window", "pid": ok_pid, "window_id": ok_wid},
                 "element_token": str(ok_btn["element_token"]),
                 "session": session,
             },
@@ -5236,28 +5264,23 @@ def _attach_one_folder_cua(
     still_open = _find_open_panel()
     if still_open is not None:
         _ensure_panel_front_for_fg()
-        _, op_els3, _ = _read_elements(
-            open_pid, open_wid, session, query=open_panel_q, max_elements=250, timeout_ms=1200, max_depth=6
-        )
-        ok_btn3 = _pick_ok_btn(op_els3)
-        if ok_btn3 is None:
-            _, op_els3_full, _ = _read_elements(
-                open_pid, open_wid, session, query=open_panel_q, max_elements=250, timeout_ms=1500, max_depth=None
-            )
-            ok_btn3 = _pick_ok_btn(op_els3_full)
+        ok_btn3, ok_pid3, ok_wid3, _, _ = _scan_ok_btn()
         ok_btn3 = ok_btn3 or ok_btn
+        if ok_btn3 is None:
+            ok_pid3, ok_wid3 = open_pid, open_wid
         fg_clicked = False
         if ok_btn3 and ok_btn3.get("element_token"):
             fg_clicked, _, _ = _panel_action(
                 "click",
                 {"element_token": str(ok_btn3["element_token"]), "session": session},
-                target_pid=open_pid,
-                target_wid=open_wid,
+                target_pid=ok_pid3,
+                target_wid=ok_wid3,
                 prefer_fg=True,
                 timeout_s=8.0,
             )
         if not fg_clicked:
-            _focus_open_panel_header()
+            if not used_goto.startswith("fg_"):
+                _focus_open_panel_header()
             _panel_action(
                 "press_key",
                 {"key": "return", "session": session},
