@@ -1,0 +1,464 @@
+{
+  "schema_version": "1.1.0",
+  "manifest_id": "ambient_micro_motion_batch_2026_12_11",
+  "generated_at": "2026-12-11",
+  "pipeline": {
+    "static_first_frame_engine": "Nano Banana 2 / Nano Banana 3",
+    "video_micro_motion_engine": "Google Flow (Frames · 8s, single first-frame only)",
+    "source_clip_duration_sec": 8.0,
+    "loop_modes": {
+      "xfade 1.2s": {
+        "net_loop_duration_sec": 6.8,
+        "use_case": "Unidirectional particle drift (rising embers, rising lanterns, falling petals, rain streaks, flowing mist, rising marine snow)",
+        "cli_flags": "--mode xfade --xfade 1.2"
+      },
+      "pingpong": {
+        "net_loop_duration_sec": 15.8,
+        "use_case": "Zero-net-displacement oscillation (breathing runes, swaying candle flame, hovering beast/portrait blink, swaying sea anemones, zero-gravity dust bokeh)",
+        "cli_flags": "--mode pingpong"
+      }
+    },
+    "methodology_guardrails": {
+      "five_golden_image_rules": [
+        "1. Native aspect ratio (9:16 or 16:9) with intentional UI/icon negative space and particle drift clearance",
+        "2. Strong directional lighting (rim-lit bronze/hair, dappled bamboo shadow, wet neon/stone reflection, bioluminescent or moonlit mist)",
+        "3. 2-3 pre-planted natural micro-motion anchors present in Frame 0",
+        "4. Frozen poised core posture (zero running, jumping, sword swinging, or cross-screen swimming)",
+        "5. Mandatory clean frame suffix: 'no text, no watermark, no UI, no frame, clean edge-to-edge <16:9 or 9:16> composition'"
+      ],
+      "four_block_video_formula": [
+        "Block 0 — Tripod Lock: 'Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing.'",
+        "Block 1 — 1-2 Subject Micro-Actions anchored to Frame 0 geometry",
+        "Block 2 — 1-2 Loopable Environmental Particles compatible with selected loop_mode",
+        "Block 3 — Art Style & Anatomy/Architecture Lock: 'Preserve exact <art style>, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects.'"
+      ],
+      "forbidden_blacklist": [
+        "pan",
+        "push-in",
+        "zoom",
+        "dolly",
+        "orbit",
+        "handheld",
+        "tracking shot",
+        "turns head suddenly",
+        "walks away",
+        "windstorm"
+      ]
+    }
+  },
+  "credit_budget_summary": {
+    "total_scenes": 22,
+    "aspect_ratio_counts": {
+      "9:16": 12,
+      "16:9": 10
+    },
+    "tier_definitions": {
+      "5": "Flow Fast / Low-Frequency Dark Bokeh & Rapid Validation Tier (5 credits / 8s clip)",
+      "24": "Flow Standard Production Tier — In-Game Realms, Courtyards, Portraits & Mid-Tier Ponds (24 credits / 8s clip)",
+      "74": "Flow Flagship Hero Master Tier — Title Screens, Festival Key Art & Hero Showcase Ponds (74 credits / 8s clip)"
+    },
+    "recommended_single_pass_breakdown": {
+      "tier_74_count": 6,
+      "tier_74_credits": 444,
+      "tier_24_count": 13,
+      "tier_24_credits": 312,
+      "tier_5_count": 3,
+      "tier_5_credits": 15,
+      "total_recommended_credits": 771
+    },
+    "by_project_recommended_credits": {
+      "endless_invok": 194,
+      "logos_wayfarer": 220,
+      "koihaven_living_pond": 318,
+      "collection_life": 39
+    },
+    "uniform_tier_benchmarks": {
+      "all_fast_draft_5c": 110,
+      "all_standard_24c": 528,
+      "all_hero_master_74c": 1628,
+      "two_stage_preflight_plus_upgrade_credits": 866
+    }
+  },
+  "projects": [
+    {
+      "project_id": "endless_invok",
+      "title_zh": "山海异兽传",
+      "title_en": "EndlessInvok",
+      "native_orientation": "9:16",
+      "art_identity": "STYLE B: WOODBLOCK SUMI-E (金石木刻 × 暗黑焦墨重彩, strictly 9:16 vertical portrait across all 6 scenes, dark regions luminance >= 40 deep slate-blue/charcoal ink layers, Shang-Zhou matte antique bronze armor reliefs, vermilion cinnabar eye/rune accents, 720x1280 game-light-mp4 <= 2.0 MB silent progressive streaming backdrop)",
+      "template_count": 6,
+      "templates": [
+        {
+          "template_id": "ei_01_zhenmo_pagoda_title",
+          "title_zh": "镇魔塔竖屏登录主视觉",
+          "scene_brief_zh": "9:16 竖屏焦墨残云、商周青铜巨链微光、朱砂符火余烬缓升，顶部与中下部留竖屏登录 UI 负空间",
+          "aspect_ratio": "9:16",
+          "export_profile": "game-light-mp4",
+          "target_resolution": "720x1280",
+          "master_resolution": "1080x1920",
+          "max_size_mb": 2.0,
+          "target_export_profile": "720x1280 game-light-mp4 (MP4 H.264, 24fps, ~6.75s silent loop, luminance >= 40 dark floor, <= 2.0 MB) + 1080x1920 app-preview-9x16 master",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 74,
+          "ui_negative_space_zone": "Top 28% slate-blue charcoal ink sky for vertical game emblem and lower-middle 30% calm mist zone for mobile login card & server selector",
+          "image_prompt": "Woodblock sumi-e heavy-color dark mythic vertical illustration of the towering Demon-Suppressing Pagoda rising vertically along the left-center axis from jagged carved basalt cliffs, bound by colossal Shang-Zhou matte antique bronze chains etched with taotie reliefs stretching across the mid-frame. Deep slate-blue and charcoal scorched-ink sky layers keep dark region luminance above 40, leaving wide breathing vertical negative space across the upper sky for title typography and the lower-center mist for mobile login interface placement. Strong directional moonlight and warm ember under-glow rim-light the weathered bronze links and carved woodblock pagoda eaves. Pre-planted glowing vermilion cinnabar talisman embers float near the lower cliff base alongside layered wisps of dark sumi-e remnant clouds, architecture locked in monumental stillness, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. Engraved vermilion cinnabar talisman runes along the massive antique bronze chains pulse slowly with restrained ember luminescence while a hanging bronze pagoda bell stays nearly still with an imperceptible micro-sway. Glowing vermilion cinnabar embers drift steadily upward from the cliff base as dark slate-blue sumi-e remnant clouds glide slowly horizontally across the vertical sky. Preserve exact woodblock sumi-e carved ink and antique Shang-Zhou bronze heavy-color art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "ei_02_kunxu_xuanli",
+          "title_zh": "昆墟悬黎竖屏秘境过场",
+          "scene_brief_zh": "9:16 竖屏悬浮古玉碎晶微光呼吸、深灰蓝焦墨云雾横流",
+          "aspect_ratio": "9:16",
+          "export_profile": "game-light-mp4",
+          "target_resolution": "720x1280",
+          "master_resolution": "1080x1920",
+          "max_size_mb": 2.0,
+          "target_export_profile": "720x1280 game-light-mp4 (MP4 H.264, 24fps, ~6.75s silent loop, luminance >= 40 dark floor, <= 2.0 MB) + 1080x1920 vertical master",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Upper 30% and lower 24% calm slate-blue ink mist reserved for portrait realm title plaque and bottom loading progress bar",
+          "image_prompt": "Woodblock sumi-e heavy-color vertical mythic landscape of the Kunxu Xuanli secret realm, featuring tall ancient weathered Shang-Zhou bronze altar pillars on rugged carved stone ledges framing suspended crystalline Xuanli archaic jade shards floating motionless in the central vertical chasm. Rich charcoal and deep slate-blue sumi-e ink washes maintain dark luminance above 40 with generous misty negative space across the upper third and bottom fourth for portrait HUD overlays. Strong diagonal celestial rim-lighting pierces the high clouds to illuminate translucent mutton-fat and celadon jade facets and vermilion cinnabar seal carvings. Pre-planted luminous jade dust motes and layered horizontal sumi-e cloud ribbons surround the poised floating crystals, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The suspended archaic Xuanli jade crystal shards hover motionless in fixed positions while their internal celadon-gold veins and cinnabar seal inlays breathe with a slow rhythmic glow. Deep slate-blue scorched-ink cloud ribbons flow smoothly horizontally from left to right as fine jade-lit dust motes drift gently upward through the vertical mist column. Preserve exact woodblock sumi-e carved ink and antique Shang-Zhou bronze heavy-color art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "ei_03_longbo_abyssgate",
+          "title_zh": "幽海龙伯深渊巨门",
+          "scene_brief_zh": "9:16 竖屏商周青铜海底巨阙、幽蓝深海微尘上浮与暗金铭文呼吸",
+          "aspect_ratio": "9:16",
+          "export_profile": "game-light-mp4",
+          "target_resolution": "720x1280",
+          "master_resolution": "1080x1920",
+          "max_size_mb": 2.0,
+          "target_export_profile": "720x1280 game-light-mp4 (MP4 H.264, 24fps, ~6.75s silent loop, luminance >= 40 dark floor, <= 2.0 MB) + 1080x1920 vertical master",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Tall central abyssal gateway water column and upper 28% slate-teal pelagic void left uncluttered for vertical chapter HUD",
+          "image_prompt": "Woodblock sumi-e heavy-color vertical underwater monument depicting the Longbo Abyssal Giant Gate, twin soaring Shang-Zhou matte antique bronze pylons carved with archaic dragon-bone reliefs flanking the left and right margins from dark volcanic seabed stone. Deep abyssal slate-blue and indigo-charcoal ink layers keep shadow luminance above 40, leaving a tall calm open water negative space column through the central vertical gateway and upper third. Strong cold bioluminescent shafts angle vertically down from above, catching patinated bronze edges, muted gold inscriptions, and twin vermilion cinnabar guardian-eye inlays. Pre-planted luminous deep-sea marine snow particles and faint subsurface caustic lines rest across the motionless megalithic threshold, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. Archaic matte-gold bronze inscriptions and vermilion cinnabar guardian-eye inlays on the twin undersea pylons breathe slowly with a solemn low-frequency pulse. Fine bioluminescent abyssal dust particles rise steadily upward along the tall slate-blue water column while soft subsurface caustic light shimmers subtly across the carved bronze reliefs. Preserve exact woodblock sumi-e carved ink and antique Shang-Zhou bronze heavy-color art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "ei_04_yanzhou_firegrove",
+          "title_zh": "炎洲火林",
+          "scene_brief_zh": "9:16 竖屏焦墨铁骨枯林、朱砂流火余烬单向飘升",
+          "aspect_ratio": "9:16",
+          "export_profile": "game-light-mp4",
+          "target_resolution": "720x1280",
+          "master_resolution": "1080x1920",
+          "max_size_mb": 2.0,
+          "target_export_profile": "720x1280 game-light-mp4 (MP4 H.264, 24fps, ~6.75s silent loop, luminance >= 40 dark floor, <= 2.0 MB) + 1080x1920 vertical master",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Upper 35% and central smoky slate-ash vertical sky clearing reserved for portrait realm header and stage drawer overlay",
+          "image_prompt": "Woodblock sumi-e heavy-color vertical wilderness of Yanzhou Firegrove, towering gnarled iron-bone petrified trees rendered with bold carved scorched-ink strokes framing the lower sides from cracked basalt fissures inlaid with antique Shang-Zhou bronze veins. Dark slate-charcoal and warm ash-indigo vertical sky washes preserve shadow luminance above 40, creating wide uncluttered negative space across the upper third and central sky corridor. Intense directional vermilion magma under-lighting from glowing ground fissures casts crisp copper-red rim light along the motionless twisted trunks. Pre-planted rising vermilion cinnabar fire-stream embers and translucent charcoal ink-smoke wisps float steadily upward through the vertical canopy gap, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. Molten vermilion cinnabar veins embedded within the basalt ground fissures pulse softly with warm copper rim light across the motionless iron-bone tree trunks. Luminous cinnabar fire-stream embers and fine ash motes drift unidirectionally upward at a calm steady pace alongside wisps of dark scorched-ink smoke through the vertical sky. Preserve exact woodblock sumi-e carved ink and antique Shang-Zhou bronze heavy-color art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "ei_05_xuanzhou_jadevoid",
+          "title_zh": "玄洲碧虚",
+          "scene_brief_zh": "9:16 竖屏冷翠青金石悬崖、古铜仙阙与灵雾缓流",
+          "aspect_ratio": "9:16",
+          "export_profile": "game-light-mp4",
+          "target_resolution": "720x1280",
+          "master_resolution": "1080x1920",
+          "max_size_mb": 2.0,
+          "target_export_profile": "720x1280 game-light-mp4 (MP4 H.264, 24fps, ~6.75s silent loop, luminance >= 40 dark floor, <= 2.0 MB) + 1080x1920 vertical master",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Upper-right and lower-center open celadon-lapis mist void (55% vertical area) reserved for portrait world-map nodes and realm lore cards",
+          "image_prompt": "Woodblock sumi-e heavy-color vertical immortal realm of Xuanzhou Jadevoid, a sheer hanging precipice painted in cold malachite-emerald and lapis-lazuli mineral pigments descending along the left edge, crowned mid-cliff by quiet Shang-Zhou matte antique bronze pavilions with subtle vermilion cinnabar eaves seals. Deep slate-jade and charcoal-blue ink shadows hold luminance above 40 while the upper third and right-center open into serene vertical negative space of layered void mist. Crisp silver-celadon directional sidelight sculpts the woodblock cliff strata and patinated bronze roofs. Pre-planted horizontal ribbons of luminous jade spirit-mist and tiny suspended mineral-gold motes float calmly across the motionless precipice, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. Faint vermilion cinnabar eaves talismans and matte-gold roof finials on the cliffside bronze pavilions shimmer softly in the crisp celadon sidelight. Translucent jade spirit-mist ribbons glide slowly and continuously across the vertical malachite-lapis cliff face while tiny mineral-gold motes float gently in the void. Preserve exact woodblock sumi-e carved ink and antique Shang-Zhou bronze heavy-color art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "ei_06_mythic_beast_codex",
+          "title_zh": "高阶异兽动态真形图鉴底板",
+          "scene_brief_zh": "9:16 竖屏盘踞镇岳姿态锁死，朱砂兽瞳微光呼吸 + 周身金石焦墨灵气微粒",
+          "aspect_ratio": "9:16",
+          "export_profile": "game-light-mp4",
+          "target_resolution": "720x1280",
+          "master_resolution": "1080x1920",
+          "max_size_mb": 2.0,
+          "target_export_profile": "720x1280 game-light-mp4 (MP4 H.264, 24fps, ~15.8s pingpong silent loop, luminance >= 40 dark floor, <= 2.0 MB) + 1080x1920 vertical master",
+          "recommended_loop_mode": "pingpong",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Top 32% slate-blue sumi-e void and bottom 16% plinth margin reserved for Codex True-Form stats and skill badges",
+          "image_prompt": "Woodblock sumi-e heavy-color vertical codex portrait of an apex Shang-Zhou mythic guardian beast crouched in a locked mountain-anchoring posture atop an engraved dark basalt pedestal in the lower-middle third. Its powerful torso wears matte antique bronze armor plates with organic mortise-and-tenon joints, carved ink fur strokes, and fierce glowing vermilion cinnabar eyes. Deep slate-blue and charcoal ink backdrop keeps dark luminance above 40 with clean uncluttered negative space filling the upper third for codex typography. Strong dramatic top-left rim lighting highlights the bronze ridges and cinnabar horns, surrounded by pre-planted hovering gold-stone aura motes and soft scorched-ink vapor wisps, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The crouched mythic beast remains completely locked on its stone pedestal with only a slow heavy chest breathing motion while its vermilion cinnabar eyes and bronze armor runes pulse gently in brightness. Hovering gold-stone aura motes and soft scorched-ink vapor wisps oscillate weightlessly in place around its shoulders without directional drift. Preserve exact woodblock sumi-e carved ink and antique Shang-Zhou bronze heavy-color art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        }
+      ]
+    },
+    {
+      "project_id": "logos_wayfarer",
+      "title_zh": "言灵大陆：异乡旅人",
+      "title_en": "Logos: Wayfarer",
+      "art_identity": "Rich painterly fantasy RPG illustration matching Wave 14 ornate brass & crimson seal UI chrome (<OrnateFrame>, <HeroPortraitMedallion>, <CrimsonSealButton>, <BrassPlaqueButton>), warm atmospheric depth",
+      "template_count": 5,
+      "templates": [
+        {
+          "template_id": "lw_01_world_law_title",
+          "title_zh": "言灵浮空碑标题主界面",
+          "scene_brief_zh": "远景浮空古碑符文微光、前景静谧草浪微拂与星尘",
+          "aspect_ratio": "16:9",
+          "export_profile": "pwa-webm",
+          "max_size_mb": 1.8,
+          "target_export_profile": "1920x1080 (WebM VP9 <= 1.8 MB + MP4 H.264 fallback, 24fps, 6.8s loop, WebGL2 PWA title backdrop)",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 74,
+          "ui_negative_space_zone": "Right-half twilight amber-indigo sky reserved for Logos title emblem, <BrassPlaqueButton> menu stack, and <CrimsonSealButton> start CTA",
+          "image_prompt": "Rich painterly fantasy RPG title illustration showing a colossal weathered stone World-Law Monolith suspended quietly in the distant upper-left sky, inlaid with warm burnished brass glyphs glowing softly at golden-hour twilight. In the lower foreground, a tranquil hillside meadow of warm olive-gold grass overlooks a misty valley while the right half opens into spacious velvety indigo-amber sky negative space tailored for ornate brass and crimson seal menu chrome. Warm directional sunset rim light gilds the monolith edges and grass tips, with pre-planted floating golden stardust motes and soft valley mist layers resting calmly across the scene, no text, no watermark, no UI, no frame, clean edge-to-edge 16:9 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The distant floating World-Law Monolith hangs stationary in the twilight sky as its burnished brass rune inlays pulse gently with warm golden radiance. Foreground meadow grass blades sway softly in a light evening breeze while luminous golden stardust motes drift slowly upward through the valley mist. Preserve exact rich painterly fantasy RPG illustration art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "lw_02_mistbridge_lantern_fest",
+          "title_zh": "雾桥夜灯节",
+          "scene_brief_zh": "Mistbridge Night Lantern Festival：石拱雾桥、河面暖金倒影微漾、夜空孔明灯极缓微升",
+          "aspect_ratio": "16:9",
+          "export_profile": "pwa-webm",
+          "max_size_mb": 1.8,
+          "target_export_profile": "1920x1080 (WebM VP9 <= 1.8 MB + MP4 H.264, 24fps, 6.8s loop, festival event backdrop)",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 74,
+          "ui_negative_space_zone": "Upper-right deep sapphire night sky and calm lower-right river surface reserved for <OrnateFrame> festival dialogue and quest plaques",
+          "image_prompt": "Rich painterly fantasy RPG nighttime illustration of the Mistbridge Night Lantern Festival, featuring an ancient carved stone arch bridge draped in soft silver river fog on the left-center, lined with wrought-brass lanterns casting warm amber reflections onto the dark glassy canal below. A scattering of glowing warm-gold Kongming paper sky lanterns floats high in the deep sapphire night sky while generous dark indigo negative space remains clear across the upper-right quadrant. Strong contrast between cool blue moonlight mist and warm golden lantern light sculpts the wet masonry, with pre-planted shimmering water ripples and soft floating ember-warm lantern specks, no text, no watermark, no UI, no frame, clean edge-to-edge 16:9 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. Warm wrought-brass bridge lanterns glow with a gentle candle flicker while the stone arch bridge and misty riverbanks stay completely stationary. Warm golden lantern reflections ripple softly across the dark river surface as the pre-existing sky lanterns ascend at an ultra-slow dreamlike pace through drifting silver river mist. Preserve exact rich painterly fantasy RPG illustration art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "lw_03_edict_weaver_atelier",
+          "title_zh": "言灵织法工坊",
+          "scene_brief_zh": "三槽黄铜星盘微光呼吸、羊皮古卷旁烛火轻摇与金色魔力微尘",
+          "aspect_ratio": "16:9",
+          "export_profile": "pwa-webm",
+          "max_size_mb": 1.8,
+          "target_export_profile": "1920x1080 (WebM VP9 <= 1.8 MB + MP4 H.264, 24fps, 15.8s pingpong loop, 3-Slot World-Law Weaver backdrop)",
+          "recommended_loop_mode": "pingpong",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Right 50% softly shadowed walnut study interior reserved for 3-Slot World-Law Weaver <OrnateFrame> workbench overlay",
+          "image_prompt": "Rich painterly fantasy RPG interior illustration of the Edict Weaver Atelier, angled onto a heavy dark-walnut scholar desk on the left holding an intricate three-slot antique brass astrolabe inlaid with crimson wax seals, flanked by rolled vellum scrolls and a single tall beeswax candle in a brass holder. The right half dissolves into warm, softly defocused mahogany shelving negative space so ornate UI chrome sits cleanly without visual competition. Warm directional candlelight and cool moonlight from a side casement highlight the brushed brass rings, alongside pre-planted hovering golden mana motes and a steady teardrop candle flame, no text, no watermark, no UI, no frame, clean edge-to-edge 16:9 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. Inscribed runes within the three-slot antique brass astrolabe breathe slowly with warm golden-crimson luminescence while the beeswax candle flame sways gently in place. Fine golden mana dust motes hover and oscillate weightlessly in the warm candlelight above the vellum scrolls without drifting off-screen. Preserve exact rich painterly fantasy RPG illustration art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "lw_04_feihualing_moon_courtyard",
+          "title_zh": "飞花令月夜庭院",
+          "scene_brief_zh": "月色石庭、绯红花瓣单向柔焦缓落",
+          "aspect_ratio": "16:9",
+          "export_profile": "pwa-webm",
+          "max_size_mb": 1.8,
+          "target_export_profile": "1920x1080 (WebM VP9 <= 1.8 MB + MP4 H.264, 24fps, 6.8s loop, 4-language Feihualing duel scene)",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Center-right moonlit slate courtyard and dark night sky reserved for Feihualing verse prompt cards and timer seal",
+          "image_prompt": "Rich painterly fantasy RPG moonlit courtyard illustration for the Feihualing poetry gathering, showing a blossoming crimson-blossom plum tree arching gracefully from the left margin over a quiet rain-washed flagstone terrace and carved stone tea table with brass wine cup. Cool silver moonlight bathes the misty courtyard while leaving expansive, uncluttered deep-indigo night sky and smooth slate negative space across the center-right. Crisp lunar rim light catches the wet stone edges and ruby blossoms, with pre-planted soft-focus crimson petals suspended mid-air in a gentle diagonal descent alongside silver night mist, no text, no watermark, no UI, no frame, clean edge-to-edge 16:9 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. Blossom clusters on the arching plum branch stir almost imperceptibly in a quiet night breeze while a faint ripple crosses the moonlit reflection inside the brass cup. Soft-focus crimson flower petals drift slowly and continuously downward on a gentle diagonal path through faint silver courtyard mist. Preserve exact rich painterly fantasy RPG illustration art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "lw_05_wayfarer_medallion_portrait",
+          "title_zh": "异乡旅人对话微动半身像",
+          "scene_brief_zh": "适配雕花头像框：安静温柔凝视 → 中段一次自然慢闭眼再睁眼恢复初态 + 微风轻拂发丝",
+          "aspect_ratio": "9:16",
+          "export_profile": "pwa-webm",
+          "max_size_mb": 1.8,
+          "target_export_profile": "1080x1920 master + 512x512 circular medallion crop (WebM VP9 <= 1.8 MB, 24fps, 15.8s pingpong loop)",
+          "recommended_loop_mode": "pingpong",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Generous dark amber-indigo bokeh margin around head and shoulders for circular <HeroPortraitMedallion> mask and dialogue nameplate",
+          "image_prompt": "Rich painterly fantasy RPG half-body character portrait of the young Wayfarer traveler wearing a deep forest-wool cloak fastened with an antique engraved brass brooch and crimson silk cord, poised in a calm three-quarter front stance with a quiet, gentle, expressive open-eyed gaze toward the viewer. Soft warm lantern key light from the left and cool twilight rim light from behind sculpt loose dark-chestnut hair strands and subtle fabric texture. Surrounded by clean, deeply defocused warm-umber and twilight-indigo bokeh negative space sized cleanly for an ornate medallion crop, with pre-planted loose hair wisps and faint warm dust motes, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. Maintaining a calm poised posture and steady head position, the Wayfarer breathes softly and performs one natural slow eye blink mid-clip before smoothly returning to the exact initial gentle open gaze while loose hair strands sway lightly in a soft breeze. Faint warm lantern dust motes hover subtly in the out-of-focus background without drifting across the face. Preserve exact rich painterly fantasy RPG illustration art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        }
+      ]
+    },
+    {
+      "project_id": "koihaven_living_pond",
+      "title_zh": "锦池物语",
+      "title_en": "PondHeist / KoiHaven: Living Pond",
+      "art_identity": "Song-dynasty celadon porcelain & photorealistic natural aquatic zen aesthetics. Crucial loop rule: fish stay poised/hovering gently waving fins in place (zero cross-screen swimming) while water caustics, rain rings, bamboo shadows, and flora carry the seamless loop.",
+      "template_count": 7,
+      "templates": [
+        {
+          "template_id": "kh_01_celadon_lotus_bowl",
+          "title_zh": "I 青瓷荷钵 · 宋瓷冰裂纹釉沿与细雨荷叶",
+          "scene_brief_zh": "V6 Tier I (6鱼上限)：宋代哥窑/龙泉青瓷冰裂纹荷钵俯视微距，细雨涟漪与荷叶水珠，锦鲤原位悬停轻摆胸鳍",
+          "aspect_ratio": "9:16",
+          "export_profile": "app-preview-9x16",
+          "target_export_profile": "1080x1920 App Preview / Xiaohongshu / Live Photo vertical master (30fps, 6.8s loop) + 16:9 Lo-Fi study variant note",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 74,
+          "ui_negative_space_zone": "Top-left >=88pt Game Center safe margin and bottom centered 4-tab capsule dock ('养鱼 | 生态 | 夜钓 | 图鉴') open celadon water clearance",
+          "framing_notes": {
+            "lofi_16_9": "Frame the curved Song-dynasty crackle-glaze celadon rim along the left and lower arc, leaving tranquil jade-green water across the right 55% for desktop workbench widgets and Lo-Fi clock overlays.",
+            "xiaohongshu_app_preview_9_16": "Center-offset overhead macro framing keeping >=18pt edge inset, top-left 88pt uncluttered water/rim zone for Game Center pill, and calm lower-fifth water negative space for the V6 4-tab capsule dock."
+          },
+          "image_prompt": "Photorealistic overhead zen aquatic study of a Song-dynasty Longquan celadon porcelain lotus bowl featuring fine ice-crackle glaze along its curved rim, filled with crystal-clear jade-tinted water over smooth white river sand. Two small red-and-white Kohaku koi hover poised and stationary near a floating emerald lotus leaf holding a glistening silver dewdrop, leaving generous calm water negative space at the top-left corner and bottom fifth. Soft overcast courtyard daylight casts luminous subsurface caustics onto the porcelain floor, with pre-planted delicate concentric drizzle rings on the water surface, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The two Kohaku koi stay poised in their exact hovering spots beneath the lotus leaf, gently undulating only their translucent pectoral fins in place without swimming across the bowl while the lotus leaf and silver dewdrop quiver slightly. Fine drizzle droplets create delicate expanding concentric water rings and soft shimmering porcelain caustics across the surface. Preserve exact Song-dynasty celadon porcelain and photorealistic natural aquatic zen art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "kh_02_courtyard_grand_pond",
+          "title_zh": "II 锦庭广池 · 夜雨石灯笼倒影",
+          "scene_brief_zh": "V6 Tier II 默认主池 (12鱼上限)：宋风庭院青石方池，苔石灯笼暖金倒影与夜雨微澜，名鲤静驻悬停",
+          "aspect_ratio": "16:9",
+          "export_profile": "wallpaper-4k",
+          "target_export_profile": "1920x1080 / 3840x2160 macOS workbench & YouTube Lo-Fi master (30fps, 6.8s loop) + 9:16 vertical crop guide",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 74,
+          "ui_negative_space_zone": "Top-left >=88pt dark slate water safe zone, >=18pt perimeter inset, and lower-center dock clearance",
+          "framing_notes": {
+            "lofi_16_9": "Position the mossy carved stone lantern and wet bluestone coping in the upper-right third so warm amber reflection shimmers mid-right while dark mirror-like pond water spans left and bottom.",
+            "xiaohongshu_app_preview_9_16": "Crop or compose vertically around the upper-right stone lantern glow and three central poised koi, preserving top-left safe clearance and dark lower water margin for V6 dock chrome."
+          },
+          "image_prompt": "Photorealistic high-angle nighttime courtyard koi pond inspired by Song-dynasty garden aesthetics, wet dark bluestone coping and a moss-covered stone lantern glowing softly at the upper-right edge, casting a warm amber reflection onto deep tranquil indigo-emerald water. Three prized Taisho Sanke and golden Ogon koi hover motionless in balanced triangular poise near dark submerged slate, keeping clean calm water negative space across the top-left corner and bottom center. Cool silver rainlight contrasts with the warm lantern reflection, featuring pre-planted fine night-rain ripples and subtle golden subsurface caustics, no text, no watermark, no UI, no frame, clean edge-to-edge 16:9 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The three prized koi remain poised in their exact positions, gently fanning their pectoral fins and slow-breathing gills in place with zero forward swimming while the stone lantern flame glows steadily. Light night raindrops form soft overlapping ripples that gently shimmer the warm amber lantern reflection across the dark water surface. Preserve exact Song-dynasty celadon porcelain and photorealistic natural aquatic zen art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "kh_03_jiangnan_clear_stream",
+          "title_zh": "III 江南清溪 · 青苔卵石与水面波光",
+          "scene_brief_zh": "V6 Tier III (20鱼上限)：澄澈溪床青苔卵石、水草柔丝与碎金波光，溪鱼与锦鲤逆微流原位静悬",
+          "aspect_ratio": "16:9",
+          "export_profile": "wallpaper-4k",
+          "target_export_profile": "1920x1080 Lo-Fi & desktop master (30fps, 6.8s loop) + 9:16 vertical framing guide",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Smooth pebble shallows at top-left and lower-center kept low-contrast for V6 HUD pills and 4-tab capsule dock",
+          "framing_notes": {
+            "lofi_16_9": "Anchor mossy boulders and ribbon-grass along the right bank margin so open sun-dappled pebble stream bed stretches cleanly across top-left and lower-center UI regions.",
+            "xiaohongshu_app_preview_9_16": "Frame mossy stream edge at upper-right with central hovering koi facing upstream into gentle current ripples, leaving clean shallow pebble space at top-left and bottom."
+          },
+          "image_prompt": "Photorealistic overhead view of a crystal-clear Jiangnan spring stream bed lined with velvet-moss river cobbles on the right bank, smooth celadon-gray pebbles beneath shallow glass-clear water, and slender submerged vallisneria grass blades leaning gently. Two calico Showa koi and four tiny silver forage minnows hold stationary upstream poise in place without forward travel, leaving calm low-clutter pebble water negative space across the top-left and lower center. Crisp morning sunbeams create bright interlaced golden caustic webs across the mossy stones alongside pre-planted gentle surface wavelets, no text, no watermark, no UI, no frame, clean edge-to-edge 16:9 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The two Showa koi and tiny silver minnows hold their exact upstream hovering spots against the gentle current with subtle stationary tail-tip micro-balance while submerged water-grass ribbons wave softly in place. Delicate surface wavelets and golden sunlight caustic webs ripple continuously downstream across the mossy river pebbles. Preserve exact Song-dynasty celadon porcelain and photorealistic natural aquatic zen art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "kh_04_emerald_bamboo_rainforest",
+          "title_zh": "IV 翠竹雨林 · 斑驳竹影与薄雾水汽",
+          "scene_brief_zh": "V6 Tier IV (28鱼上限)：幽翠山林竹涧，水面斑驳竹叶光影轻晃与薄雾水汽横飘，金鳞锦鲤静驻光斑中",
+          "aspect_ratio": "9:16",
+          "export_profile": "app-preview-9x16",
+          "target_export_profile": "1080x1920 Xiaohongshu / App Preview / Live Photo master (30fps, 6.8s loop) + 16:9 Lo-Fi framing guide",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Deep emerald shaded water in top-left >=88pt safe region and bottom 20% dock area",
+          "framing_notes": {
+            "lofi_16_9": "Place wet mossy bamboo culms and fern fronds along the right edge, casting diagonal dappled bamboo shadows across wide jade-green water on the left.",
+            "xiaohongshu_app_preview_9_16": "Overhanging emerald bamboo leaves frame the upper-right margin only, keeping top-left Game Center zone clear and centering golden sunbeam dappled reflections above the calm lower dock zone."
+          },
+          "image_prompt": "Photorealistic vertical overhead view of a secluded emerald bamboo rainforest spring pool, deep translucent jade-green water bordered at the upper-right corner by wet mossy rock and overhanging green bamboo leaves. Three metallic Yamabuki gold and platinum koi hover completely poised in tranquil equilibrium inside a diagonal shaft of warm forest sunlight, leaving calm dark-emerald negative space at the top-left and bottom fifth. Crisp dappled bamboo-leaf shadows fall across the water alongside pre-planted translucent white water-vapor mist ribbons and shimmering subsurface caustics, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The three golden and platinum koi remain poised in their exact sun-dappled positions, gently undulating only their delicate pectoral fins in place while overhanging bamboo leaf tips and their dappled water shadows sway softly. Translucent forest water-vapor mist drifts slowly horizontally above the emerald surface as soft light caustics shimmer below. Preserve exact Song-dynasty celadon porcelain and photorealistic natural aquatic zen art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "kh_05_coral_shallow_sea",
+          "title_zh": "V 珊瑚浅海 · 阳光焦散光斑与海葵轻摇",
+          "scene_brief_zh": "V6 Tier V (36鱼上限)：澄碧珊瑚白沙浅湾，阳光焦散网格闪烁、柔色海葵原位轻摇，浅海珍鱼原位悬停",
+          "aspect_ratio": "16:9",
+          "export_profile": "wallpaper-4k",
+          "target_export_profile": "1920x1080 Lo-Fi & desktop master (30fps, 15.8s pingpong loop) + 9:16 vertical framing guide",
+          "recommended_loop_mode": "pingpong",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Clean white coral-sand turquoise shallows in top-left and bottom-center reserved for V6 UI safe zones",
+          "framing_notes": {
+            "lofi_16_9": "Cluster pastel staghorn coral and soft sea anemones along the right and lower-right reef shelf so bright turquoise sand flat remains uncluttered across left and center.",
+            "xiaohongshu_app_preview_9_16": "Place reef shelf along the middle-right margin with turquoise caustic sand flat spanning top-left and bottom-center safe zones for clean vertical App Store preview overlays."
+          },
+          "image_prompt": "Photorealistic overhead aquatic vista of a crystal-clear turquoise coral shallow lagoon, sculpted pastel ivory-and-rose coral heads and soft sea anemones nestled along the right reef edge beside ripples of pure white coral sand. Graceful butterflyfish and iridescent reef damselfish hover poised in stationary equilibrium beside the reef without swimming across the open sand, leaving bright uncluttered aquamarine water negative space across the top-left and lower center. Brilliant tropical midday sun casts a crisp geometric honeycomb caustic web over the white sand and pre-planted soft anemone tentacles, no text, no watermark, no UI, no frame, clean edge-to-edge 16:9 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. Pastel sea anemone tentacles sway gently back and forth in the calm tidal swell while the hovering reef fish hold their exact stationary spots beside the coral with subtle pectoral fin flutters. Bright turquoise sunlight caustic patterns shimmer and oscillate softly across the white rippled coral sand. Preserve exact Song-dynasty celadon porcelain and photorealistic natural aquatic zen art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "kh_06_abyssal_giant_screen",
+          "title_zh": "VI 深海巨幕 · 幽蓝生物微光浮游粒子",
+          "scene_brief_zh": "V6 Tier VI (48鱼上限)：深海巨幕冥想水景，幽蓝水柱微光与生物发光浮游粒子缓升，远古巨鳞鱼静悬",
+          "aspect_ratio": "16:9",
+          "export_profile": "wallpaper-4k",
+          "target_export_profile": "1920x1080 OLED & desktop Lo-Fi master (30fps, 6.8s loop) + 9:16 vertical framing guide",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Expansive deep midnight-sapphire water across top-left, center, and bottom dock margin",
+          "framing_notes": {
+            "lofi_16_9": "Wide aquarium-cinema framing with dark volcanic basalt silhouettes confined to lower-right corner and open sapphire abyssal water filling 75% of the frame.",
+            "xiaohongshu_app_preview_9_16": "Vertical deep-water column with diagonal pelagic sun-rays entering from top-right, poised luminous guardian fish in middle-right, and clean sapphire negative space top-left and bottom."
+          },
+          "image_prompt": "Photorealistic meditative deep-ocean giant-screen aquatic scene, rich midnight-sapphire and deep cobalt water column framed only at the lower-right base by dark volcanic basalt rock encrusted with faint cyan bioluminescent sponges. Two majestic silver-blue pelagic fish and a dark-scaled guardian hover poised and motionless in mid-water equilibrium, leaving vast tranquil dark-blue negative space across the top-left and bottom center. Long diagonal shafts of cold pelagic blue light pierce from above, illuminating pre-planted glowing cyan-sapphire bioluminescent plankton motes suspended in the still abyss, no text, no watermark, no UI, no frame, clean edge-to-edge 16:9 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The hovering silver-blue and dark-scaled deep-water fish stay locked in their poised mid-water positions with slow minimal fin stabilization and faint gill movement. Glowing cyan-sapphire bioluminescent plankton particles drift slowly upward while the diagonal pelagic light shafts shimmer subtly in intensity. Preserve exact Song-dynasty celadon porcelain and photorealistic natural aquatic zen art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "kh_07_polar_secret_realm",
+          "title_zh": "VII 极地秘境 · 极光冰海折射与冰晶微尘",
+          "scene_brief_zh": "V6 Tier VII 终局秘境 (60鱼上限)：澄澈极地浮冰海域，翠紫极光水下折射涟漪与冰晶微尘，雪白铂金锦鲤静悬冰缘",
+          "aspect_ratio": "9:16",
+          "export_profile": "app-preview-9x16",
+          "target_export_profile": "1080x1920 App Preview / Xiaohongshu / Live Photo prestige master (30fps, 6.8s loop) + 16:9 Lo-Fi framing guide",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 74,
+          "ui_negative_space_zone": "Top-left >=88pt dark glacial water safe zone and lower-fifth dock margin free of bright ice edges",
+          "framing_notes": {
+            "lofi_16_9": "Sculpted translucent sapphire glacial ice shelf anchored along the right margin, refracting emerald-violet aurora bands across dark mirror-clear polar water on the left.",
+            "xiaohongshu_app_preview_9_16": "Crystalline ice shelf arcs gently along the middle-right edge with platinum-white koi poised centrally below it, keeping top-left and lower dock zones dark, calm, and high-contrast for UI."
+          },
+          "image_prompt": "Photorealistic vertical overhead aquatic sanctuary of a serene polar secret realm, crystal-clear dark arctic water bordered along the middle-right edge by a sculpted shelf of translucent glacier-blue sea ice. Two luminous platinum-white Purachina koi hover poised and completely stationary beside the submerged ice facet, leaving calm dark indigo-teal water negative space across the top-left corner and bottom fifth. Overhead emerald-green and soft violet aurora borealis light refracts through the water and ice edges, illuminating pre-planted fine suspended ice-crystal motes and gentle aurora caustic ripples, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The two platinum-white koi remain poised in their exact hovering locations beside the submerged glacier ice, moving only their delicate translucent pectoral fins gently in place. Soft emerald and violet aurora borealis reflections ripple slowly across the dark arctic water while fine crystalline ice motes drift gently upward. Preserve exact Song-dynasty celadon porcelain and photorealistic natural aquatic zen art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        }
+      ]
+    },
+    {
+      "project_id": "collection_life",
+      "title_zh": "深空典藏馆",
+      "title_en": "CollectionLife",
+      "art_identity": "Concept A (@pocket/liquid_glass) deep-space OLED dark ambient backdrops (luminance restrained mean 12-28, rich soft bokeh negative space designed to sit underneath refractive glisse v0.6.0 Liquid Glass album/book/film/humanities cards without visual clutter)",
+      "template_count": 4,
+      "templates": [
+        {
+          "template_id": "cl_01_ost_vinyl_nebula_dust",
+          "title_zh": "OST 试听深空暗金微尘呼吸",
+          "scene_brief_zh": "深空黑曜底色 + 虚化黑胶暗金星云光晕与零重力微尘缓慢呼吸，供 Liquid Glass 唱机与曲目卡折射高光",
+          "aspect_ratio": "16:9",
+          "export_profile": "game-light-mp4",
+          "max_size_mb": 2.0,
+          "target_export_profile": "1280x720 game-light-mp4 <= 2.0 MB + 1920x1080 master (24fps, 15.8s pingpong loop)",
+          "recommended_loop_mode": "pingpong",
+          "flow_credit_tier": 5,
+          "ui_negative_space_zone": "85% low-frequency obsidian-indigo negative space across entire central card grid and audio transport bar",
+          "image_prompt": "Deep-space OLED dark ambient atmospheric bokeh backdrop for a luxury music archive, ultra-restrained low-luminance obsidian and midnight-indigo void softly grazed along the lower-left arc by an out-of-focus warm brushed-gold rim curve evocative of an abstract vinyl horizon. Broad velvety dark negative space fills over eighty-five percent of the composition so refractive Liquid Glass album cards remain effortlessly legible above soft chromatic gradients. Subtle directional champagne-gold rim glow illuminates pre-planted ultra-fine defocused golden nebula dust motes and two soft amber bokeh orbs suspended motionless in deep darkness, no text, no watermark, no UI, no frame, clean edge-to-edge 16:9 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The soft out-of-focus brushed-gold horizon arc and amber bokeh orbs breathe subtly in warm champagne luminance without shifting position. Ultra-fine defocused golden nebula dust motes oscillate weightlessly in zero-gravity darkness with minimal serene motion. Preserve exact deep-space OLED dark ambient atmospheric bokeh photography art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "cl_02_cyber_rain_window_bokeh",
+          "title_zh": "科幻影音馆霓虹雨痕虚化窗景",
+          "scene_brief_zh": "暗色高空玻璃窗微细雨痕缓滑 + 极度柔焦的青品红低饱和霓虹散景，托举科幻游戏/动画玻璃卡片",
+          "aspect_ratio": "9:16",
+          "export_profile": "game-light-mp4",
+          "target_resolution": "720x1280",
+          "max_size_mb": 2.0,
+          "target_export_profile": "720x1280 game-light-mp4 <= 2.0 MB + 1080x1920 master (24fps, 6.75s loop)",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 24,
+          "ui_negative_space_zone": "Full-frame soft macro bokeh free of sharp architecture so glisse Liquid Glass refraction picks up subtle cyan-magenta specular hues",
+          "image_prompt": "Deep-space OLED dark ambient atmospheric bokeh macro view through a tinted midnight high-rise window at night, restrained dark slate-obsidian luminance softly accented by deeply out-of-focus muted teal-cyan and dusky magenta city bokeh circles far in the distance. Eighty percent of the dark vertical canvas remains smooth, low-contrast negative space tailored to sit quietly beneath refractive Liquid Glass media cards without sharp edge interference. Cool wet-neon rim reflections catch a sparse scattering of pre-planted tiny silver raindrops and delicate vertical condensation micro-trails resting on the dark glass, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. Distant deeply defocused teal-cyan and dusky magenta bokeh circles shimmer softly in intensity while remaining anchored in the dark night void. A few sparse microscopic rain beads glide very slowly downward along pre-existing wet condensation micro-trails on the dark window glass. Preserve exact deep-space OLED dark ambient atmospheric bokeh photography art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "cl_03_cinema_amber_projector_beam",
+          "title_zh": "电影典藏馆暗房暖珀光束微尘",
+          "scene_brief_zh": "丝绒暗房斜向柔焦暖珀放映机光束 + 银珀胶片微尘悬浮微漾，为电影海报玻璃卡片提供温润背光折射",
+          "aspect_ratio": "16:9",
+          "export_profile": "game-light-mp4",
+          "max_size_mb": 2.0,
+          "target_export_profile": "1280x720 game-light-mp4 <= 2.0 MB + 1920x1080 master (24fps, 15.8s pingpong loop)",
+          "recommended_loop_mode": "pingpong",
+          "flow_credit_tier": 5,
+          "ui_negative_space_zone": "Velvet charcoal-black perimeter and ultra-soft volumetric beam center keeping contrast clean under poster cards",
+          "image_prompt": "Deep-space OLED dark ambient atmospheric bokeh study of a quiet private screening room in velvet darkness, featuring a single soft-edged diagonal warm-amber projector light cone angling gently from the upper-left into deep espresso-obsidian shadow. Restrained low overall luminance leaves wide uncluttered dark negative space across the center and right so refractive Liquid Glass film cards gleam subtly without glare. Soft volumetric tungsten-amber sidelight reveals pre-planted out-of-focus silver-gold dust motes suspended calmly inside the quiet beam, no text, no watermark, no UI, no frame, clean edge-to-edge 16:9 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The soft diagonal warm-amber projector beam holds its exact angle while breathing with a subtle archival film-lamp warmth fluctuation. Out-of-focus silver-gold dust motes suspended inside the light cone float and oscillate gently in place without crossing abruptly out of the beam. Preserve exact deep-space OLED dark ambient atmospheric bokeh photography art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        },
+        {
+          "template_id": "cl_04_oriental_ink_rain_mist",
+          "title_zh": "东方人文馆极暗烟雨留白",
+          "scene_brief_zh": "极暗玄墨冷玉底色 + 85% 大留白薄雾与极细银丝烟雨缓流，衬托古籍与人文典藏毛玻璃卡片",
+          "aspect_ratio": "9:16",
+          "export_profile": "game-light-mp4",
+          "target_resolution": "720x1280",
+          "max_size_mb": 2.0,
+          "target_export_profile": "720x1280 game-light-mp4 <= 2.0 MB + 1080x1920 master (24fps, 6.75s loop)",
+          "recommended_loop_mode": "xfade 1.2s",
+          "flow_credit_tier": 5,
+          "ui_negative_space_zone": "85% deep charcoal-celadon void negative space with subtle lower-third mist glow for Liquid Glass book spines",
+          "image_prompt": "Deep-space OLED dark ambient atmospheric bokeh composition inspired by minimalist Song-dynasty nocturnal ink wash, ultra-dark charcoal-obsidian and muted celadon-slate gradients keeping eighty-five percent of the vertical canvas as serene uncluttered negative space for refractive Liquid Glass book collection cards. A faint cool moonlit mist band glows softly across the lower third without any sharp objects or architectural lines. Subtle silver-jade directional twilight grazes pre-planted gossamer wisps of dark sumi-mist and ultra-fine diagonal silver drizzle threads suspended quietly in the night air, no text, no watermark, no UI, no frame, clean edge-to-edge 9:16 composition",
+          "video_prompt": "Locked static tripod camera, zero camera pan, zero zoom, zero tilt, zero dolly, completely stationary background framing. The faint moonlit celadon-slate glow in the lower third breathes with quiet meditative stillness across the dark charcoal void. Gossamer dark sumi-mist wisps drift slowly horizontally while ultra-fine silver drizzle threads descend softly and continuously through the night air. Preserve exact deep-space OLED dark ambient atmospheric bokeh photography art style, lighting, architecture, proportions, and facial/creature details from the first frame without morphing or new objects."
+        }
+      ]
+    }
+  ]
+}

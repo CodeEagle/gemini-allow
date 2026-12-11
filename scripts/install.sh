@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# install.sh: 一键安装部署 gemini-allow 服务、SwiftBar 插件、gemini-task-dispatch 与 ios-crash-bridge
+# install.sh: 一键安装部署 gemini-allow 服务、SwiftBar 插件、gemini-task-dispatch、ios-crash-bridge 与 ambient-asset-loop
 # 用法:
-#   ./scripts/install.sh                    # 完整安装 gemini-allow + gemini-task-dispatch + ios-crash-bridge
-#   ./scripts/install.sh --allow-only       # 仅安装 gemini-allow
-#   ./scripts/install.sh --dispatch-only    # 仅安装 gemini-task-dispatch
-#   ./scripts/install.sh --crash-bridge-only # 仅安装 ios-crash-bridge
+#   ./scripts/install.sh                       # 完整安装全部组件
+#   ./scripts/install.sh --allow-only          # 仅安装 gemini-allow
+#   ./scripts/install.sh --dispatch-only       # 仅安装 gemini-task-dispatch
+#   ./scripts/install.sh --crash-bridge-only   # 仅安装 ios-crash-bridge
+#   ./scripts/install.sh --ambient-loop-only   # 仅同步 ambient-asset-loop 动态资产管线
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="all"
@@ -15,13 +16,18 @@ for arg in "$@"; do
         --allow-only) MODE="allow" ;;
         --dispatch-only) MODE="dispatch" ;;
         --crash-bridge-only) MODE="crash-bridge" ;;
+        --ambient-loop-only) MODE="ambient-loop" ;;
         *)
             echo "未知参数: $arg"
-            echo "用法: $0 [--allow-only | --dispatch-only | --crash-bridge-only]"
+            echo "用法: $0 [--allow-only | --dispatch-only | --crash-bridge-only | --ambient-loop-only]"
             exit 1
             ;;
     esac
 done
+
+if [ "$MODE" = "ambient-loop" ]; then
+    exec "$ROOT_DIR/scripts/install-ambient-loop.sh"
+fi
 
 REAL_HOME="$(dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
 REAL_HOME="${REAL_HOME:-$HOME}"
@@ -97,18 +103,23 @@ IS_TRUSTED=$(swift -e 'import Cocoa; print(AXIsProcessTrusted())' 2>/dev/null ||
 echo "当前 AXIsProcessTrusted(): $IS_TRUSTED"
 
 if [ "$MODE" = "all" ] && [ -x "$ROOT_DIR/scripts/install-dispatch.sh" ]; then
-    echo "=== [6/7] 安装 gemini-task-dispatch (Gemini Desktop + agy 双宿主) ==="
+    echo "=== [6/8] 安装 gemini-task-dispatch (Gemini Desktop + agy 双宿主) ==="
     "$ROOT_DIR/scripts/install-dispatch.sh"
 fi
 
 if [ "$MODE" = "all" ] && [ -x "$ROOT_DIR/scripts/install-crash-bridge.sh" ]; then
-    echo "=== [7/7] 安装 ios-crash-bridge (iPhone 真机崩溃日志沙盒外桥接) ==="
+    echo "=== [7/8] 安装 ios-crash-bridge (iPhone 真机崩溃日志沙盒外桥接) ==="
     "$ROOT_DIR/scripts/install-crash-bridge.sh"
+fi
+
+if [ "$MODE" = "all" ] && [ -x "$ROOT_DIR/scripts/install-ambient-loop.sh" ]; then
+    echo "=== [8/8] 同步 ambient-asset-loop (跨端无缝循环与原生实况资产管线) ==="
+    "$ROOT_DIR/scripts/install-ambient-loop.sh"
 fi
 
 echo ""
 echo "================================================================="
-echo "  gemini-allow + gemini-task-dispatch + ios-crash-bridge 安装完成！"
+echo "  gemini-allow + dispatch + ios-crash-bridge + ambient-asset-loop 安装完成！"
 echo "================================================================="
 echo "  • 二进制文件:   $BIN_PATH"
 echo "  • 配置文件:     $CONF_FILE"

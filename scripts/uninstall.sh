@@ -29,7 +29,12 @@ rm -f "$BIN_PATH" \
 rm -f "$HOME/Library/Logs/gemini-allow.stdout.log" \
     "$HOME/Library/Logs/gemini-allow.stderr.log" \
     "$HOME/Library/Logs/gemini-allow.log.1"
-rm -f "$HOME/.local/bin/gemini-dispatch-queue" "$HOME/.local/bin/gemini-dispatch-guard" "$HOME/.local/bin/gemini-task-tracker" "$HOME/.local/bin/ios-crash-bridge"
+rm -f "$HOME/.local/bin/gemini-dispatch-queue" \
+    "$HOME/.local/bin/gemini-dispatch-guard" \
+    "$HOME/.local/bin/gemini-task-tracker" \
+    "$HOME/.local/bin/ios-crash-bridge" \
+    "$HOME/.local/bin/make-seamless-loop" \
+    "$HOME/.local/bin/make-live-photo"
 
 echo "==> 正在清理 SwiftBar 插件符号链接..."
 SWIFTBAR_DIRS=(
@@ -44,5 +49,5 @@ for sdir in "${SWIFTBAR_DIRS[@]}"; do
 done
 
 echo ""
-echo "gemini-allow、gemini-task-dispatch 与 ios-crash-bridge 已成功卸载。"
+echo "gemini-allow、gemini-task-dispatch、ios-crash-bridge 与 ambient-asset-loop 入口已成功卸载。"
 echo "（注意：配置文件 ~/.gemini-allow.conf、日志 ~/Library/Logs/gemini-allow.log、任务账本 ~/.local/state/gemini-dispatch 与 /tmp/ios-crash-bridge 已保留，如需彻底清理可手动删除）"

@@ -28,6 +28,7 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 - ⚡ **SQLite + 诊断日志事件驱动（零定时盲扫切屏）与专用后台副窗口路由 (`DEDICATED_WORKER_WINDOW=1`)**：默认 `AUTO_CONTINUE_SWEEP_TOP_N=0` 彻底废除定时切 Tab 盲扫，后台跨会话巡检严格由 `ChatInfo2.store` 消息水位线（`ZMESSAGEINDEX` / `ZISUSERTURN` / `ZBYTESIZE` / `ZLASTUPDATEDTIME`）与 `diagnostic*.log` 协议事件驱动；所有后台派发、重命名与跨会话巡检自动路由至常驻后台副窗口，主窗口（Window #0）仅原地点击当前对话「允许」按钮，彻底零打扰。
 - 🔄 **对话关键词远程重启 Gemini 客户端 (`REMOTE_RESTART`) + CLI / SwiftBar 一键重启**：在 `[管理]` 会话发送短令（如 `重启 Gemini`、`重启客户端`、`restart gemini`）时，守护进程礼让运行中的派发队列后优雅退出并重新拉起 `Gemini.app`，窗口就绪后自动切回触发会话回复 `Gemini 已重启并连接上了`；内置落盘持久化签名去重与全局冷却（`~/.gemini-allow.restart-state.json`）、启动历史基线保护与严格元讨论/长度过滤三层防连环重启机制，同时支持 `gemini-allow --restart-gemini` 与 SwiftBar 菜单一键重启。
 - 🩺 **iOS 真机崩溃与 Jetsam 沙盒外桥接 (`ios-crash-bridge`)**：通过宿主机 LaunchAgent (`local.ios-crash-bridge`) 监听 `/tmp/ios-crash-bridge/requests/`，支持 `pymobiledevice3` / `idevicecrashreport -k` / `xcrun devicectl` / `CrashReporter/MobileDevice` 多后端增量拉取，同时解析 `bug_type 309` Crash 与 `bug_type 298` Jetsam 内存强杀，并经 `dwarfdump --uuid` 严格校验后调用 `xcrun atos` 输出 LLM 友好的 `/tmp/ios-crash-bridge/latest/summary.md`。
+- 🎬 **跨端无缝动态资产与实况壁纸管线 (`ambient-asset-loop`)**：内置 Google Flow 单首帧只读回环喂图桥接（`flow_upload_bridge.py` + `flow_dom_injector.js`）、FFmpeg 帧精确静音无缝循环与 `3x2` 六宫格质检门禁（`make-seamless-loop`：支持 `9:16` `720x1280` / `16:9` `1280x720` `<= 2.0 MB` 移动游戏轻量 MP4、`<= 1.8 MB` VP9 WebM、App Preview 与 4K Lo-Fi 流）及 macOS 原生 Swift Live Photo 导出器（`make-live-photo`：`.heic MakerApple[17]` + `.mov still-image-time`），随附四大产品线 22 景成对锁镜提示词清单。
 - ⚙️ **外部配置解耦**：匹配规则、会话重试间隔、心跳频率与远程重连策略均保存在 `~/.gemini-allow.conf`，热修改免重编译。
 
 ---
@@ -45,12 +46,18 @@ gemini-allow/
 │   └── local.ios-crash-bridge.plist.template # ios-crash-bridge WatchPaths 守护模板
 ├── scripts/
 │   ├── build.sh                          # 编译并签名 Swift 源码
-│   ├── install.sh                        # 一键安装 gemini-allow + dispatch + ios-crash-bridge
+│   ├── install.sh                        # 一键安装 gemini-allow + dispatch + crash-bridge + ambient-loop
 │   ├── install-dispatch.sh               # 独立安装/迁移 dispatch（校验 cua-driver >= 0.73.7）
 │   ├── install-crash-bridge.sh           # 独立安装并启动 iOS 真机崩溃日志桥接守护
+│   ├── install-ambient-loop.sh           # 独立同步 ambient-asset-loop 资源与 CLI 软链
 │   ├── setup-cert.sh                     # 本地持久化自签名证书初始化
 │   └── uninstall.sh                      # 一键卸载清理
 ├── skills/
+│   ├── ambient-asset-loop/               # 跨端无缝动态循环、Flow 首帧桥接与 Live Photo 管线
+│   │   ├── SKILL.md
+│   │   ├── assets/batch_manifest.json
+│   │   ├── references/project_ambient_cookbook.md
+│   │   └── scripts/
 │   ├── gemini-task-dispatch/             # Gemini Desktop + agy 双宿主纯后台派发套件
 │   │   ├── SKILL.md
 │   │   ├── references/gemini-ui-map.md
@@ -82,13 +89,14 @@ cd gemini-allow
 
 ### 3. 执行一键安装
 ```bash
-# 完整安装 gemini-allow + gemini-task-dispatch + ios-crash-bridge
+# 完整安装 gemini-allow + gemini-task-dispatch + ios-crash-bridge + ambient-asset-loop
 ./scripts/install.sh
 
 # 按需单独安装：
 ./scripts/install.sh --allow-only
 ./scripts/install.sh --dispatch-only
 ./scripts/install.sh --crash-bridge-only
+./scripts/install.sh --ambient-loop-only
 ```
 
 脚本将自动完成：
@@ -99,6 +107,7 @@ cd gemini-allow
 5. 自动检测并挂载 SwiftBar 菜单栏插件。
 6. 迁移并安装 `gemini-task-dispatch` 至 `~/.local/share/gemini-task-dispatch` 与 `~/.local/state/gemini-dispatch`（建立 `~/.gemini/...` 反向软链兼容 `agy`，校验 `cua-driver >= 0.73.7`，并启动 `local.gemini-dispatch-queue` LaunchAgent）。
 7. 安装 `ios-crash-bridge` 至 `~/.local/share/gemini-ios-crash-bridge` 与 `~/.local/bin/ios-crash-bridge`，初始化 `/tmp/ios-crash-bridge/` 并启动 `local.ios-crash-bridge` WatchPaths LaunchAgent（沙盒内任意 Agent 可直接执行 `ios-crash-bridge trigger --process <关键词> --print` 拉取已符号化的 iPhone 真机崩溃与 Jetsam 报告）。
+8. 同步 `ambient-asset-loop` 至 `~/.local/share/ambient-asset-loop/`，并在 `~/.local/bin/` 下建立 `make-seamless-loop` 与 `make-live-photo` 快捷入口。
 
 ### 3. 授予系统辅助功能权限（仅首次需操作）
 安装脚本会自动拉起 macOS「系统设置 > 隐私与安全性 > 辅助功能」面板：
