@@ -11,6 +11,7 @@
 
 STOP="$HOME/.gemini-allow.STOP"
 AUTO_STOP="$HOME/.gemini-allow.NOAUTO"
+IGNORE_QUOTA_FILE="$HOME/.gemini-allow.IGNORE_QUOTA"
 CONF="$HOME/.gemini-allow.conf"
 LOG="$HOME/Library/Logs/gemini-allow.log"
 QUEUE_LOG="$HOME/Library/Logs/gemini-dispatch-queue.log"
@@ -56,6 +57,30 @@ case "$1" in
             else
                 /usr/bin/touch "$AUTO_STOP"
             fi
+        fi
+        exit 0
+        ;;
+    toggle-quota)
+        if [ -x "$BIN" ]; then
+            "$BIN" --toggle-ignore-quota >/dev/null 2>&1 || "$BIN" quota toggle >/dev/null 2>&1 || {
+                if [ -f "$IGNORE_QUOTA_FILE" ]; then
+                    /bin/rm -f "$IGNORE_QUOTA_FILE"
+                else
+                    /usr/bin/touch "$IGNORE_QUOTA_FILE"
+                fi
+            }
+        else
+            if [ -f "$IGNORE_QUOTA_FILE" ]; then
+                /bin/rm -f "$IGNORE_QUOTA_FILE"
+            else
+                /usr/bin/touch "$IGNORE_QUOTA_FILE"
+            fi
+        fi
+        exit 0
+        ;;
+    set-max-open)
+        if [ -x "$QUEUE_BIN" ] && [ -n "$2" ]; then
+            GEMINI_DISPATCH_STATE_DIR="$STATE_DIR" "$QUEUE_BIN" config --max-open "$2" >/dev/null 2>&1 || true
         fi
         exit 0
         ;;
@@ -126,57 +151,65 @@ if [ "$AUTO_FILE_PAUSED" = 1 ] || [ "$AUTO_CONF_DISABLED" = 1 ]; then
     AUTO_PAUSED=1
 fi
 
-WAITING=0
-LAST_STATE=""
-if [ -f "$LOG" ]; then
-    LAST_STATE=$(/usr/bin/grep -E ' (START|WAIT|PAUSED|RESUME|HEARTBEAT|PRESS|FLAG|CONTINUE)' "$LOG" 2>/dev/null | /usr/bin/tail -1)
-    case "$LAST_STATE" in
-        *" WAIT "*) WAITING=1 ;;
-    esac
-fi
-
 TODAY=$(/bin/date -u +%Y-%m-%d)
+WAITING=0
 COUNT=0
 CONTINUE_COUNT=0
 AUTO_CONTINUE_COUNT=0
 RECONNECT_COUNT=0
 RESTART_GEMINI_COUNT=0
-if [ -f "$LOG" ]; then
-    COUNT=$(/usr/bin/grep -c "^$TODAY.*PRESS" "$LOG" 2>/dev/null)
-    [ -n "$COUNT" ] || COUNT=0
-    CONTINUE_COUNT=$(/usr/bin/grep -c "^$TODAY.*CONTINUE\[" "$LOG" 2>/dev/null)
-    [ -n "$CONTINUE_COUNT" ] || CONTINUE_COUNT=0
-    AUTO_CONTINUE_COUNT=$(/usr/bin/grep -c "^$TODAY.*AUTO_CONTINUE " "$LOG" 2>/dev/null)
-    [ -n "$AUTO_CONTINUE_COUNT" ] || AUTO_CONTINUE_COUNT=0
-    RECONNECT_COUNT=$(/usr/bin/grep -c "^$TODAY.*RECONNECT\[" "$LOG" 2>/dev/null)
-    [ -n "$RECONNECT_COUNT" ] || RECONNECT_COUNT=0
-    RESTART_GEMINI_COUNT=$(/usr/bin/grep -c "^$TODAY.*RESTART_GEMINI\[" "$LOG" 2>/dev/null)
-    [ -n "$RESTART_GEMINI_COUNT" ] || RESTART_GEMINI_COUNT=0
-fi
-
-# 限额(5h limit)状态与限额恢复续命统计（需 AUTO_RESUME_AFTER_LIMIT=1）
 LIMIT_RESUME_COUNT=0
 LIMITED=0
-if [ -f "$LOG" ]; then
-    LIMIT_RESUME_COUNT=$(/usr/bin/grep -c "^$TODAY.*LIMIT_RESUME " "$LOG" 2>/dev/null)
-    [ -n "$LIMIT_RESUME_COUNT" ] || LIMIT_RESUME_COUNT=0
-    LIMIT_LAST=$(/usr/bin/grep -E ' LIMIT (检测到限额|限额已恢复)' "$LOG" 2>/dev/null | /usr/bin/tail -1)
-    case "$LIMIT_LAST" in
-        *"检测到限额"*) LIMITED=1 ;;
-    esac
-fi
+MAX_OPEN=7
+IGNORE_QUOTA=0
 
-# 一次性读取派发/改名队列、配额状态与追踪台账
+# 一次性流式扫描日志，并读取派发/改名/删除队列、配额配置与追踪台账
 QUEUE_ACTIVE_COUNT=0
 GUARD_ACTIVE_COUNT=0
 QUEUE_MENU_LINES=""
 if command -v python3 >/dev/null 2>&1; then
-    PY_OUT=$(python3 - "$STATE_DIR" <<'PY' 2>/dev/null || true
-import glob, json, os, sys, time
+    PY_OUT=$(python3 - "$STATE_DIR" "$LOG" "$TODAY" "$IGNORE_QUOTA_FILE" "$CONF" <<'PY' 2>/dev/null || true
+import json, os, re, sys, time
 
-state_dir = sys.argv[1]
+state_dir, log_path, today, ignore_quota_file, conf_path = sys.argv[1:6]
 qroot = os.path.join(state_dir, "dispatch-queue")
 now = time.time()
+
+waiting = 0
+count = 0
+continue_count = 0
+auto_continue_count = 0
+reconnect_count = 0
+restart_gemini_count = 0
+limit_resume_count = 0
+limited = 0
+
+state_re = re.compile(r" (START|WAIT|PAUSED|RESUME|HEARTBEAT|PRESS|FLAG|CONTINUE)")
+limit_re = re.compile(r" (?:LIMIT_PAUSE 检测到限额|LIMIT (?:检测到限额|限额已解除|限额已恢复))")
+
+if log_path and os.path.isfile(log_path):
+    try:
+        with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if state_re.search(line):
+                    waiting = 1 if " WAIT " in line else 0
+                if limit_re.search(line):
+                    limited = 0 if ("限额已解除" in line or "限额已恢复" in line) else 1
+                if line.startswith(today):
+                    if "PRESS" in line:
+                        count += 1
+                    if "CONTINUE[" in line:
+                        continue_count += 1
+                    if "AUTO_CONTINUE " in line:
+                        auto_continue_count += 1
+                    if "RECONNECT[" in line:
+                        reconnect_count += 1
+                    if "RESTART_GEMINI[" in line:
+                        restart_gemini_count += 1
+                    if "LIMIT_RESUME " in line:
+                        limit_resume_count += 1
+    except Exception:
+        pass
 
 def read_json(path):
     try:
@@ -190,6 +223,35 @@ def clean(text, maxlen=54):
     s = str(text or "").replace("|", "｜").replace("\n", " ").strip()
     return (s[: maxlen - 1] + "…") if len(s) > maxlen else s
 
+# 0) Queue config & Hydrogen ignore_quota
+qcfg = read_json(os.path.join(state_dir, "queue-config.json")) or {}
+try:
+    max_open = int(qcfg.get("max_open") or 7)
+    if max_open < 1:
+        max_open = 7
+except Exception:
+    max_open = 7
+
+ignore_quota = None
+if isinstance(qcfg.get("ignore_quota"), bool):
+    ignore_quota = qcfg.get("ignore_quota")
+elif ignore_quota_file and os.path.isfile(ignore_quota_file):
+    ignore_quota = True
+elif conf_path and os.path.isfile(conf_path):
+    try:
+        with open(conf_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"^\s*IGNORE_QUOTA\s*=\s*(.+)$", line)
+                if m:
+                    val = m.group(1).strip().strip('"').strip("'").lower()
+                    if val in ("1", "true", "yes", "on"):
+                        ignore_quota = True
+                    elif val in ("0", "false", "no", "off"):
+                        ignore_quota = False
+    except Exception:
+        pass
+ignore_quota_flag = 1 if ignore_quota else 0
+
 # 1) Guard active count
 guard_active = 0
 gdata = read_json(os.path.join(state_dir, "gemini-dispatch-queue.json")) or {}
@@ -199,8 +261,9 @@ if gdata.get("paused_by_guard"):
         if isinstance(t, dict) and float(t.get("expires_at", 0) or 0) > now
     )
 
-# 2) Queue jobs by kind & state
+# 2) Queue jobs by kind & state (use os.scandir for counting done/failed)
 rename_active = []
+delete_active = []
 dispatch_active = []
 counts = {"pending": 0, "running": 0, "review": 0, "failed": 0, "done": 0}
 state_labels = {"running": "执行中", "pending": "排队", "review": "待核验"}
@@ -209,15 +272,25 @@ for st in ("running", "pending", "review", "failed", "done"):
     dpath = os.path.join(qroot, st)
     if not os.path.isdir(dpath):
         continue
-    files = sorted(glob.glob(os.path.join(dpath, "q_*.json")))
-    counts[st] = len(files)
-    if st not in ("running", "pending", "review"):
+    if st in ("done", "failed"):
+        try:
+            with os.scandir(dpath) as it:
+                counts[st] = sum(1 for e in it if e.name.startswith("q_") and e.name.endswith(".json") and e.is_file())
+        except Exception:
+            pass
         continue
+    try:
+        with os.scandir(dpath) as it:
+            files = sorted(e.path for e in it if e.name.startswith("q_") and e.name.endswith(".json") and e.is_file())
+    except Exception:
+        files = []
+    counts[st] = len(files)
     for fp in files:
         job = read_json(fp)
         if not job:
             continue
-        kind = "rename" if str(job.get("kind") or "").lower() == "rename" else "dispatch"
+        raw_kind = str(job.get("kind") or "").lower()
+        kind = raw_kind if raw_kind in ("rename", "delete") else "dispatch"
         entry = {
             "state": st,
             "state_zh": state_labels.get(st, st),
@@ -230,13 +303,15 @@ for st in ("running", "pending", "review", "failed", "done"):
         }
         if kind == "rename":
             rename_active.append(entry)
+        elif kind == "delete":
+            delete_active.append(entry)
         else:
             dispatch_active.append(entry)
 
-rename_active.sort(key=lambda x: (0 if x["state"] == "running" else 1 if x["state"] == "pending" else 2, -x["priority"]))
-dispatch_active.sort(key=lambda x: (0 if x["state"] == "running" else 1 if x["state"] == "pending" else 2, -x["priority"]))
+for lst in (rename_active, delete_active, dispatch_active):
+    lst.sort(key=lambda x: (0 if x["state"] == "running" else 1 if x["state"] == "pending" else 2, -x["priority"]))
 
-active_total = len(rename_active) + len(dispatch_active)
+active_total = len(rename_active) + len(delete_active) + len(dispatch_active)
 
 # 3) Quota state
 qstate = read_json(os.path.join(state_dir, "gemini-quota-state.json")) or {}
@@ -254,6 +329,7 @@ if qstate.get("exhausted"):
 ledger = read_json(os.path.join(state_dir, "gemini-dispatched-tasks.json")) or {}
 open_tasks = [t for t in (ledger.get("tasks") or []) if isinstance(t, dict) and not t.get("closed")]
 
+print(f"STATS|{waiting}|{count}|{continue_count}|{auto_continue_count}|{reconnect_count}|{restart_gemini_count}|{limit_resume_count}|{limited}|{max_open}|{ignore_quota_flag}")
 print(f"META|{active_total}|{guard_active}")
 
 # Rename Queue section
@@ -267,6 +343,16 @@ if rename_active:
         print(f"LINE|--… 其余 {len(rename_active) - 8} 条 | size=11 color=gray")
 else:
     print("LINE|待改名会话队列（Rename Queue: 0） | size=11 color=gray")
+
+# Delete Queue section
+if delete_active:
+    print(f"LINE|待删除会话队列（Delete Queue: {len(delete_active)}） | size=12 color=orange")
+    for item in delete_active[:8]:
+        color = "red" if item["state"] == "review" else ("orange" if item["state"] == "running" else "white")
+        extra = f" · 重试{item['attempts']}" if item["attempts"] > 0 else ""
+        print(f"LINE|--[{item['state_zh']}] {clean(item['title'], 50)}{extra} | size=11 color={color}")
+    if len(delete_active) > 8:
+        print(f"LINE|--… 其余 {len(delete_active) - 8} 条 | size=11 color=gray")
 
 # Dispatch Queue section
 if dispatch_active:
@@ -293,7 +379,7 @@ else:
 
 # Tracked Tasks section
 if open_tasks:
-    print(f"LINE|运行中追踪任务（Tracked Tasks: {len(open_tasks)}） | size=12 color=green")
+    print(f"LINE|运行中追踪任务（Tracked Tasks: {len(open_tasks)} / {max_open}） | size=12 color=green")
     for t in open_tasks[:8]:
         title = clean(t.get("title") or t.get("id") or "", 48)
         st = clean(t.get("status") or "进行中", 10)
@@ -303,12 +389,18 @@ if open_tasks:
     if len(open_tasks) > 8:
         print(f"LINE|--… 其余 {len(open_tasks) - 8} 条 | size=11 color=gray")
 else:
-    print("LINE|运行中追踪任务（Tracked Tasks: 0） | size=11 color=gray")
+    print(f"LINE|运行中追踪任务（Tracked Tasks: 0 / {max_open}） | size=11 color=gray")
 
 if counts["failed"] > 0 or counts["done"] > 0:
     print(f"LINE|队列累计：已完成 {counts['done']} · 失败/取消 {counts['failed']} | size=10 color=gray")
 PY
 )
+    STATS_LINE=$(printf '%s\n' "$PY_OUT" | /usr/bin/grep '^STATS|' | /usr/bin/head -n 1)
+    if [ -n "$STATS_LINE" ]; then
+        IFS='|' read -r _ST WAITING COUNT CONTINUE_COUNT AUTO_CONTINUE_COUNT RECONNECT_COUNT RESTART_GEMINI_COUNT LIMIT_RESUME_COUNT LIMITED MAX_OPEN IGNORE_QUOTA <<EOF
+$STATS_LINE
+EOF
+    fi
     META_LINE=$(printf '%s\n' "$PY_OUT" | /usr/bin/grep '^META|' | /usr/bin/head -n 1)
     if [ -n "$META_LINE" ]; then
         QUEUE_ACTIVE_COUNT=$(printf '%s' "$META_LINE" | /usr/bin/cut -d'|' -f2)
@@ -363,6 +455,11 @@ if [ "$AUTO_PAUSED" = 1 ]; then
 else
     printf '[Auto] 自动发继续：开启中（今日 %s 次） | size=11 color=green\n' "$AUTO_CONTINUE_COUNT"
 fi
+if [ "$IGNORE_QUOTA" = 1 ]; then
+    printf 'Hydrogen 忽略限额: ON | size=11 color=orange\n'
+else
+    printf 'Hydrogen 忽略限额: OFF | size=11 color=gray\n'
+fi
 printf '今日已自动点 %s 次 | size=11\n' "$COUNT"
 printf '今日已自动续命 %s 次 | size=11\n' "$CONTINUE_COUNT"
 printf '今日远程重连上线 %s 次 | size=11\n' "$RECONNECT_COUNT"
@@ -383,6 +480,14 @@ fi
 
 printf -- '---\n'
 printf '立即唤醒队列（清除限额并排空） | bash="%s" param1=wake-queue terminal=false refresh=true\n' "$SELF"
+printf '设置并发上限 (当前 max_open: %s) | size=12\n' "$MAX_OPEN"
+for preset in 4 7 10 12 16; do
+    if [ "$MAX_OPEN" = "$preset" ]; then
+        printf -- '--✓ max_open = %s | bash="%s" param1=set-max-open param2=%s terminal=false refresh=true\n' "$preset" "$SELF" "$preset"
+    else
+        printf -- '--max_open = %s | bash="%s" param1=set-max-open param2=%s terminal=false refresh=true\n' "$preset" "$SELF" "$preset"
+    fi
+done
 printf '查看派发队列日志 | bash="%s" param1=queue-log terminal=false refresh=false\n' "$SELF"
 printf -- '---\n'
 CRASH_RAW_COUNT=$(/usr/bin/find /tmp/ios-crash-bridge/latest/raw -maxdepth 1 -name '*.ips' 2>/dev/null | /usr/bin/wc -l | /usr/bin/tr -d ' ')
@@ -399,6 +504,11 @@ if [ "$AUTO_PAUSED" = 1 ]; then
     printf '开启 [Auto] 自动发继续 | bash="%s" param1=toggle-auto terminal=false refresh=true\n' "$SELF"
 else
     printf '暂停 [Auto] 自动发继续 | bash="%s" param1=toggle-auto terminal=false refresh=true\n' "$SELF"
+fi
+if [ "$IGNORE_QUOTA" = 1 ]; then
+    printf '关闭 Hydrogen 忽略限额 | bash="%s" param1=toggle-quota terminal=false refresh=true\n' "$SELF"
+else
+    printf '开启 Hydrogen 忽略限额 | bash="%s" param1=toggle-quota terminal=false refresh=true\n' "$SELF"
 fi
 if [ "$PAUSED" = 1 ]; then
     printf '恢复监控 | bash="%s" param1=toggle terminal=false refresh=true\n' "$SELF"
