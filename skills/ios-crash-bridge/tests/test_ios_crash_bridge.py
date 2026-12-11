@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +17,12 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from bridge_daemon import ensure_bridge_layout, process_pending_requests
+from bridge_daemon import (
+    cleanup_expired_files,
+    ensure_bridge_layout,
+    process_pending_requests,
+    sanitize_req_id,
+)
 from device_puller import PullResult
 from ips_parser import matches_filter, parse_ips_text
 from renderer import render_summary_markdown
@@ -922,6 +929,159 @@ class TestIOSCrashBridge(unittest.TestCase):
                     "JetsamEvent-2026-12-10-093000.ips",
                 ],
             )
+
+    def test_daemon_ttl_cleanup_removes_expired_files_and_keeps_recent(self) -> None:
+        now_ts = time.time()
+        expired_ts = now_ts - (8 * 86400)
+        recent_ts = now_ts - (2 * 86400)
+
+        with tempfile.TemporaryDirectory() as td:
+            bridge_dir = Path(td) / "bridge"
+            paths = ensure_bridge_layout(bridge_dir)
+
+            expired_files = [
+                paths["processed"] / "old_req.json",
+                paths["responses"] / "old_resp.json",
+                paths["raw"] / "old_crash.ips",
+            ]
+            recent_files = [
+                paths["processed"] / "new_req.json",
+                paths["responses"] / "new_resp.json",
+                paths["raw"] / "new_crash.ips",
+            ]
+            for fp in expired_files:
+                fp.write_text("old", encoding="utf-8")
+                os.utime(fp, (expired_ts, expired_ts))
+            for fp in recent_files:
+                fp.write_text("new", encoding="utf-8")
+                os.utime(fp, (recent_ts, recent_ts))
+
+            # Run process_pending_requests (even with 0 pending requests, cleanup runs)
+            process_pending_requests(
+                bridge_dir=bridge_dir,
+                skip_usb_backends=True,
+                retention_days=7.0,
+            )
+
+            for fp in expired_files:
+                self.assertFalse(fp.exists(), f"Expired file should be removed: {fp}")
+            for fp in recent_files:
+                self.assertTrue(fp.is_file(), f"Recent file should be kept: {fp}")
+
+            # Configurable shorter retention_days (e.g. 1 day) cleans the 2-day-old files
+            removed = cleanup_expired_files(
+                bridge_dir=bridge_dir,
+                retention_days=1.0,
+                now_ts=now_ts,
+            )
+            self.assertEqual(removed, 3)
+            for fp in recent_files:
+                self.assertFalse(fp.exists(), f"2-day-old file should be removed under 1-day TTL: {fp}")
+
+    def test_daemon_sanitizes_req_id_against_path_traversal(self) -> None:
+        self.assertEqual(sanitize_req_id("../../etc/passwd"), ".._.._etc_passwd")
+        self.assertEqual(sanitize_req_id("a/b\\c:d*e"), "a_b_c_d_e")
+        self.assertEqual(sanitize_req_id("..", fallback="safe_fallback"), "safe_fallback")
+        self.assertEqual(sanitize_req_id("...", fallback="   "), "req")
+        self.assertEqual(sanitize_req_id("req_2026-12-11.01"), "req_2026-12-11.01")
+
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.00 +0000")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bridge_dir = root / "bridge"
+            local_sync = root / "mobiledevice"
+            local_sync.mkdir(parents=True, exist_ok=True)
+            (local_sync / "TypewriterKeyboardExtension-2026-12-11.ips").write_text(
+                _make_crash_309(now_str), encoding="utf-8"
+            )
+
+            paths = ensure_bridge_layout(bridge_dir)
+            req_path = paths["requests"] / "traversal_test.json"
+            req_path.write_text(
+                json.dumps({"id": "../../escaped/evil", "process_filter": "Typewriter", "since_hours": 24}),
+                encoding="utf-8",
+            )
+
+            responses = process_pending_requests(
+                bridge_dir=bridge_dir,
+                extra_local_dirs=[local_sync],
+                skip_usb_backends=True,
+            )
+            self.assertEqual(len(responses), 1)
+            expected_id = ".._.._escaped_evil"
+            self.assertEqual(responses[0]["id"], expected_id)
+            expected_resp = paths["responses"] / f"{expected_id}.json"
+            self.assertTrue(expected_resp.is_file())
+            self.assertEqual(expected_resp.resolve().parent, paths["responses"].resolve())
+            self.assertFalse((root / "escaped" / "evil.json").exists())
+            self.assertFalse((bridge_dir / "escaped" / "evil.json").exists())
+
+    def test_uuid_symbolicator_cache_hit_and_invalidation(self) -> None:
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.00 +0000")
+        matching_uuid = "AABBCCDD-1122-3344-5566-77889900AABB"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cache_path = root / ".uuid-cache.json"
+            dwarf_bin = root / "App.dSYM" / "Contents" / "Resources" / "DWARF" / "TypewriterKeyboardExtension"
+            dwarf_bin.parent.mkdir(parents=True, exist_ok=True)
+            dwarf_bin.write_bytes(b"macho-v1")
+
+            dwarfdump_calls: List[str] = []
+            atos_calls: List[List[str]] = []
+
+            def fake_run(cmd: Sequence[str]) -> Tuple[int, str, str]:
+                cmd_list = list(cmd)
+                if cmd_list[0] == "dwarfdump":
+                    target = cmd_list[-1]
+                    dwarfdump_calls.append(target)
+                    return 0, f"UUID: {matching_uuid} (arm64) {target}\n", ""
+                if cmd_list[0] == "xcrun" and cmd_list[1] == "atos":
+                    atos_calls.append(cmd_list)
+                    return 0, "main() (in TypewriterKeyboardExtension)\n", ""
+                return 1, "", "unsupported"
+
+            # 1) Cold cache -> invokes dwarfdump once for dwarf_bin and persists .uuid-cache.json
+            crash1 = parse_ips_text(_make_crash_309(now_str, uuid_str=matching_uuid), "c1.ips")
+            sym1 = UUIDSymbolicator(binary_hint=str(root), run_cmd=fake_run, cache_path=cache_path)
+            matched1 = sym1.symbolicate_parsed(crash1)
+            self.assertIn("TypewriterKeyboardExtension", matched1)
+            dwarf_bin_resolved = str(dwarf_bin.resolve())
+            self.assertEqual(dwarfdump_calls.count(dwarf_bin_resolved), 1)
+            self.assertEqual(len(atos_calls), 1)
+            self.assertTrue(cache_path.is_file())
+
+            # 2) Warm cache (same path, mtime, size) -> 0 dwarfdump calls, still symbolicates
+            dwarfdump_calls.clear()
+            atos_calls.clear()
+            crash2 = parse_ips_text(_make_crash_309(now_str, uuid_str=matching_uuid), "c2.ips")
+            sym2 = UUIDSymbolicator(binary_hint=str(root), run_cmd=fake_run, cache_path=cache_path)
+            matched2 = sym2.symbolicate_parsed(crash2)
+            self.assertIn("TypewriterKeyboardExtension", matched2)
+            self.assertEqual(len(dwarfdump_calls), 0)
+            self.assertEqual(len(atos_calls), 1)
+
+            # 3) Modified binary (size/mtime changed) -> cache invalidated, dwarfdump called again
+            dwarfdump_calls.clear()
+            atos_calls.clear()
+            dwarf_bin.write_bytes(b"macho-v2-updated-size")
+            crash3 = parse_ips_text(_make_crash_309(now_str, uuid_str=matching_uuid), "c3.ips")
+            sym3 = UUIDSymbolicator(binary_hint=str(root), run_cmd=fake_run, cache_path=cache_path)
+            matched3 = sym3.symbolicate_parsed(crash3)
+            self.assertIn("TypewriterKeyboardExtension", matched3)
+            self.assertEqual(dwarfdump_calls.count(dwarf_bin_resolved), 1)
+            self.assertEqual(len(atos_calls), 1)
+
+            # 4) Corrupt cache JSON -> graceful fallback to dwarfdump and cache repair
+            dwarfdump_calls.clear()
+            cache_path.write_text("{broken json", encoding="utf-8")
+            crash4 = parse_ips_text(_make_crash_309(now_str, uuid_str=matching_uuid), "c4.ips")
+            sym4 = UUIDSymbolicator(binary_hint=str(root), run_cmd=fake_run, cache_path=cache_path)
+            matched4 = sym4.symbolicate_parsed(crash4)
+            self.assertIn("TypewriterKeyboardExtension", matched4)
+            self.assertEqual(dwarfdump_calls.count(dwarf_bin_resolved), 1)
+            repaired = json.loads(cache_path.read_text(encoding="utf-8"))
+            self.assertIn("entries", repaired)
 
 
 if __name__ == "__main__":
