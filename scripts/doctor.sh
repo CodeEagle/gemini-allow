@@ -183,10 +183,19 @@ echo ""
 echo "6. LaunchAgent 后台服务与控制开关"
 UID_NUM="$(id -u)"
 for lbl in local.gemini-allow local.gemini-dispatch-queue local.ios-crash-bridge; do
-  if launchctl print "gui/${UID_NUM}/${lbl}" >/dev/null 2>&1; then
-    ok "LaunchAgent 已加载: ${lbl}"
-  else
+  LC_OUT="$(launchctl print "gui/${UID_NUM}/${lbl}" 2>&1)" && LC_RC=0 || LC_RC=$?
+  if [[ "$LC_RC" -ne 0 ]]; then
     warn "LaunchAgent 未加载: ${lbl}"
+  elif echo "$LC_OUT" | grep -Eq 'last exit code = 78|EX_CONFIG'; then
+    fail "LaunchAgent 启动异常 (EX_CONFIG/78，常见于重编后 macOS LWCR 缓存过期): ${lbl}（请运行 bash scripts/build.sh 或 bootout+bootstrap）"
+  elif [[ "$lbl" == "local.gemini-allow" ]]; then
+    if pgrep -x gemini-allow >/dev/null 2>&1; then
+      ok "LaunchAgent 运行中: ${lbl} (pid=$(pgrep -x gemini-allow | head -n 1))"
+    else
+      fail "LaunchAgent 已加载但守护进程未运行: ${lbl}（请运行 bash scripts/build.sh 或点击 SwiftBar 重启服务）"
+    fi
+  else
+    ok "LaunchAgent 已加载: ${lbl}"
   fi
 done
 

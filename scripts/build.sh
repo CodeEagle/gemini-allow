@@ -43,3 +43,15 @@ mv -f "$TMP_OUT" "$OUT"
 echo "==> 签名校验 (Designated Requirement):"
 codesign -d -r- "$OUT" 2>&1 | grep 'designated =>' || true
 echo "==> 编译与签名成功: $OUT"
+
+PLIST="$HOME/Library/LaunchAgents/$IDENT.plist"
+if [ "${GEMINI_ALLOW_NO_RELOAD:-0}" != "1" ] \
+    && [ "$OUT" = "$HOME/.local/bin/gemini-allow" ] \
+    && [ -f "$PLIST" ] \
+    && launchctl print "gui/$(id -u)/$IDENT" >/dev/null 2>&1; then
+    UID_NUM="$(id -u)"
+    echo "==> 正在刷新 LaunchAgent ($IDENT) 以更新 macOS LWCR 签名缓存..."
+    launchctl bootout "gui/$UID_NUM/$IDENT" 2>/dev/null || true
+    launchctl bootstrap "gui/$UID_NUM" "$PLIST"
+    launchctl kickstart -k "gui/$UID_NUM/$IDENT"
+fi

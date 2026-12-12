@@ -87,7 +87,13 @@ case "$1" in
         exit 0
         ;;
     restart)
-        /bin/launchctl kickstart -k "gui/$(/usr/bin/id -u)/$LABEL"
+        UID_NUM="$(/usr/bin/id -u)"
+        PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+        if [ -f "$PLIST" ]; then
+            /bin/launchctl bootout "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
+            /bin/launchctl bootstrap "gui/$UID_NUM" "$PLIST" >/dev/null 2>&1 || true
+        fi
+        /bin/launchctl kickstart -k "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
         exit 0
         ;;
     restart-gemini)

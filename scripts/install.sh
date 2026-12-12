@@ -56,7 +56,7 @@ LABEL="local.gemini-allow"
 UID_NUM="$(id -u)"
 
 echo "=== [1/7] 编译并签名 gemini-allow 二进制 ==="
-"$ROOT_DIR/scripts/build.sh" "$BIN_DIR"
+GEMINI_ALLOW_NO_RELOAD=1 "$ROOT_DIR/scripts/build.sh" "$BIN_DIR"
 
 echo "=== [2/7] 初始化配置文件 ==="
 if [ ! -f "$CONF_FILE" ]; then
