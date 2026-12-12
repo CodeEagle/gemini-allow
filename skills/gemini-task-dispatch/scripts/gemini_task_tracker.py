@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -405,8 +406,67 @@ def run_cua_call(tool: str, payload: dict[str, Any]) -> dict[str, Any]:
     return json.loads(stdout)
 
 
+def _resolve_gemini_allow_bin() -> str | None:
+    candidates = [
+        os.environ.get("GEMINI_ALLOW_BIN") or "",
+        shutil.which("gemini-allow") or "",
+        str(Path.home() / ".local" / "bin" / "gemini-allow"),
+    ]
+    for cand in candidates:
+        if cand and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def probe_sidebar_native_ax() -> dict[str, Any] | None:
+    """Read Gemini.app sidebar rows via native `gemini-allow --list-sidebar` (zero cua-driver)."""
+    if os.environ.get("GEMINI_TRACKER_FORCE_CUA") == "1":
+        return None
+    bin_path = _resolve_gemini_allow_bin()
+    if not bin_path:
+        return None
+    try:
+        proc = subprocess.run(
+            [bin_path, "--list-sidebar"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=6,
+        )
+    except Exception:
+        return None
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        data = json.loads(proc.stdout.strip())
+    except ValueError:
+        return None
+    if not isinstance(data, dict) or not data.get("ok"):
+        return None
+    raw_rows = data.get("rows")
+    if not isinstance(raw_rows, list):
+        return None
+    rows: dict[str, dict[str, Any]] = {}
+    for item in raw_rows:
+        if not isinstance(item, dict):
+            continue
+        cid = str(item.get("conversation_id") or "").strip()
+        if not cid:
+            continue
+        raw_label = str(item.get("raw_label") or item.get("title") or "").strip()
+        title, ui_state, title_status = parse_sidebar_label(raw_label)
+        rows[cid] = {
+            "conversation_id": cid,
+            "raw_label": raw_label,
+            "title": title,
+            "ui_state": ui_state,
+            "title_status": title_status,
+        }
+    return {"ok": True, "state": "ok", "pid": data.get("pid"), "window_id": None, "rows": rows}
+
+
 def probe_sidebar(fixture_path: str | None = None) -> dict[str, Any]:
-    """Read Gemini.app sidebar rows in read-only mode (or load from a JSON fixture)."""
+    """Read Gemini.app sidebar rows in read-only mode (native AX first, cua-driver fallback)."""
     resolved_fixture = fixture_path or os.environ.get("GEMINI_PATROL_FIXTURE")
     if resolved_fixture:
         raw = json.loads(Path(resolved_fixture).read_text(encoding="utf-8"))
@@ -424,6 +484,14 @@ def probe_sidebar(fixture_path: str | None = None) -> dict[str, Any]:
             "window_id": raw.get("window_id"),
             "rows": parse_sidebar_tree(tree_md),
         }
+
+    native = probe_sidebar_native_ax()
+    if native is not None:
+        return native
+
+    cua_bin = os.environ.get("CUA_DRIVER_BIN") or shutil.which("cua-driver") or str(Path.home() / ".local" / "bin" / "cua-driver")
+    if not (cua_bin and os.access(cua_bin, os.X_OK)):
+        return {"ok": False, "state": "ax_unavailable", "reason": "gemini-allow --list-sidebar unavailable and cua-driver not installed", "rows": {}}
 
     try:
         win_data = run_cua_call("list_windows", {"app": "com.google.GeminiMacOS"})
@@ -867,7 +935,7 @@ def _evaluate_auto_reconcile(
         return True, str(task["status"]), "auto-reconcile: ledger_terminal"
     if title_status in TERMINAL_STATUSES:
         return True, title_status, "auto-reconcile: title_terminal"
-    if db_accessible and conv_id and db_rec is None:
+    if db_accessible and conv_id and db_rec is None and (sidebar_row is None or sidebar_row.get("ui_state") != "in_progress"):
         return True, "已废弃", "auto-reconcile: missing_from_db"
     if not no_ui and sidebar_row is None and conv_id and (not db_accessible or db_rec is None):
         return True, "已废弃", "auto-reconcile: missing_from_sidebar"

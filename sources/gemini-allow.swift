@@ -34,6 +34,10 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
       --authorized-folders  Print active account's authorized connected folders as JSON and exit.
       --resolve-mount <dir> Check whether <dir> is under an authorized connected folder as JSON and exit.
       --sidebar-scroll <v>  Read ('read') or set ('0.0'..'1.0') sidebar AXVerticalScrollBar position as JSON and exit.
+      --list-sidebar        List sidebar conversations as JSON and exit (native AX, no cua-driver).
+      --ax-rename           Rename a sidebar conversation via native AX (requires --title and --conv-id or --match-title).
+      --ax-delete           Delete a terminal sidebar conversation via native AX with 4-layer safety firewall.
+      --ax-dispatch         Dispatch a new Task conversation via native AX (--dir, --title, --prompt-file).
       --probe               Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
       --probe-chat <id>     Switch to sidebar conversation <id>, inspect latest rows and exit.
       --selftest-quota      Run offline self-tests for the quota limit/recovery detector and exit.
@@ -85,6 +89,11 @@ let sidebarScrollArg: String? = {
     }
     return nil
 }()
+let listSidebarFlag = CommandLine.arguments.contains("--list-sidebar")
+let axRenameFlag = CommandLine.arguments.contains("--ax-rename")
+let axDeleteFlag = CommandLine.arguments.contains("--ax-delete")
+let axDispatchFlag = CommandLine.arguments.contains("--ax-dispatch")
+let hasNativeAXSubcommand = (sidebarScrollArg != nil) || listSidebarFlag || axRenameFlag || axDeleteFlag || axDispatchFlag
 
 // 默认值，实际从 ~/.gemini-allow.conf 读取；改配置不必重编译。支持用 `|` 分隔多个匹配特征。
 var allowNeedleRaw = "允许，键盘快捷键为 Command Return|允许, keyboard shortcut Command Return|允许，keyboard shortcut Command Return|允许一次，键盘快捷键为 Command Return|允许一次, keyboard shortcut Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|继续, keyboard shortcut Command Return|继续，keyboard shortcut Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Allow once，键盘快捷键为 Command Return|Continue, keyboard shortcut Command Return|Continue，键盘快捷键为 Command Return"
@@ -2624,6 +2633,837 @@ func setSidebarScrollPos(in window: AXUIElement, value: Double) -> Bool {
     return AXUIElementSetAttributeValue(sb, "AXValue" as CFString, NSNumber(value: clamped) as CFTypeRef) == .success
 }
 
+// ---- 原生 Swift AX 子代理操作引擎（零 cua-driver、零剪贴板、零焦点抢占） ----
+
+func isProtectedMgmtTitle(_ title: String) -> Bool {
+    return title.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[管理]")
+}
+
+func isTerminalDeletableTitle(_ title: String) -> Bool {
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    return t.hasPrefix("[已完成]") || t.hasPrefix("[已完结]") || t.hasPrefix("[完结]") || t.hasPrefix("[已废弃]")
+}
+
+func isActiveProtectedSidebarLabel(_ rawLabel: String) -> Bool {
+    let t = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+    if t.hasPrefix("[进行中]") || t.hasPrefix("[待开始]") || t.hasPrefix("[阻塞]") {
+        return true
+    }
+    let lower = t.lowercased()
+    return t.hasSuffix("，进行中")
+        || t.hasSuffix(", 进行中")
+        || lower.hasSuffix(", in progress")
+        || lower.hasSuffix("，in progress")
+}
+
+func cleanSidebarLabelAX(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let suffixes = [
+        "，需要注意", ", Needs attention", "，Needs attention",
+        "，进行中", ", 进行中", ", In progress", "，In progress",
+        "，失败", ", Failed", "，Failed",
+        "，未读", ", Unread", "，Unread",
+        "，准备就绪", ", Ready", "，Ready",
+        "，就绪", ", Pinned", "，已固定",
+        "，将在恢复联网后发送", ", Sending when back online"
+    ]
+    var changed = true
+    while changed {
+        changed = false
+        for suf in suffixes where s.hasSuffix(suf) {
+            s = String(s.dropLast(suf.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            changed = true
+        }
+    }
+    return s
+}
+
+func computeRequiredMountFolders(dir: String, extraDirs: [String], needsHome: Bool, homeDir: String) -> [String] {
+    var out: [String] = []
+    let homeCanon = canonicalizeMountPath(homeDir)
+    let dirCanon = canonicalizeMountPath(dir)
+    if needsHome {
+        if !homeCanon.isEmpty { out.append(homeCanon) }
+        if !dirCanon.isEmpty && !isMountPath(dirCanon, under: homeCanon) && !out.contains(dirCanon) {
+            out.append(dirCanon)
+        }
+    } else if !dirCanon.isEmpty {
+        out.append(dirCanon)
+    }
+    for raw in extraDirs {
+        let ed = canonicalizeMountPath(raw)
+        if !ed.isEmpty && !out.contains(ed) {
+            if needsHome && isMountPath(ed, under: homeCanon) { continue }
+            out.append(ed)
+        }
+    }
+    return out
+}
+
+func matchesContextMenuItem(title: String, desc: String, needles: [String]) -> Bool {
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let d = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+    for n in needles {
+        let nl = n.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !nl.isEmpty else { continue }
+        if t.caseInsensitiveCompare(nl) == .orderedSame || d.caseInsensitiveCompare(nl) == .orderedSame {
+            return true
+        }
+        if t.localizedCaseInsensitiveContains(nl) || d.localizedCaseInsensitiveContains(nl) {
+            return true
+        }
+    }
+    return false
+}
+
+struct NativeSidebarRow {
+    let el: AXUIElement
+    let id: String
+    let convId: String
+    let rawLabel: String
+    let cleanLabel: String
+    let selected: Bool
+}
+
+func axFindFirst(_ root: AXUIElement, maxDepth: Int = 14, maxNodes: Int = 600, pred: (AXUIElement, String, String) -> Bool) -> AXUIElement? {
+    var visited = 0
+    func walk(_ el: AXUIElement, _ d: Int) -> AXUIElement? {
+        if d > maxDepth || visited >= maxNodes { return nil }
+        visited += 1
+        let (role, ident, err) = copyRoleAndId(el)
+        if err != .success { return nil }
+        if d > 0 && role == "AXApplication" { return nil }
+        if pred(el, role, ident) { return el }
+        if leafRoles.contains(role) { return nil }
+        guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return nil }
+        for k in kids.prefix(60) {
+            if let hit = walk(k, d + 1) { return hit }
+        }
+        return nil
+    }
+    return walk(root, 0)
+}
+
+func axFindAllMatching(_ root: AXUIElement, maxDepth: Int = 12, maxNodes: Int = 600, pred: (AXUIElement, String, String) -> Bool) -> [AXUIElement] {
+    var out: [AXUIElement] = []
+    var visited = 0
+    func walk(_ el: AXUIElement, _ d: Int) {
+        if d > maxDepth || visited >= maxNodes { return }
+        visited += 1
+        let (role, ident, err) = copyRoleAndId(el)
+        if err != .success { return }
+        if d > 0 && role == "AXApplication" { return }
+        if pred(el, role, ident) { out.append(el) }
+        if leafRoles.contains(role) { return }
+        guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
+        for k in kids.prefix(80) { walk(k, d + 1) }
+    }
+    walk(root, 0)
+    return out
+}
+
+func axWaitUntil(timeoutSec: Double, intervalMs: UInt32 = 50, _ cond: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(timeoutSec)
+    while Date() < deadline {
+        if cond() { return true }
+        usleep(intervalMs * 1000)
+    }
+    return cond()
+}
+
+func windowHasNativeGeminiUI(_ window: AXUIElement) -> Bool {
+    if isSettingsWindowTitle(str(window, "AXTitle")) { return false }
+    if axFindFirst(window, maxDepth: 12, maxNodes: 250, pred: { el, role, ident in
+        if ident == settingsSearchFieldId { return true }
+        if role == "AXTextField" || role == "AXTextArea" {
+            let desc = str(el, "AXDescription")
+            let ph = str(el, "AXPlaceholderValue")
+            return isSettingsSearchElement(ident, desc: desc, ph: ph)
+        }
+        return false
+    }) != nil {
+        return false
+    }
+    return axFindFirst(window, maxDepth: 12, maxNodes: 800, pred: { el, role, ident in
+        if ident.hasPrefix("sidebar.conversation.") || ident == "chat-input-mode-assign" || ident == composerInputId {
+            return true
+        }
+        if role == "AXButton" {
+            let (t, d) = copyTitleAndDesc(el)
+            let lbl = t.isEmpty ? d : t
+            return lbl == "New chat" || lbl == "发起新对话"
+        }
+        return false
+    }) != nil
+}
+
+func findMainChatWindowAX(in axApp: AXUIElement, preferSecondary: Bool = true) -> (window: AXUIElement, isSecondary: Bool)? {
+    guard let wins = attr(axApp, "AXWindows") as? [AXUIElement] else { return nil }
+    let chatWins = wins.filter { windowHasNativeGeminiUI($0) }
+    guard !chatWins.isEmpty else { return nil }
+    if preferSecondary && chatWins.count >= 2 {
+        return (chatWins[chatWins.count - 1], true)
+    }
+    return (chatWins[0], false)
+}
+
+func ensureSidebarVisibleAX(in window: AXUIElement) -> Bool {
+    if axFindFirst(window, maxDepth: 12, maxNodes: 300, pred: { _, role, _ in role == "AXOutline" }) != nil {
+        return true
+    }
+    if let toggleBtn = axFindFirst(window, maxDepth: 10, maxNodes: 250, pred: { el, role, ident in
+        guard role == "AXButton" else { return false }
+        let (t, d) = copyTitleAndDesc(el)
+        let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+        return ident.localizedCaseInsensitiveContains("sidebar")
+            || lbl == "Toggle Sidebar"
+            || lbl == "切换边栏"
+            || lbl == "显示边栏"
+            || lbl == "Show Sidebar"
+    }) {
+        _ = AXUIElementPerformAction(toggleBtn, "AXPress" as CFString)
+        return axWaitUntil(timeoutSec: 1.5, intervalMs: 60) {
+            axFindFirst(window, maxDepth: 12, maxNodes: 300, pred: { _, role, _ in role == "AXOutline" }) != nil
+        }
+    }
+    return false
+}
+
+func listSidebarRowsAX(in window: AXUIElement) -> [NativeSidebarRow] {
+    _ = ensureSidebarVisibleAX(in: window)
+    guard let outline = axFindFirst(window, maxDepth: 12, maxNodes: 350, pred: { _, role, _ in role == "AXOutline" }) else {
+        return []
+    }
+    var selectedSet: Set<String> = []
+    if let selRows = attr(outline, "AXSelectedRows") as? [AXUIElement] {
+        for sr in selRows {
+            if let btn = axFindFirst(sr, maxDepth: 5, maxNodes: 40, pred: { _, role, ident in
+                role == "AXButton" && ident.hasPrefix("sidebar.conversation.")
+            }) {
+                selectedSet.insert(str(btn, "AXIdentifier"))
+            }
+        }
+    }
+    var containers: [AXUIElement] = []
+    if let vis = attr(outline, "AXVisibleRows") as? [AXUIElement], !vis.isEmpty {
+        containers.append(contentsOf: vis)
+    }
+    if let kids = attr(outline, "AXChildren") as? [AXUIElement], !kids.isEmpty {
+        containers.append(contentsOf: kids.prefix(400))
+    }
+
+    var rows: [NativeSidebarRow] = []
+    var seen: Set<String> = []
+    for c in containers {
+        let btns = axFindAllMatching(c, maxDepth: 6, maxNodes: 40, pred: { _, role, ident in
+            role == "AXButton" && ident.hasPrefix("sidebar.conversation.")
+        })
+        for btn in btns {
+            let ident = str(btn, "AXIdentifier")
+            guard !ident.isEmpty, seen.insert(ident).inserted else { continue }
+            let (t, d) = copyTitleAndDesc(btn)
+            let raw = (d.isEmpty ? t : d).trimmingCharacters(in: .whitespacesAndNewlines)
+            let clean = cleanSidebarLabelAX(raw)
+            let btnSel = (attr(btn, "AXSelected") as? Bool == true)
+                || ((attr(btn, "AXValue") as? NSNumber)?.boolValue == true)
+                || selectedSet.contains(ident)
+            let convId = ident.hasPrefix("sidebar.conversation.")
+                ? String(ident.dropFirst("sidebar.conversation.".count))
+                : ident
+            rows.append(NativeSidebarRow(el: btn, id: ident, convId: convId, rawLabel: raw, cleanLabel: clean, selected: btnSel))
+        }
+    }
+    return rows
+}
+
+func matchSidebarRow(_ rows: [NativeSidebarRow], convId: String?, matchTitle: String?) -> NativeSidebarRow? {
+    let wantConv = (convId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let wantIdent = wantConv.isEmpty ? "" : (wantConv.hasPrefix("sidebar.conversation.") ? wantConv : "sidebar.conversation.\(wantConv)")
+    if !wantIdent.isEmpty {
+        if let exact = rows.first(where: { $0.id == wantIdent || $0.convId == wantConv }) {
+            return exact
+        }
+    }
+    let mt = (matchTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    if !mt.isEmpty {
+        if let exact = rows.first(where: { $0.cleanLabel == mt }) { return exact }
+        if let pref = rows.first(where: { $0.cleanLabel.hasPrefix(mt) }) { return pref }
+        if let sub = rows.first(where: { $0.cleanLabel.contains(mt) }) { return sub }
+    }
+    return nil
+}
+
+func findSidebarRowWithScrollAX(window: AXUIElement, convId: String?, matchTitle: String?) -> (row: NativeSidebarRow?, scrolled: Bool, scrollBefore: Double?) {
+    let directRows = listSidebarRowsAX(in: window)
+    let scrollBefore = readSidebarScrollPos(in: window)
+    if let hit = matchSidebarRow(directRows, convId: convId, matchTitle: matchTitle) {
+        return (hit, false, scrollBefore)
+    }
+    guard let origPos = scrollBefore else {
+        return (nil, false, nil)
+    }
+    var targets: [Double] = []
+    var pos = min(1.0, origPos + 0.25)
+    while pos <= 1.0 && targets.count < 6 {
+        targets.append(pos)
+        if pos >= 1.0 { break }
+        pos = min(1.0, pos + 0.25)
+    }
+    var topPos = 0.0
+    while topPos < origPos && targets.count < 10 {
+        targets.append(topPos)
+        topPos += 0.25
+    }
+    var didScroll = false
+    for t in targets {
+        if !setSidebarScrollPos(in: window, value: t) { break }
+        didScroll = true
+        usleep(180_000)
+        let rowsNow = listSidebarRowsAX(in: window)
+        if let hit = matchSidebarRow(rowsNow, convId: convId, matchTitle: matchTitle) {
+            _ = AXUIElementPerformAction(hit.el, "AXScrollToVisible" as CFString)
+            return (hit, didScroll, scrollBefore)
+        }
+    }
+    return (nil, didScroll, scrollBefore)
+}
+
+func findAXMenuItem(in roots: [AXUIElement], needles: [String]) -> AXUIElement? {
+    for root in roots {
+        let menus = axFindAllMatching(root, maxDepth: 14, maxNodes: 500, pred: { _, role, _ in role == "AXMenu" })
+        for menu in menus {
+            let items = axFindAllMatching(menu, maxDepth: 6, maxNodes: 150, pred: { _, role, _ in role == "AXMenuItem" })
+            for item in items {
+                let (t, d) = copyTitleAndDesc(item)
+                if matchesContextMenuItem(title: t, desc: d, needles: needles) {
+                    return item
+                }
+            }
+        }
+    }
+    return nil
+}
+
+func cancelAllMenus(in roots: [AXUIElement]) {
+    for root in roots {
+        let menus = axFindAllMatching(root, maxDepth: 14, maxNodes: 400, pred: { _, role, _ in role == "AXMenu" })
+        for m in menus {
+            _ = AXUIElementPerformAction(m, "AXCancel" as CFString)
+        }
+    }
+}
+
+func triggerContextMenuItemAX(axApp: AXUIElement, window: AXUIElement, rowBtn: AXUIElement, needles: [String]) -> Bool {
+    _ = AXUIElementPerformAction(rowBtn, "AXScrollToVisible" as CFString)
+    usleep(80_000)
+    let sem = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInteractive).async {
+        AXUIElementSetMessagingTimeout(rowBtn, 2.5)
+        _ = AXUIElementPerformAction(rowBtn, "AXShowMenu" as CFString)
+        sem.signal()
+    }
+    var targetItem: AXUIElement? = nil
+    let appeared = axWaitUntil(timeoutSec: 2.0, intervalMs: 50) {
+        if let item = findAXMenuItem(in: [window, axApp], needles: needles) {
+            targetItem = item
+            return true
+        }
+        return false
+    }
+    if appeared, let item = targetItem {
+        let err = AXUIElementPerformAction(item, "AXPress" as CFString)
+        _ = sem.wait(timeout: .now() + 0.5)
+        return err == .success
+    }
+    cancelAllMenus(in: [window, axApp])
+    _ = sem.wait(timeout: .now() + 0.5)
+    return false
+}
+
+func waitForSheetAX(in window: AXUIElement, timeoutSec: Double = 3.0) -> AXUIElement? {
+    var sheet: AXUIElement? = nil
+    _ = axWaitUntil(timeoutSec: timeoutSec, intervalMs: 50) {
+        if let sh = axFindFirst(window, maxDepth: 6, maxNodes: 200, pred: { _, role, _ in role == "AXSheet" }) {
+            sheet = sh
+            return true
+        }
+        return false
+    }
+    return sheet
+}
+
+func findSheetConfirmButton(_ sheet: AXUIElement, preferredLabels: [String]) -> AXUIElement? {
+    let btns = axFindAllMatching(sheet, maxDepth: 8, maxNodes: 150, pred: { _, role, _ in role == "AXButton" })
+    let cancelSet: Set<String> = ["Cancel", "取消", "Keep", "保留", "放弃", "Discard"]
+    var fallback: AXUIElement? = nil
+    for b in btns {
+        guard isElementEnabled(b) else { continue }
+        let (t, d) = copyTitleAndDesc(b)
+        let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+        if cancelSet.contains(where: { lbl.caseInsensitiveCompare($0) == .orderedSame }) { continue }
+        if preferredLabels.contains(where: { lbl.localizedCaseInsensitiveContains($0) }) {
+            return b
+        }
+        if fallback == nil { fallback = b }
+    }
+    if let defObj = attr(sheet, "AXDefaultButton"), CFGetTypeID(defObj) == AXUIElementGetTypeID() {
+        return (defObj as! AXUIElement)
+    }
+    return fallback
+}
+
+func nativeRenameConversationAX(
+    axApp: AXUIElement,
+    window: AXUIElement,
+    convId: String?,
+    matchTitle: String?,
+    newTitle: String,
+    allowMgmtRename: Bool
+) -> [String: Any] {
+    let cleanNew = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanNew.isEmpty else {
+        return ["ok": false, "status": "failed", "code": "invalid_title", "error": "empty new title"]
+    }
+    let found = findSidebarRowWithScrollAX(window: window, convId: convId, matchTitle: matchTitle)
+    defer {
+        if found.scrolled, let sb = found.scrollBefore {
+            _ = setSidebarScrollPos(in: window, value: sb)
+        }
+    }
+    guard let row = found.row else {
+        return [
+            "ok": false,
+            "status": "failed",
+            "code": "sidebar_row_not_found",
+            "error": "sidebar conversation not found: \(convId ?? matchTitle ?? "")",
+        ]
+    }
+    if isProtectedMgmtTitle(row.cleanLabel) {
+        if !isProtectedMgmtTitle(cleanNew) {
+            return [
+                "ok": false,
+                "status": "failed",
+                "code": "refused_protected_mgmt",
+                "error": "refused_protected_mgmt: cannot rename [管理] row '\(row.cleanLabel)' to non-[管理] title",
+            ]
+        }
+        if row.cleanLabel != cleanNew && !allowMgmtRename {
+            return [
+                "ok": false,
+                "status": "failed",
+                "code": "refused_protected_mgmt",
+                "error": "refused_protected_mgmt: --allow-mgmt-rename required",
+            ]
+        }
+    }
+    if row.cleanLabel == cleanNew {
+        return ["ok": true, "status": "renamed", "conversation_id": row.convId, "title": cleanNew, "unchanged": true]
+    }
+    guard triggerContextMenuItemAX(axApp: axApp, window: window, rowBtn: row.el, needles: ["重命名", "Rename"]) else {
+        return ["ok": false, "status": "failed", "code": "menu_not_found", "error": "context menu Rename/重命名 not found"]
+    }
+    guard let sheet = waitForSheetAX(in: window, timeoutSec: 3.0),
+          let tf = axFindFirst(sheet, maxDepth: 8, maxNodes: 150, pred: { _, role, _ in
+              role == "AXTextField" || role == "AXTextArea"
+          }) else {
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "rename AXSheet text field not found"]
+    }
+    guard AXUIElementSetAttributeValue(tf, "AXValue" as CFString, cleanNew as CFTypeRef) == .success else {
+        if let cancelBtn = axFindFirst(sheet, maxDepth: 8, maxNodes: 100, pred: { el, role, _ in
+            guard role == "AXButton" else { return false }
+            let (t, d) = copyTitleAndDesc(el)
+            let lbl = t.isEmpty ? d : t
+            return lbl == "Cancel" || lbl == "取消"
+        }) {
+            _ = AXUIElementPerformAction(cancelBtn, "AXPress" as CFString)
+        }
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "failed to write AXValue on rename field"]
+    }
+    usleep(80_000)
+    if let confirmBtn = findSheetConfirmButton(sheet, preferredLabels: ["重命名", "Rename", "保存", "Save", "确认", "Confirm", "确定", "OK"]) {
+        _ = AXUIElementPerformAction(confirmBtn, "AXPress" as CFString)
+    } else {
+        _ = AXUIElementPerformAction(tf, "AXConfirm" as CFString)
+    }
+
+    var verifiedTitle = ""
+    let ok = axWaitUntil(timeoutSec: 2.5, intervalMs: 120) {
+        let rowsNow = listSidebarRowsAX(in: window)
+        if let updated = rowsNow.first(where: { $0.id == row.id }) {
+            verifiedTitle = updated.cleanLabel
+            if updated.cleanLabel == cleanNew { return true }
+            if updated.cleanLabel.count >= 16 {
+                let prefix = String(updated.cleanLabel.trimmingCharacters(in: CharacterSet(charactersIn: "…")))
+                if !prefix.isEmpty && cleanNew.hasPrefix(prefix) { return true }
+            }
+        }
+        return false
+    }
+    if !ok {
+        return [
+            "ok": false,
+            "status": "failed",
+            "code": "ax_failed",
+            "error": "rename verification failed (observed='\(verifiedTitle)', expected='\(cleanNew)')",
+        ]
+    }
+    return ["ok": true, "status": "renamed", "conversation_id": row.convId, "title": cleanNew]
+}
+
+func nativeDeleteConversationAX(
+    axApp: AXUIElement,
+    window: AXUIElement,
+    convId: String?,
+    matchTitle: String?,
+    allowUntagged: Bool,
+    allowRetireMgmt: Bool
+) -> [String: Any] {
+    let found = findSidebarRowWithScrollAX(window: window, convId: convId, matchTitle: matchTitle)
+    defer {
+        if found.scrolled, let sb = found.scrollBefore {
+            _ = setSidebarScrollPos(in: window, value: sb)
+        }
+    }
+    guard let row = found.row else {
+        return [
+            "ok": false,
+            "status": "failed",
+            "code": "sidebar_row_not_found",
+            "error": "sidebar conversation not found: \(convId ?? matchTitle ?? "")",
+        ]
+    }
+    if isProtectedMgmtTitle(row.cleanLabel) && !(allowRetireMgmt && isTerminalDeletableTitle(row.cleanLabel)) {
+        return [
+            "ok": false,
+            "status": "failed",
+            "code": "refused_protected_mgmt",
+            "error": "refused_protected_mgmt: '\(row.cleanLabel)' is immune",
+        ]
+    }
+    if isActiveProtectedSidebarLabel(row.rawLabel) || isActiveProtectedSidebarLabel(row.cleanLabel) {
+        return [
+            "ok": false,
+            "status": "failed",
+            "code": "refused_active_task",
+            "error": "refused_active_task: '\(row.rawLabel)' is active or pending",
+        ]
+    }
+    let explicitConv = !(convId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    if !isTerminalDeletableTitle(row.cleanLabel) && !(allowUntagged && explicitConv) {
+        return [
+            "ok": false,
+            "status": "failed",
+            "code": "refused_non_terminal_title",
+            "error": "refused_non_terminal_title: '\(row.cleanLabel)' lacks terminal prefix",
+        ]
+    }
+    guard triggerContextMenuItemAX(axApp: axApp, window: window, rowBtn: row.el, needles: ["删除", "Delete", "Remove"]) else {
+        return ["ok": false, "status": "failed", "code": "menu_not_found", "error": "context menu Delete/删除 not found"]
+    }
+    if let sheet = waitForSheetAX(in: window, timeoutSec: 2.5),
+       let confirmBtn = findSheetConfirmButton(sheet, preferredLabels: ["删除", "Delete", "确认", "Confirm", "确定", "OK"]) {
+        _ = AXUIElementPerformAction(confirmBtn, "AXPress" as CFString)
+    }
+    let gone = axWaitUntil(timeoutSec: 2.5, intervalMs: 120) {
+        let rowsNow = listSidebarRowsAX(in: window)
+        return !rowsNow.contains(where: { $0.id == row.id })
+    }
+    if !gone {
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "delete verification timed out for \(row.convId)"]
+    }
+    return [
+        "ok": true,
+        "status": "deleted",
+        "conversation_id": row.convId,
+        "title": row.cleanLabel,
+        "deleted_count": 1,
+        "deleted": [["conversation_id": row.convId, "title": row.cleanLabel]],
+    ]
+}
+
+func findFoldersButtonAX(in window: AXUIElement) -> AXUIElement? {
+    return axFindFirst(window, maxDepth: 15, maxNodes: 400, pred: { el, role, ident in
+        guard role == "AXButton" else { return false }
+        let (t, d) = copyTitleAndDesc(el)
+        let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+        if lbl == "Folders" || lbl == "文件夹" { return true }
+        if ident.localizedCaseInsensitiveContains("folder") && !lbl.isEmpty { return true }
+        return false
+    })
+}
+
+func findFolderChipCountAX(in window: AXUIElement, expectedBasename: String) -> (hasFoldersZero: Bool, matchesExpected: Bool) {
+    let btns = axFindAllMatching(window, maxDepth: 15, maxNodes: 400, pred: { _, role, _ in role == "AXButton" })
+    var hasZero = false
+    var matched = false
+    for b in btns {
+        let (t, d) = copyTitleAndDesc(b)
+        let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+        if lbl == "Folders" || lbl == "文件夹" {
+            hasZero = true
+        } else if !expectedBasename.isEmpty && (lbl == expectedBasename || lbl.hasPrefix("\(expectedBasename) +")) {
+            matched = true
+        } else if lbl.hasSuffix(" folders") || lbl.hasSuffix(" 个文件夹") {
+            matched = true
+        }
+    }
+    return (hasZero, matched)
+}
+
+func findComposerTextAreaAX(in window: AXUIElement) -> AXUIElement? {
+    return axFindFirst(window, maxDepth: 15, maxNodes: 400, pred: { _, role, ident in
+        ident == composerInputId || (role == "AXTextArea" && ident.isEmpty)
+    })
+}
+
+func hasComposerDraftAX(in window: AXUIElement) -> Bool {
+    guard let ta = findComposerTextAreaAX(in: window), isAttributeSettable(ta, "AXValue") else { return false }
+    let val = str(ta, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+    let ph = str(ta, "AXPlaceholderValue").trimmingCharacters(in: .whitespacesAndNewlines)
+    return !val.isEmpty && val != ph
+}
+
+func hasQuotaBannerAX(in window: AXUIElement) -> Bool {
+    return axFindFirst(window, maxDepth: 14, maxNodes: 400, pred: { el, role, _ in
+        guard role == "AXStaticText" || role == "AXHeading" else { return false }
+        let txt = copyStaticText(el)
+        let desc = str(el, "AXDescription")
+        return isQuotaDenyText(txt) || isQuotaDenyText(desc)
+    }) != nil
+}
+
+func nativeDispatchTaskAX(
+    axApp: AXUIElement,
+    window: AXUIElement,
+    isSecondary: Bool,
+    dir: String,
+    title: String,
+    prompt: String,
+    extraDirs: [String],
+    needsHome: Bool
+) -> [String: Any] {
+    if !isSecondary && hasComposerDraftAX(in: window) {
+        return ["ok": false, "status": "deferred_user_draft", "code": "deferred_user_draft", "error": "unsent user draft in composer"]
+    }
+    let rowsBefore = listSidebarRowsAX(in: window)
+    let parentRowId = rowsBefore.first(where: { $0.selected })?.id
+    let beforeIds = Set(rowsBefore.map { $0.id })
+
+    func restoreParentIfNeeded() {
+        guard !isSecondary, let pidRow = parentRowId else { return }
+        if let btn = listSidebarRowsAX(in: window).first(where: { $0.id == pidRow })?.el {
+            _ = AXUIElementPerformAction(btn, "AXPress" as CFString)
+        }
+    }
+
+    // 1. Trigger New Chat
+    var triggeredNew = false
+    if let mbObj = attr(axApp, "AXMenuBar"), CFGetTypeID(mbObj) == AXUIElementGetTypeID() {
+        let mb = mbObj as! AXUIElement
+        if let item = axFindFirst(mb, maxDepth: 5, maxNodes: 150, pred: { el, role, _ in
+            guard role == "AXMenuItem" else { return false }
+            let (t, d) = copyTitleAndDesc(el)
+            let lbl = t.isEmpty ? d : t
+            return lbl == "发起新对话" || lbl == "New Chat" || lbl == "New chat"
+        }) {
+            triggeredNew = (AXUIElementPerformAction(item, "AXPress" as CFString) == .success)
+        }
+    }
+    if !triggeredNew {
+        if let btn = axFindFirst(window, maxDepth: 12, maxNodes: 350, pred: { el, role, _ in
+            guard role == "AXButton" else { return false }
+            let (t, d) = copyTitleAndDesc(el)
+            let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+            return lbl == "发起新对话" || lbl == "New chat" || lbl == "New Chat"
+        }) {
+            triggeredNew = (AXUIElementPerformAction(btn, "AXPress" as CFString) == .success)
+        }
+    }
+    guard triggeredNew else {
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "failed to trigger New chat"]
+    }
+
+    let taskModeReady = axWaitUntil(timeoutSec: 3.0, intervalMs: 60) {
+        axFindFirst(window, maxDepth: 15, maxNodes: 350, pred: { _, _, ident in
+            ident == "chat-input-mode-assign" || ident == composerInputId
+        }) != nil
+    }
+    guard taskModeReady else {
+        restoreParentIfNeeded()
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "new chat composer did not appear"]
+    }
+
+    // 2. Switch to Task mode if Folders button not yet visible
+    if findFoldersButtonAX(in: window) == nil {
+        if let assignBtn = axFindFirst(window, maxDepth: 15, maxNodes: 350, pred: { el, role, ident in
+            if ident == "chat-input-mode-assign" { return true }
+            guard role == "AXButton" else { return false }
+            let (t, d) = copyTitleAndDesc(el)
+            let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+            return lbl == "Task" || lbl == "分配任务"
+        }) {
+            _ = AXUIElementPerformAction(assignBtn, "AXPress" as CFString)
+            _ = axWaitUntil(timeoutSec: 2.5, intervalMs: 60) {
+                findFoldersButtonAX(in: window) != nil || hasQuotaBannerAX(in: window)
+            }
+        }
+    }
+
+    if hasQuotaBannerAX(in: window) {
+        restoreParentIfNeeded()
+        return ["ok": false, "status": "quota_exhausted", "code": "quota_exhausted", "error": "Gemini Task quota limit banner detected"]
+    }
+    guard let initialFolderBtn = findFoldersButtonAX(in: window) else {
+        restoreParentIfNeeded()
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "Folders button not found in Task mode"]
+    }
+    if !isElementEnabled(initialFolderBtn) {
+        restoreParentIfNeeded()
+        return ["ok": false, "status": "quota_exhausted", "code": "quota_exhausted", "error": "Folders button disabled in Task mode"]
+    }
+
+    // 3. Attach required folders via recent AXMenu items (fall back to cua NSOpenPanel if missing)
+    let requiredFolders = computeRequiredMountFolders(dir: dir, extraDirs: extraDirs, needsHome: needsHome, homeDir: home)
+    for folder in requiredFolders {
+        let folderBase = URL(fileURLWithPath: folder).lastPathComponent
+        guard let fBtn = findFoldersButtonAX(in: window) ?? axFindFirst(window, maxDepth: 15, maxNodes: 350, pred: { el, role, _ in
+            guard role == "AXButton" else { return false }
+            let (t, d) = copyTitleAndDesc(el)
+            let lbl = t.isEmpty ? d : t
+            return !folderBase.isEmpty && (lbl == folderBase || lbl.hasPrefix("\(folderBase) +") || lbl.hasSuffix(" folders") || lbl.hasSuffix(" 个文件夹"))
+        }) else {
+            restoreParentIfNeeded()
+            return ["ok": false, "status": "failed", "code": "need_open_panel", "missing_dir": folder, "error": "folder chip button unavailable"]
+        }
+
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async {
+            AXUIElementSetMessagingTimeout(fBtn, 2.5)
+            _ = AXUIElementPerformAction(fBtn, "AXPress" as CFString)
+            sem.signal()
+        }
+
+        var matchedItem: AXUIElement? = nil
+        var menuAppeared = false
+        _ = axWaitUntil(timeoutSec: 2.0, intervalMs: 50) {
+            for root in [window, axApp] {
+                let menus = axFindAllMatching(root, maxDepth: 15, maxNodes: 400, pred: { _, role, _ in role == "AXMenu" })
+                for m in menus {
+                    let items = axFindAllMatching(m, maxDepth: 6, maxNodes: 120, pred: { _, role, _ in role == "AXMenuItem" })
+                    if !items.isEmpty { menuAppeared = true }
+                    for it in items {
+                        let val = canonicalizeMountPath(str(it, "AXValue"))
+                        let (t, d) = copyTitleAndDesc(it)
+                        let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if (!val.isEmpty && val == folder) || lbl == folder || (!folderBase.isEmpty && (lbl == folderBase || lbl.hasSuffix("/\(folderBase)"))) {
+                            matchedItem = it
+                            return true
+                        }
+                    }
+                }
+            }
+            return false
+        }
+
+        guard let pick = matchedItem else {
+            cancelAllMenus(in: [window, axApp])
+            _ = sem.wait(timeout: .now() + 0.5)
+            restoreParentIfNeeded()
+            return [
+                "ok": false,
+                "status": "failed",
+                "code": menuAppeared ? "need_open_panel" : "menu_not_found",
+                "missing_dir": folder,
+                "error": "folder '\(folder)' not in recent Folders menu",
+            ]
+        }
+        _ = AXUIElementPerformAction(pick, "AXPress" as CFString)
+        _ = sem.wait(timeout: .now() + 0.5)
+
+        // Handle Allow sheet if shown, then verify chip
+        _ = axWaitUntil(timeoutSec: 2.5, intervalMs: 60) {
+            if let sh = axFindFirst(window, maxDepth: 5, maxNodes: 120, pred: { _, role, _ in role == "AXSheet" }) {
+                if let allowBtn = axFindFirst(sh, maxDepth: 6, maxNodes: 80, pred: { el, role, ident in
+                    guard role == "AXButton" else { return false }
+                    let (t, d) = copyTitleAndDesc(el)
+                    let lbl = t.isEmpty ? d : t
+                    return (ident == "action-button-1" && (lbl == "允许" || lbl == "Allow")) || lbl == "允许" || lbl == "Allow"
+                }) {
+                    _ = AXUIElementPerformAction(allowBtn, "AXPress" as CFString)
+                }
+            }
+            let st = findFolderChipCountAX(in: window, expectedBasename: folderBase)
+            return !st.hasFoldersZero && st.matchesExpected
+        }
+    }
+
+    // 4. Write prompt via AXValue (zero clipboard) and submit
+    guard let composer = findComposerTextAreaAX(in: window) else {
+        restoreParentIfNeeded()
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "composer textarea not found"]
+    }
+    guard AXUIElementSetAttributeValue(composer, "AXValue" as CFString, prompt as CFTypeRef) == .success else {
+        restoreParentIfNeeded()
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "failed to set composer AXValue"]
+    }
+    usleep(250_000)
+
+    var sendBtn: AXUIElement? = nil
+    let sendReady = axWaitUntil(timeoutSec: 2.0, intervalMs: 60) {
+        if let sb = findEnabledSendButton(in: window, maxNodes: 260, timeBudgetSec: 0.4) {
+            sendBtn = sb
+            return true
+        }
+        return false
+    }
+    guard sendReady, let sb = sendBtn else {
+        restoreParentIfNeeded()
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "send_button not enabled after setting prompt"]
+    }
+    guard AXUIElementPerformAction(sb, "AXPress" as CFString) == .success else {
+        restoreParentIfNeeded()
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "failed to press send_button"]
+    }
+
+    // 5. Wait for new conversation row & rename it
+    var newRow: NativeSidebarRow? = nil
+    _ = axWaitUntil(timeoutSec: 5.0, intervalMs: 250) {
+        let rowsNow = listSidebarRowsAX(in: window)
+        if let cand = rowsNow.first(where: { r in
+            r.id.hasPrefix("sidebar.conversation.c_")
+                && !beforeIds.contains(r.id)
+                && !isProtectedMgmtTitle(r.cleanLabel)
+                && !isTerminalDeletableTitle(r.cleanLabel)
+        }) {
+            newRow = cand
+            return true
+        }
+        return false
+    }
+    guard let created = newRow else {
+        restoreParentIfNeeded()
+        return ["ok": false, "status": "failed", "code": "sidebar_row_not_found", "error": "dispatched prompt but new sidebar row did not appear"]
+    }
+    let renRes = nativeRenameConversationAX(
+        axApp: axApp,
+        window: window,
+        convId: created.convId,
+        matchTitle: nil,
+        newTitle: title,
+        allowMgmtRename: false
+    )
+    restoreParentIfNeeded()
+    let renamedOk = (renRes["ok"] as? Bool) ?? false
+    return [
+        "ok": true,
+        "status": "dispatched",
+        "conversation_id": created.convId,
+        "title": renamedOk ? title : created.cleanLabel,
+        "renamed": renamedOk,
+        "rename_error": renamedOk ? "" : (renRes["error"] as? String ?? "rename failed"),
+    ]
+}
+
 // 防重复点击：同一按钮 1 秒内只点一次。
 var lastPress: [String: Date] = [:]
 // 带旗会话上次尝试状态（时间和连续未命中次数，避免用量限额等无按钮会话频繁空跳）。
@@ -4072,6 +4912,16 @@ func runHealthAndMountSelfTest() -> Bool {
     let rUp = monUptime.evaluateRestart(now: t0, appUptimeSec: 3700, hasActiveWork: false, dispatchBusy: false)
     check(rUp.shouldRestart && rUp.reason.contains("max_uptime="), "H22 预防性最大运行时长触发重启")
 
+    // 5. 原生 AX 防火墙与挂载目录计算纯函数
+    check(isProtectedMgmtTitle("[管理] BitDance"), "H23 识别 [管理] 免疫标题")
+    check(!isProtectedMgmtTitle("[进行中][BitDance]任务"), "H24 非 [管理] 标题放行")
+    check(isTerminalDeletableTitle("[已完成][Demo]A") && isTerminalDeletableTitle("[已废弃][Demo]B") && isTerminalDeletableTitle("[完结] 山海"), "H25 终态可删前缀识别")
+    check(!isTerminalDeletableTitle("[进行中][Demo]C"), "H26 进行中不可删")
+    check(isActiveProtectedSidebarLabel("任意任务, In progress") && isActiveProtectedSidebarLabel("[阻塞][Demo]卡住"), "H27 活跃/阻塞态保护")
+    let mountsUnderHome = computeRequiredMountFolders(dir: "/Users/test/repo", extraDirs: ["/Users/test/other", "/Volumes/SSD/data"], needsHome: true, homeDir: "/Users/test")
+    check(mountsUnderHome == ["/Users/test", "/Volumes/SSD/data"], "H28 needs_home 时自动合并 ~ 子路径并保留外置盘")
+    check(matchesContextMenuItem(title: "重命名", desc: "", needles: ["重命名", "Rename"]), "H29 右键菜单项匹配")
+
     if failures.isEmpty {
         print("selftest-health: \(checks) checks PASSED")
         return true
@@ -4292,7 +5142,7 @@ rotateLogIfNeeded()
 // macOS 启动/登录瞬间 TCC 可能尚未就绪，AXIsProcessTrusted() 一旦在同进程返回 false 会被缓存。
 // 因此首次遇到 false 时不弹窗、等待 15s 后重启进程重检；二次仍 false 才弹一次系统授权提示。
 if !AXIsProcessTrusted() {
-    if sidebarScrollArg != nil {
+    if hasNativeAXSubcommand {
         emitJSONAndExit(["ok": false, "error": "accessibility_not_trusted"], code: 1)
     }
     if probe || probeChatId != nil {
@@ -4573,6 +5423,129 @@ if let scrollMode = sidebarScrollArg {
         }
     }
     emitJSONAndExit(["ok": false, "error": "sidebar_scrollbar_not_found"], code: 1)
+}
+
+func cliFlagValue(_ flag: String) -> String? {
+    let args = CommandLine.arguments
+    if let idx = args.firstIndex(of: flag), idx + 1 < args.count {
+        return args[idx + 1]
+    }
+    return nil
+}
+
+func cliFlagValues(_ flag: String) -> [String] {
+    let args = CommandLine.arguments
+    var out: [String] = []
+    var i = 0
+    while i < args.count {
+        if args[i] == flag && i + 1 < args.count {
+            out.append(args[i + 1])
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    return out
+}
+
+if listSidebarFlag || axRenameFlag || axDeleteFlag || axDispatchFlag {
+    let apps = targetApps()
+    guard !apps.isEmpty else {
+        emitJSONAndExit(["ok": false, "code": "gemini_not_running", "error": "gemini_not_running"], code: 1)
+    }
+    var pickedApp: NSRunningApplication? = nil
+    var pickedWin: (window: AXUIElement, isSecondary: Bool)? = nil
+    for candApp in apps {
+        let ax = AXUIElementCreateApplication(candApp.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.8)
+        if let found = findMainChatWindowAX(in: ax, preferSecondary: !listSidebarFlag) {
+            pickedApp = candApp
+            pickedWin = found
+            break
+        }
+    }
+    guard let app = pickedApp, let picked = pickedWin else {
+        emitJSONAndExit(["ok": false, "code": "no_chat_window", "error": "no readable Gemini.app chat window"], code: 1)
+    }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(axApp, 0.8)
+
+    if listSidebarFlag {
+        let rows = listSidebarRowsAX(in: picked.window).map { r -> [String: Any] in
+            [
+                "id": r.id,
+                "conversation_id": r.convId,
+                "raw_label": r.rawLabel,
+                "title": r.cleanLabel,
+                "selected": r.selected,
+            ]
+        }
+        emitJSONAndExit([
+            "ok": true,
+            "pid": app.processIdentifier,
+            "count": rows.count,
+            "rows": rows,
+        ])
+    }
+
+    if axRenameFlag {
+        let convId = cliFlagValue("--conv-id")
+        let matchTitle = cliFlagValue("--match-title")
+        let newTitle = cliFlagValue("--title") ?? ""
+        let allowMgmt = CommandLine.arguments.contains("--allow-mgmt-rename")
+        let res = nativeRenameConversationAX(
+            axApp: axApp,
+            window: picked.window,
+            convId: convId,
+            matchTitle: matchTitle,
+            newTitle: newTitle,
+            allowMgmtRename: allowMgmt
+        )
+        let ok = (res["ok"] as? Bool) ?? false
+        emitJSONAndExit(res, code: ok ? 0 : 1)
+    }
+
+    if axDeleteFlag {
+        let convId = cliFlagValue("--conv-id")
+        let matchTitle = cliFlagValue("--match-title")
+        let allowUntagged = CommandLine.arguments.contains("--allow-untagged")
+        let allowRetireMgmt = CommandLine.arguments.contains("--allow-retire-mgmt")
+        let res = nativeDeleteConversationAX(
+            axApp: axApp,
+            window: picked.window,
+            convId: convId,
+            matchTitle: matchTitle,
+            allowUntagged: allowUntagged,
+            allowRetireMgmt: allowRetireMgmt
+        )
+        let ok = (res["ok"] as? Bool) ?? false
+        emitJSONAndExit(res, code: ok ? 0 : 1)
+    }
+
+    if axDispatchFlag {
+        let dir = cliFlagValue("--dir") ?? ""
+        let title = cliFlagValue("--title") ?? ""
+        let promptFile = cliFlagValue("--prompt-file") ?? ""
+        let extraDirs = cliFlagValues("--extra-dir")
+        let needsHome = !CommandLine.arguments.contains("--no-home")
+        guard !dir.isEmpty, !title.isEmpty, !promptFile.isEmpty,
+              let prompt = try? String(contentsOfFile: promptFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              !prompt.isEmpty else {
+            emitJSONAndExit(["ok": false, "code": "invalid_args", "error": "--ax-dispatch requires --dir, --title, and readable --prompt-file"], code: 2)
+        }
+        let res = nativeDispatchTaskAX(
+            axApp: axApp,
+            window: picked.window,
+            isSecondary: picked.isSecondary,
+            dir: dir,
+            title: title,
+            prompt: prompt,
+            extraDirs: extraDirs,
+            needsHome: needsHome
+        )
+        let ok = (res["ok"] as? Bool) ?? false
+        emitJSONAndExit(res, code: ok ? 0 : 1)
+    }
 }
 
 if let targetChatId = probeChatId {

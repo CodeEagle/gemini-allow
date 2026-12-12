@@ -510,7 +510,8 @@ class GeminiTaskTrackerTests(unittest.TestCase):
                     },
                 },
             }
-            with mock.patch.object(tracker, "probe_sidebar", return_value=probe):
+            with mock.patch.object(tracker, "probe_sidebar", return_value=probe), \
+                 mock.patch.object(tracker, "probe_local_db_and_logs", return_value={"accessible": False, "records": {}}):
                 code, payload = tracker.cmd_patrol(
                     argparse.Namespace(fixture=None, no_ui=False, auto_reconcile=True, stale_sec=14400.0)
                 )
@@ -521,6 +522,35 @@ class GeminiTaskTrackerTests(unittest.TestCase):
             self.assertEqual(rec_by_id["c_ui_term"]["status"], "已完成")
             self.assertEqual(rec_by_id["c_ui_missing"]["status"], "已废弃")
             self.assertEqual([t["conversation_id"] for t in payload["open_tasks"]], ["c_ui_run"])
+
+    def test_probe_sidebar_prefers_native_gemini_allow_without_cua(self) -> None:
+        from unittest import mock
+
+        sys.path.insert(0, str(SCRIPT_DIR))
+        import gemini_task_tracker as tracker
+
+        fake_stdout = json.dumps({
+            "ok": True,
+            "pid": 999,
+            "count": 1,
+            "rows": [
+                {
+                    "id": "sidebar.conversation.c_nat_1",
+                    "conversation_id": "c_nat_1",
+                    "raw_label": "[进行中][Demo]原生读取, In progress",
+                    "title": "[进行中][Demo]原生读取",
+                    "selected": True,
+                }
+            ],
+        })
+        with mock.patch.dict(os.environ, self.env), \
+             mock.patch.object(tracker, "_resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+             mock.patch.object(tracker.subprocess, "run", return_value=mock.Mock(returncode=0, stdout=fake_stdout, stderr="")), \
+             mock.patch.object(tracker, "run_cua_call", side_effect=AssertionError("cua-driver must not be called")):
+            res = tracker.probe_sidebar()
+        self.assertTrue(res["ok"])
+        self.assertIn("c_nat_1", res["rows"])
+        self.assertEqual(res["rows"]["c_nat_1"]["ui_state"], "in_progress")
 
 
 if __name__ == "__main__":

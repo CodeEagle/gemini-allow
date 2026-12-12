@@ -96,8 +96,8 @@ cd gemini-allow
 ```
 
 ### 2. 前置依赖
-- **macOS 辅助功能权限**（`gemini-allow` 首次安装需授权一次）
-- **`cua-driver >= 0.73.7`**（`gemini-task-dispatch` 固定依赖，用于 `agent_display` / `set_value` / `invoke_menu` 纯后台派发）
+- **macOS 辅助功能权限**（`gemini-allow` 首次安装需授权一次，持久自签名保证重编不掉权）
+- **可选兜底：`cua-driver >= 0.73.7`**（`--backend auto` 下默认全部走原生 `gemini-allow` Swift AX 引擎完成巡检、派发、重命名与删除，仅首次挂载全新未授权目录需打开 `NSOpenPanel` 时按需可选回退）
 
 ### 3. 执行一键安装
 ```bash
@@ -117,7 +117,7 @@ cd gemini-allow
 3. 初始化配置文件 `~/.gemini-allow.conf`。
 4. 注册并启动 `local.gemini-allow` LaunchAgent 守护进程（开机自启、崩溃自动拉起）。
 5. 自动检测并挂载 SwiftBar 菜单栏插件。
-6. 迁移并安装 `gemini-task-dispatch` 至 `~/.local/share/gemini-task-dispatch` 与 `~/.local/state/gemini-dispatch`（建立 `~/.gemini/...` 反向软链兼容 `agy`，校验 `cua-driver >= 0.73.7`，并启动 `local.gemini-dispatch-queue` LaunchAgent）。
+6. 迁移并安装 `gemini-task-dispatch` 至 `~/.local/share/gemini-task-dispatch` 与 `~/.local/state/gemini-dispatch`（建立 `~/.gemini/...` 反向软链兼容 `agy`，默认 `--backend auto` 优先使用原生 `gemini-allow` AX 引擎，可选接入 `gemini-dispatch-mcp`，并启动 `local.gemini-dispatch-queue` LaunchAgent）。
 7. 安装 `ios-crash-bridge` 至 `~/.local/share/gemini-ios-crash-bridge` 与 `~/.local/bin/ios-crash-bridge`，初始化 `/tmp/ios-crash-bridge/` 并启动 `local.ios-crash-bridge` WatchPaths LaunchAgent（沙盒内任意 Agent 可直接执行 `ios-crash-bridge trigger --process <关键词> --print` 拉取已符号化的 iPhone 真机崩溃与 Jetsam 报告）。
 8. 同步 `ambient-asset-loop` 至 `~/.local/share/ambient-asset-loop/`，并在 `~/.local/bin/` 下建立 `make-seamless-loop` 与 `make-live-photo` 快捷入口。
 

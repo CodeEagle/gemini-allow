@@ -97,7 +97,12 @@ if [ -f "$NEW_SKILL_DIR/scripts/gemini_dispatch_mcp.py" ]; then
   ln -sfn "$NEW_SKILL_DIR/scripts/gemini_dispatch_mcp.py" "$LOCAL_BIN/gemini-dispatch-mcp"
 fi
 
-echo "==> [4/6] 校验 cua-driver 固定版本 (>= $REQUIRED_CUA_VERSION) 与权限"
+echo "==> [4/6] 检查原生 AX 主引擎 (gemini-allow) 与可选 cua-driver 兜底后端"
+if [ -x "$LOCAL_BIN/gemini-allow" ]; then
+  echo "    ✅ 原生 AX 主引擎就绪: $LOCAL_BIN/gemini-allow (--backend auto 优先使用 native-ax)"
+else
+  echo "    ⚠️  未检测到 $LOCAL_BIN/gemini-allow（请运行 ./scripts/build.sh 编译签名）"
+fi
 CUA_BIN="$LOCAL_BIN/cua-driver"
 if [ -d "/Applications/CuaDriver.app" ]; then
   xattr -dr com.apple.quarantine "/Applications/CuaDriver.app" 2>/dev/null || true
@@ -112,25 +117,21 @@ if [ -x "$CUA_BIN" ]; then
   if [ -n "$DETECTED_VER" ]; then
     VER_OK="$(/usr/bin/python3 -c "import sys; d=tuple(map(int,'$DETECTED_VER'.split('.'))); r=tuple(map(int,'$REQUIRED_CUA_VERSION'.split('.'))); print('1' if d>=r else '0')")"
     if [ "$VER_OK" = "1" ]; then
-      echo "    ✅ cua-driver 版本校验通过: $DETECTED_VER (要求 >= $REQUIRED_CUA_VERSION)"
+      echo "    ✅ 可选 cua-driver 兜底后端就绪: $DETECTED_VER (要求 >= $REQUIRED_CUA_VERSION)"
     else
-      echo "    ⚠️  当前 cua-driver 版本为 $DETECTED_VER，低于要求版本 $REQUIRED_CUA_VERSION！"
-      echo "       纯后台 agent_display / invoke_menu / set_value 需要 cua-driver >= $REQUIRED_CUA_VERSION，请升级 CuaDriver.app。"
+      echo "    ⚠️  可选 cua-driver 版本 $DETECTED_VER 低于 $REQUIRED_CUA_VERSION（常规派发走 native-ax 不受影响）"
     fi
-  else
-    echo "    ⚠️  未能解析 cua-driver 版本输出 ($RAW_VER)，请手动确认版本 >= $REQUIRED_CUA_VERSION"
   fi
 else
-  echo "    ⚠️  未检测到可执行 cua-driver ($CUA_BIN)，请安装 CuaDriver.app (>= $REQUIRED_CUA_VERSION)"
+  echo "    ℹ️  未安装可选 cua-driver（常规派发/重命名/删除/巡检已全部走原生 gemini-allow AX，无需 cua-driver）"
 fi
 
-echo "==> [5/6] Python 语法校验与安装 LaunchAgent (--backend cua)"
+echo "==> [5/6] Python 语法校验与安装 LaunchAgent (--backend auto: 原生 AX 优先)"
 /usr/bin/python3 -m py_compile "$NEW_SKILL_DIR/scripts/"*.py
-"$LOCAL_BIN/gemini-dispatch-queue" install-launchd --interval 30 --max-open 7 --min-idle 3 --backend cua
+"$LOCAL_BIN/gemini-dispatch-queue" install-launchd --interval 30 --max-open 7 --min-idle 3 --backend auto
 
 echo "==> [6/6] 验收 dispatch 队列状态"
 "$LOCAL_BIN/gemini-dispatch-queue" status
 
 echo ""
-echo "✅ gemini-task-dispatch 安装完成 (已固定要求 cua-driver >= $REQUIRED_CUA_VERSION)！"
-echo "   若此前在 Gemini Desktop 中遇到 cua-driver MCP 报错，请重启一次 Gemini.app 使其重新加载。"
+echo "✅ gemini-task-dispatch 安装完成 (默认 --backend auto：原生 AX 主引擎优先，cua-driver 为可选兜底)！"

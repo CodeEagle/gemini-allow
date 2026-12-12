@@ -857,7 +857,12 @@ class ParseTests(unittest.TestCase):
             "cua_rename_executor",
             return_value=(0, json.dumps({"status": "renamed", "conversation_id": "c_verify1", "title": vj["title"], "detail": "already renamed"})),
         ):
-            out2 = q.run_job(root, vj, opts)
+            cua_opts = q.Options(
+                use_guard=False,
+                use_agent_display=False,
+                backend="cua",
+            )
+            out2 = q.run_job(root, vj, cua_opts)
         self.assertEqual(out2["outcome"], "renamed")
         self.assertEqual(q.list_jobs(root, "pending"), [])
 
@@ -1899,7 +1904,7 @@ class ParseTests(unittest.TestCase):
                  mock.patch.object(q, "cua_call", side_effect=fake_cua), \
                  mock.patch.object(q, "_read_elements", side_effect=fake_read), \
                  mock.patch.object(q.time, "sleep"):
-                summary = q.drain(q.Options(max_open=3, min_idle=10.0, use_guard=False))
+                summary = q.drain(q.Options(max_open=3, min_idle=10.0, use_guard=False, backend="cua"))
 
             self.assertEqual(len(summary["processed"]), 1)
             self.assertEqual(summary["processed"][0]["outcome"], "deleted")
@@ -2588,7 +2593,7 @@ class CuaDaemonAutowakeTests(unittest.TestCase):
                 job_id = res_add["id"]
                 job_obj = q.read_json(q.job_file(q.queue_root(), "pending", job_id))
                 assert job_obj is not None
-                outcome = q.run_rename_job(q.queue_root(), job_obj, q.Options(use_guard=False))
+                outcome = q.run_rename_job(q.queue_root(), job_obj, q.Options(use_guard=False, backend="cua"))
                 self.assertEqual(outcome["outcome"], "renamed", outcome)
                 done_job = q.read_json(q.job_file(q.queue_root(), "done", job_id))
                 self.assertIsNotNone(done_job)
@@ -3728,7 +3733,7 @@ class NSOpenPanelTruncationAndSecondaryWindowTests(unittest.TestCase):
                     out_escape = q.run_job(
                         q.queue_root(),
                         job_obj,
-                        q.Options(use_guard=False, use_agent_display=True),
+                        q.Options(use_guard=False, use_agent_display=True, backend="cua"),
                     )
 
                 self.assertEqual(out_escape["outcome"], "dispatched", out_escape)
@@ -3765,7 +3770,7 @@ class NSOpenPanelTruncationAndSecondaryWindowTests(unittest.TestCase):
                     out_defer = q.run_job(
                         q.queue_root(),
                         job_obj2,
-                        q.Options(use_guard=False, use_agent_display=True),
+                        q.Options(use_guard=False, use_agent_display=True, backend="cua"),
                     )
                 self.assertEqual(out_defer["outcome"], "deferred_user_draft")
 
@@ -4422,6 +4427,93 @@ class RelayAndPerfFixesTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertTrue(st_tog2["relay_enabled"])
                 self.assertFalse(norelay.exists())
+
+
+class NativeAXBackendTests(unittest.TestCase):
+    def test_auto_prefers_native_ax_without_cua_and_falls_back_when_absent(self) -> None:
+        with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+             mock.patch.object(q, "resolve_cua_bin", return_value=None):
+            self.assertEqual(q.resolve_executor_backend("auto"), "native-ax")
+            self.assertEqual(q.resolve_executor_backend("native-ax"), "native-ax")
+        with mock.patch.object(q, "resolve_gemini_allow_bin", return_value=None), \
+             mock.patch.object(q, "resolve_cua_bin", return_value="/usr/local/bin/cua-driver"):
+            self.assertEqual(q.resolve_executor_backend("auto"), "cua")
+        with mock.patch.object(q, "resolve_gemini_allow_bin", return_value=None), \
+             mock.patch.object(q, "resolve_cua_bin", return_value=None):
+            self.assertEqual(q.resolve_executor_backend("auto"), "agy")
+
+    def test_native_ax_dispatch_rename_delete_without_cua(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": td}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            rc_add, res_add = q.cmd_add(add_args(dir=str(repo), title="[进行中][Demo]原生派发", prompt="run tests"))
+            self.assertEqual(rc_add, 0)
+            job = q.read_json(q.job_file(root, "pending", res_add["id"]))
+            assert job is not None
+
+            def fake_allow_json(args, timeout_s=25.0):
+                if "--ax-dispatch" in args:
+                    return 0, {"ok": True, "status": "dispatched", "conversation_id": "c_nat_disp1", "title": job["title"]}, ""
+                if "--ax-rename" in args:
+                    return 0, {"ok": True, "status": "renamed", "conversation_id": "c_nat_disp1", "title": "[已完成][Demo]原生派发"}, ""
+                if "--list-sidebar" in args:
+                    return 0, {
+                        "ok": True,
+                        "rows": [
+                            {"conversation_id": "c_mgmt", "raw_label": "[管理] 总控"},
+                            {"conversation_id": "c_nat_disp1", "raw_label": "[已完成][Demo]原生派发"},
+                        ],
+                    }, ""
+                if "--ax-delete" in args:
+                    return 0, {"ok": True, "status": "deleted", "conversation_id": "c_nat_disp1", "deleted_count": 1, "deleted": [{"conversation_id": "c_nat_disp1", "title": "[已完成][Demo]原生派发"}]}, ""
+                return 1, {}, "unexpected"
+
+            with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+                 mock.patch.object(q, "resolve_cua_bin", return_value=None), \
+                 mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow_json), \
+                 mock.patch.object(q, "cua_call", side_effect=AssertionError("cua_call must not run on native-ax")), \
+                 mock.patch.object(q, "register_in_tracker", return_value=None):
+                out_d = q.run_job(root, job, q.Options(use_guard=False, backend="auto"))
+                self.assertEqual(out_d["outcome"], "dispatched")
+                self.assertEqual(out_d["conversation_id"], "c_nat_disp1")
+
+                rc_rn, res_rn = q.cmd_rename(rename_args(conversation_id="c_nat_disp1", title="[已完成][Demo]原生派发"))
+                self.assertEqual(rc_rn, 0)
+                rn_job = q.read_json(q.job_file(root, "pending", res_rn["id"]))
+                assert rn_job is not None
+                out_r = q.run_rename_job(root, rn_job, q.Options(use_guard=False, backend="auto"))
+                self.assertEqual(out_r["outcome"], "renamed")
+
+                rc_dl, res_dl = q.cmd_delete(q.build_parser().parse_args(["delete", "--prefix", "[已完成][Demo]"]))
+                self.assertEqual(rc_dl, 0)
+                dl_job = q.read_json(q.job_file(root, "pending", res_dl["id"]))
+                assert dl_job is not None
+                out_dl = q.run_delete_job(root, dl_job, q.Options(use_guard=False, backend="auto"))
+                self.assertEqual(out_dl["outcome"], "deleted")
+                self.assertEqual(out_dl["deleted_count"], 1)
+
+    def test_auto_falls_back_to_cua_only_on_need_open_panel(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": td}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            rc_add, res_add = q.cmd_add(add_args(dir=str(repo), title="[进行中][Demo]按需回退", prompt="run fallback"))
+            self.assertEqual(rc_add, 0)
+            job = q.read_json(q.job_file(root, "pending", res_add["id"]))
+            assert job is not None
+
+            with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+                 mock.patch.object(q, "resolve_cua_bin", return_value="/usr/local/bin/cua-driver"), \
+                 mock.patch.object(q, "_run_gemini_allow_json", return_value=(1, {"ok": False, "code": "need_open_panel", "error": "missing"}, "missing")), \
+                 mock.patch.object(q, "cua_direct_executor", return_value=(0, json.dumps({"status": "dispatched", "conversation_id": "c_fb_1", "title": job["title"]}))) as m_cua, \
+                 mock.patch.object(q, "register_in_tracker", return_value=None):
+                out = q.run_job(root, job, q.Options(use_guard=False, use_agent_display=False, backend="auto"))
+            self.assertEqual(out["outcome"], "dispatched")
+            self.assertEqual(out["conversation_id"], "c_fb_1")
+            m_cua.assert_called_once()
 
 
 if __name__ == "__main__":

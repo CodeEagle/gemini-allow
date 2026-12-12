@@ -5885,13 +5885,241 @@ def build_executor_prompt(job: dict[str, Any], prompt_path: Path, workspace_ctx:
     )
 
 
+NATIVE_AX_FALLBACK_CODES = {
+    "need_open_panel",
+    "menu_not_found",
+    "sidebar_row_not_found",
+    "ax_failed",
+    "no_chat_window",
+    "gemini_not_running",
+    "accessibility_not_trusted",
+    "native_ax_unavailable",
+    "native_ax_timeout",
+}
+
+
 def resolve_executor_backend(requested: str = "auto") -> str:
     req = (requested or "auto").strip().lower()
-    if req in ("cua", "agy"):
+    if req in ("native-ax", "cua", "agy"):
         return req
+    if resolve_gemini_allow_bin():
+        return "native-ax"
     if resolve_cua_bin():
         return "cua"
     return "agy"
+
+
+def _run_gemini_allow_json(args: list[str], timeout_s: float = 25.0) -> tuple[int, dict[str, Any], str]:
+    bin_path = resolve_gemini_allow_bin()
+    if not bin_path:
+        return 1, {"ok": False, "code": "native_ax_unavailable", "error": "gemini-allow binary not found"}, "gemini-allow not found"
+    try:
+        proc = subprocess.run(
+            [bin_path] + args,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        return 124, {"ok": False, "code": "native_ax_timeout", "error": f"gemini-allow {' '.join(args[:2])} timed out"}, "timeout"
+    except Exception as exc:
+        return 1, {"ok": False, "code": "native_ax_unavailable", "error": str(exc)}, str(exc)
+    parsed = _parse_json_dict(proc.stdout) or {}
+    err = str(parsed.get("error") or proc.stderr or "").strip()
+    return proc.returncode, parsed, err
+
+
+def native_ax_dispatch_executor(
+    job: dict[str, Any],
+    prompt_path: Path,
+    opts: Options,
+) -> tuple[int, str]:
+    _ = opts
+    args = [
+        "--ax-dispatch",
+        "--dir",
+        str(job["dir"]),
+        "--title",
+        str(job["title"]),
+        "--prompt-file",
+        str(prompt_path),
+    ]
+    if not job.get("needs_home", True):
+        args.append("--no-home")
+    for ed in job.get("extra_dirs") or []:
+        if str(ed).strip():
+            args.extend(["--extra-dir", str(ed)])
+    rc, data, err = _run_gemini_allow_json(args, timeout_s=35.0)
+    status = str(data.get("status") or "")
+    if rc == 0 and status == "dispatched":
+        return 0, json.dumps(
+            {
+                "status": "dispatched",
+                "conversation_id": str(data.get("conversation_id") or ""),
+                "title": str(data.get("title") or job["title"]),
+                "backend": "native-ax",
+            },
+            ensure_ascii=False,
+        )
+    if status == "quota_exhausted" or data.get("code") == "quota_exhausted":
+        return 1, json.dumps(
+            {"status": "quota_exhausted", "code": "quota_exhausted", "detail": err or "quota exhausted"},
+            ensure_ascii=False,
+        )
+    if status == "deferred_user_draft" or data.get("code") == "deferred_user_draft":
+        return 1, json.dumps(
+            {"status": "deferred_user_draft", "code": "deferred_user_draft", "detail": err or "unsent user draft"},
+            ensure_ascii=False,
+        )
+    return 1, json.dumps(
+        {
+            "status": "failed",
+            "code": str(data.get("code") or "ax_failed"),
+            "detail": err or f"native-ax dispatch failed (rc={rc})",
+        },
+        ensure_ascii=False,
+    )
+
+
+def native_ax_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
+    _ = opts
+    conv_id = str(job.get("conversation_id") or "").strip()
+    match_title = str(job.get("match_title") or "").strip()
+    target_title = str(job.get("title") or "").strip()
+    args = ["--ax-rename", "--title", target_title]
+    if conv_id:
+        args.extend(["--conv-id", conv_id])
+    if match_title:
+        args.extend(["--match-title", match_title])
+    if job.get("allow_mgmt_rename"):
+        args.append("--allow-mgmt-rename")
+    rc, data, err = _run_gemini_allow_json(args, timeout_s=20.0)
+    if rc == 0 and data.get("ok"):
+        return 0, json.dumps(
+            {
+                "status": "renamed",
+                "conversation_id": str(data.get("conversation_id") or conv_id),
+                "title": str(data.get("title") or target_title),
+                "backend": "native-ax",
+            },
+            ensure_ascii=False,
+        )
+    return 1, json.dumps(
+        {
+            "status": "failed",
+            "code": str(data.get("code") or "ax_failed"),
+            "detail": err or f"native-ax rename failed (rc={rc})",
+        },
+        ensure_ascii=False,
+    )
+
+
+def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
+    _ = opts
+    conv_id = str(job.get("conversation_id") or "").strip()
+    match_title = str(job.get("match_title") or "").strip()
+    prefixes = [str(p).strip() for p in (job.get("prefixes") or []) if str(p).strip()]
+    allow_untagged = bool(job.get("allow_untagged", False))
+    allow_retire_mgmt = bool(job.get("allow_retire_mgmt", False))
+    max_delete = max(1, int(job.get("max_delete") or 50))
+
+    if not prefixes:
+        if conv_id and _conversation_exists_in_local_db(conv_id) is False:
+            return 0, json.dumps(
+                {
+                    "status": "deleted",
+                    "conversation_id": conv_id,
+                    "title": match_title,
+                    "deleted_count": 0,
+                    "deleted": [],
+                    "idempotent": True,
+                    "detail": f"conversation {conv_id!r} absent from local ChatInfo2.store; idempotently converged",
+                },
+                ensure_ascii=False,
+            )
+        args = ["--ax-delete"]
+        if conv_id:
+            args.extend(["--conv-id", conv_id])
+        if match_title:
+            args.extend(["--match-title", match_title])
+        if allow_untagged:
+            args.append("--allow-untagged")
+        if allow_retire_mgmt:
+            args.append("--allow-retire-mgmt")
+        rc, data, err = _run_gemini_allow_json(args, timeout_s=20.0)
+        if rc == 0 and data.get("ok"):
+            return 0, json.dumps(
+                {
+                    "status": "deleted",
+                    "conversation_id": str(data.get("conversation_id") or conv_id),
+                    "title": str(data.get("title") or match_title),
+                    "deleted_count": int(data.get("deleted_count", 1)),
+                    "deleted": list(data.get("deleted") or []),
+                    "backend": "native-ax",
+                },
+                ensure_ascii=False,
+            )
+        return 1, json.dumps(
+            {
+                "status": "failed",
+                "code": str(data.get("code") or "ax_failed"),
+                "detail": err or f"native-ax delete failed (rc={rc})",
+            },
+            ensure_ascii=False,
+        )
+
+    # Batch prefix delete using --list-sidebar + per-row --ax-delete
+    rc_ls, ls_data, ls_err = _run_gemini_allow_json(["--list-sidebar"], timeout_s=15.0)
+    if rc_ls != 0 or not ls_data.get("ok"):
+        return 1, json.dumps(
+            {"status": "failed", "code": str(ls_data.get("code") or "ax_failed"), "detail": ls_err or "list-sidebar failed"},
+            ensure_ascii=False,
+        )
+    raw_rows = ls_data.get("rows") or []
+    if not raw_rows:
+        return 1, json.dumps({"status": "failed", "code": "ax_failed", "detail": "empty_sidebar_read"}, ensure_ascii=False)
+
+    root = queue_root()
+    batch_started_at = time.monotonic()
+    deleted: list[dict[str, str]] = []
+    skipped_protected = 0
+    for row in raw_rows:
+        if len(deleted) >= max_delete:
+            break
+        if deleted:
+            yield_reason = _should_yield_delete_batch(root, opts, batch_started_at)
+            if yield_reason:
+                return 0, json.dumps(
+                    {
+                        "status": "yielded",
+                        "deleted_count": len(deleted),
+                        "deleted": deleted,
+                        "detail": yield_reason,
+                    },
+                    ensure_ascii=False,
+                )
+        cid = str(row.get("conversation_id") or "").strip()
+        raw_lbl = str(row.get("raw_label") or row.get("title") or "").strip()
+        clean = _clean_sidebar_label(raw_lbl)
+        if not cid or not any(clean.startswith(p) for p in prefixes):
+            continue
+        ok_safe, _ = _check_row_delete_safety({"identifier": f"sidebar.conversation.{cid}", "label": raw_lbl})
+        if not ok_safe:
+            skipped_protected += 1
+            continue
+        rc_d, d_data, _ = _run_gemini_allow_json(["--ax-delete", "--conv-id", cid], timeout_s=15.0)
+        if rc_d == 0 and d_data.get("ok"):
+            deleted.append({"conversation_id": cid, "title": clean})
+    return 0, json.dumps(
+        {
+            "status": "deleted",
+            "deleted_count": len(deleted),
+            "deleted": deleted,
+            "skipped_protected": skipped_protected,
+            "backend": "native-ax",
+        },
+        ensure_ascii=False,
+    )
 
 
 def _agy_base_cmd(prompt: str, effort: str, timeout_s: int, model: str) -> list[str]:
@@ -5943,6 +6171,8 @@ def dispatch_executor(
     workspace_ctx: Optional[dict[str, Any]] = None,
 ) -> tuple[int, str]:
     backend = resolve_executor_backend(opts.backend)
+    if backend == "native-ax":
+        return native_ax_dispatch_executor(job, prompt_path, opts)
     if backend == "cua":
         return cua_direct_executor(job, prompt_path, opts, workspace_ctx)
     return agy_executor(job, prompt_path, opts, workspace_ctx)
@@ -7142,7 +7372,20 @@ def run_rename_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
             if opts.executor is not None:
                 rc, out = opts.executor(job, prompt_file(root, jid), opts)
             else:
-                rc, out = cua_rename_executor(job, opts)
+                backend = resolve_executor_backend(opts.backend)
+                if backend == "native-ax":
+                    rc, out = native_ax_rename_executor(job, opts)
+                    parsed_rn = parse_executor_output(out) or {}
+                    if (
+                        (opts.backend or "auto").strip().lower() == "auto"
+                        and rc != 0
+                        and parsed_rn.get("code") in NATIVE_AX_FALLBACK_CODES
+                        and resolve_cua_bin()
+                    ):
+                        log(f"QUEUE rename-fallback {jid} native-ax -> cua (code={parsed_rn.get('code')})")
+                        rc, out = cua_rename_executor(job, opts)
+                else:
+                    rc, out = cua_rename_executor(job, opts)
         except Exception as exc:
             rc, out = 1, f"rename executor exception: {exc}"
         elapsed = round(time.time() - started, 1)
@@ -8106,7 +8349,20 @@ def run_delete_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
         if opts.executor is not None:
             rc, out = opts.executor(job, prompt_file(root, jid), opts)
         else:
-            rc, out = cua_delete_executor(job, opts)
+            backend = resolve_executor_backend(opts.backend)
+            if backend == "native-ax":
+                rc, out = native_ax_delete_executor(job, opts)
+                parsed_del = parse_executor_output(out) or {}
+                if (
+                    (opts.backend or "auto").strip().lower() == "auto"
+                    and rc != 0
+                    and parsed_del.get("code") in NATIVE_AX_FALLBACK_CODES
+                    and resolve_cua_bin()
+                ):
+                    log(f"QUEUE delete-fallback {jid} native-ax -> cua (code={parsed_del.get('code')})")
+                    rc, out = cua_delete_executor(job, opts)
+            else:
+                rc, out = cua_delete_executor(job, opts)
     except Exception as exc:
         rc, out = 1, f"delete executor exception: {exc}"
     elapsed = round(time.time() - started, 1)
@@ -8220,35 +8476,60 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
                 return {"id": jid, "outcome": "quota"}
             begun = True
         started = time.time()
-        with offscreen_gemini_workspace(jid, enabled=opts.use_agent_display) as workspace_ctx:
-            captured_wctx = dict(workspace_ctx)
-            if workspace_ctx.get("has_user_draft"):
+        ran_native = False
+        backend_chosen = resolve_executor_backend(opts.backend) if opts.executor is None else ""
+        if opts.executor is None and backend_chosen == "native-ax":
+            try:
+                rc, out = dispatch_executor(job, pfile, opts, None)
+            except Exception as exc:
+                rc, out = 1, json.dumps({"status": "failed", "code": "ax_failed", "detail": f"native-ax exception: {exc}"})
+            nat_res = parse_executor_output(out) or {}
+            if nat_res.get("status") == "deferred_user_draft":
                 deferred_for_draft = True
-                rc, out = 0, ""
+                ran_native = True
+            elif (
+                (opts.backend or "auto").strip().lower() == "auto"
+                and rc != 0
+                and nat_res.get("status") != "quota_exhausted"
+                and nat_res.get("code") in NATIVE_AX_FALLBACK_CODES
+                and resolve_cua_bin()
+            ):
+                log(f"QUEUE dispatch-fallback {jid} native-ax -> cua (code={nat_res.get('code')})")
             else:
-                try:
-                    if opts.executor is not None:
-                        rc, out = opts.executor(job, pfile, opts)
-                    else:
-                        rc, out = dispatch_executor(job, pfile, opts, workspace_ctx)
-                except Exception as exc:  # never leave the job stuck in running/
-                    rc, out = 1, f"executor exception: {exc}"
-                    _trace_step("executor_exception", error=str(exc))
-                # Capture UI screenshot BEFORE workspace finally closes/restores window if dispatch failed
-                pre_res = parse_executor_output(out)
-                if (pre_res or {}).get("status") not in ("dispatched", "quota_exhausted"):
-                    pre_err = extract_executor_error(out)
-                    pre_detail = str((pre_res or {}).get("detail") or (f"rc={rc}: {pre_err}" if pre_err else f"rc={rc}"))[:300]
-                    if not QUOTA_BANNER_RE.search(pre_detail):
-                        record_failure_bundle(
-                            job,
-                            event="attempt_failed",
-                            reason=pre_detail,
-                            phase=read_phase(root, jid),
-                            elapsed=round(time.time() - started, 1),
-                            workspace_ctx=captured_wctx,
-                            capture_screenshots=(opts.executor is None),
-                        )
+                ran_native = True
+
+        if not ran_native:
+            with offscreen_gemini_workspace(jid, enabled=opts.use_agent_display) as workspace_ctx:
+                captured_wctx = dict(workspace_ctx)
+                if workspace_ctx.get("has_user_draft"):
+                    deferred_for_draft = True
+                    rc, out = 0, ""
+                else:
+                    try:
+                        if opts.executor is not None:
+                            rc, out = opts.executor(job, pfile, opts)
+                        elif backend_chosen == "native-ax":
+                            rc, out = cua_direct_executor(job, pfile, opts, workspace_ctx)
+                        else:
+                            rc, out = dispatch_executor(job, pfile, opts, workspace_ctx)
+                    except Exception as exc:  # never leave the job stuck in running/
+                        rc, out = 1, f"executor exception: {exc}"
+                        _trace_step("executor_exception", error=str(exc))
+                    # Capture UI screenshot BEFORE workspace finally closes/restores window if dispatch failed
+                    pre_res = parse_executor_output(out)
+                    if (pre_res or {}).get("status") not in ("dispatched", "quota_exhausted"):
+                        pre_err = extract_executor_error(out)
+                        pre_detail = str((pre_res or {}).get("detail") or (f"rc={rc}: {pre_err}" if pre_err else f"rc={rc}"))[:300]
+                        if not QUOTA_BANNER_RE.search(pre_detail):
+                            record_failure_bundle(
+                                job,
+                                event="attempt_failed",
+                                reason=pre_detail,
+                                phase=read_phase(root, jid),
+                                elapsed=round(time.time() - started, 1),
+                                workspace_ctx=captured_wctx,
+                                capture_screenshots=(opts.executor is None),
+                            )
         elapsed = round(time.time() - started, 1)
     finally:
         if begun and guard is not None:
@@ -8491,8 +8772,20 @@ def cmd_drain(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
 
 def cmd_selftest_agy(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    """Verify cua-driver v0.73.7+ daemon permissions (and agy MCP when backend=agy), without touching Gemini UI."""
+    """Verify native-ax (gemini-allow), cua-driver daemon, or headless agy MCP readiness."""
     backend = resolve_executor_backend(getattr(args, "backend", "auto"))
+    if backend == "native-ax":
+        rc_a, data_a, err_a = _run_gemini_allow_json(["--authorized-folders"], timeout_s=5.0)
+        rc_s, data_s, err_s = _run_gemini_allow_json(["--list-sidebar"], timeout_s=8.0)
+        ok = bool(rc_a == 0 and data_a.get("ok") and rc_s == 0 and data_s.get("ok"))
+        return (0 if ok else 1), {
+            "ok": ok,
+            "action": "selftest-agy",
+            "backend": "native-ax",
+            "authorized_folders_count": len(data_a.get("authorized_folders") or []),
+            "sidebar_rows_count": int(data_s.get("count") or 0),
+            "error": err_a or err_s,
+        }
     if backend == "cua":
         ok_p, pdata, err_p = cua_call("check_permissions", {}, timeout_s=10.0)
         ok = bool(ok_p and pdata.get("accessibility") is True)
@@ -8796,11 +9089,11 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--exec-timeout", type=int, default=DEFAULT_EXEC_TIMEOUT_SEC)
     d.add_argument("--effort", default="low", choices=["low", "medium", "high", "xhigh", "max"])
     d.add_argument("--model", default=DEFAULT_AGY_MODEL)
-    d.add_argument("--backend", default=DEFAULT_BACKEND, choices=["auto", "cua", "agy"])
+    d.add_argument("--backend", default=DEFAULT_BACKEND, choices=["auto", "native-ax", "cua", "agy"])
 
-    st = sub.add_parser("selftest-agy", help="Check cua-driver daemon (or headless agy + MCP) readiness.")
+    st = sub.add_parser("selftest-agy", help="Check native-ax (gemini-allow), cua-driver daemon, or headless agy readiness.")
     st.add_argument("--model", default=DEFAULT_AGY_MODEL)
-    st.add_argument("--backend", default=DEFAULT_BACKEND, choices=["auto", "cua", "agy"])
+    st.add_argument("--backend", default=DEFAULT_BACKEND, choices=["auto", "native-ax", "cua", "agy"])
 
     fl = sub.add_parser("failures", help="List recent structured failure telemetry bundles & step traces.")
     fl.add_argument("--limit", type=int, default=10, help="Max failure reports to return (default 10).")
@@ -8812,7 +9105,7 @@ def build_parser() -> argparse.ArgumentParser:
     il.add_argument("--max-open", type=int, default=DEFAULT_MAX_OPEN)
     il.add_argument("--min-idle", type=float, default=DEFAULT_MIN_IDLE_SEC)
     il.add_argument("--model", default=DEFAULT_AGY_MODEL)
-    il.add_argument("--backend", default=DEFAULT_BACKEND, choices=["auto", "cua", "agy"])
+    il.add_argument("--backend", default=DEFAULT_BACKEND, choices=["auto", "native-ax", "cua", "agy"])
     sub.add_parser("uninstall-launchd", help="Remove the LaunchAgent.")
     sub.add_parser("resume-limit", help="Manually clear quota limit pause state and allow queue drain to resume.")
     rm = sub.add_parser("resolve-mount", help="Check whether --dir is covered by Gemini.app authorized folders.")
