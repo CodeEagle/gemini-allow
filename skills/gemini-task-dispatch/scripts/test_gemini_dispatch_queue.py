@@ -2406,6 +2406,84 @@ class ParseTests(unittest.TestCase):
                 cur_del = next(d for d in del_jobs if "W26" in d["match_title"])
                 self.assertEqual(cur_del["depends_on"], [res26["rename_job_id"]])
 
+    def test_resolve_mount_and_cmd_add_mount_check_and_parser_help(self) -> None:
+        parser = q.build_parser()
+        # Verify help formatting on all subcommands does not raise ValueError (Python 3.14 % escaping)
+        _ = parser.format_help()
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_home = base / "home"
+            work = base / "work"
+            work_sub = work / "sub"
+            repo = work_sub / "repo"
+            work2 = base / "work2" / "repo"
+            fake_home.mkdir(parents=True)
+            repo.mkdir(parents=True)
+            work2.mkdir(parents=True)
+            state_dir = base / "state"
+            auth_json = json.dumps({
+                "ok": True,
+                "active_user_alias": "user2",
+                "authorized_folders": [str(fake_home), str(work), str(work_sub)],
+            })
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_DISPATCH_AUTHORIZED_FOLDERS_JSON": auth_json,
+                },
+            ), mock.patch.object(q.Path, "home", return_value=fake_home):
+                rc_rm1, out_rm1 = q.cmd_resolve_mount(parser.parse_args(["resolve-mount", "--dir", str(repo)]))
+                self.assertEqual(rc_rm1, 0)
+                self.assertTrue(out_rm1["mounted"])
+                self.assertEqual(out_rm1["mount_dir"], q.norm_dir(str(work_sub)))
+                self.assertEqual(out_rm1["active_user_alias"], "user2")
+
+                rc_rm2, out_rm2 = q.cmd_resolve_mount(parser.parse_args(["resolve-mount", "--dir", str(work2)]))
+                self.assertEqual(rc_rm2, 0)
+                self.assertFalse(out_rm2["mounted"])
+                self.assertEqual(out_rm2["mount_dir"], "")
+
+                # Uncovered dir warns (rc=0) by default, rejects (rc=2) with --require-authorized
+                rc_warn, out_warn = q.cmd_add(add_args(title="[进行中][Demo]未授权目录警告", dir=str(work2), prompt="test"))
+                self.assertEqual(rc_warn, 0, out_warn)
+                self.assertTrue(out_warn["mount_check"]["checked"])
+                self.assertIn(q.norm_dir(str(work2)), out_warn["mount_check"]["uncovered_dirs"])
+
+                ns_req = parser.parse_args([
+                    "add", "--title", "[进行中][Demo]未授权目录拦截",
+                    "--dir", str(work2), "--prompt", "test", "--require-authorized",
+                ])
+                rc_req, out_req = q.cmd_add(ns_req)
+                self.assertEqual(rc_req, 2)
+                self.assertIn("not under Gemini authorized folders", out_req["error"])
+
+                ns_ok = parser.parse_args([
+                    "add", "--title", "[进行中][Demo]已授权目录放行",
+                    "--dir", str(repo), "--prompt", "test", "--require-authorized",
+                ])
+                rc_ok, out_ok = q.cmd_add(ns_ok)
+                self.assertEqual(rc_ok, 0, out_ok)
+                self.assertEqual(out_ok["mount_check"]["uncovered_dirs"], [])
+
+    def test_scroll_sidebar_native_ax_fallback_when_cua_fails(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, capture_output=True, text=True, timeout=2.0):
+            calls.append(list(cmd))
+            if cmd[1:] == ["--sidebar-scroll", "read"]:
+                return mock.Mock(returncode=0, stdout='{"ok":true,"mode":"read","pos":0.2}')
+            return mock.Mock(returncode=0, stdout='{"ok":true,"mode":"set","pos":0.5}')
+
+        with mock.patch.object(q, "cua_call", return_value=(False, {"effect": "refused"}, "err")), \
+             mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+             mock.patch.object(q.subprocess, "run", side_effect=fake_run):
+            ok = q._scroll_sidebar_cua(777, 101, "s-native", direction="down", amount=10, sb_els=[])
+        self.assertTrue(ok)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1:], ["--sidebar-scroll", "read"])
+        self.assertEqual(calls[1][1], "--sidebar-scroll")
+
 
 class CuaDaemonAutowakeTests(unittest.TestCase):
     def setUp(self) -> None:

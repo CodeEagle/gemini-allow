@@ -18,22 +18,28 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
       gemini-allow relay <on|off|toggle|status>
       gemini-allow quota <ignore|on|enforce|off|toggle|status>
       gemini-allow restart-gemini
+      gemini-allow authorized-folders
+      gemini-allow resolve-mount <dir>
 
     Options:
-      --pause-relay       Pause Relay auto-continue without stopping normal allow clicks (creates ~/.gemini-allow.NORELAY).
-      --resume-relay      Resume Relay auto-continue (removes ~/.gemini-allow.NORELAY and ~/tasks/endless_relay/PAUSE).
-      --toggle-relay      Toggle Relay auto-continue hot switch and print the new status.
-      --relay-status      Print current Relay auto-continue status (ON / PAUSED / DISABLED).
-      --ignore-quota      Ignore quota exhaustion and keep auto-clicking Allow / continuing (Hydrogen accounts).
-      --enforce-quota     Enforce normal quota pause behavior (default).
+      --pause-relay         Pause Relay auto-continue without stopping normal allow clicks (creates ~/.gemini-allow.NORELAY).
+      --resume-relay        Resume Relay auto-continue (removes ~/.gemini-allow.NORELAY and ~/tasks/endless_relay/PAUSE).
+      --toggle-relay        Toggle Relay auto-continue hot switch and print the new status.
+      --relay-status        Print current Relay auto-continue status (ON / PAUSED / DISABLED).
+      --ignore-quota        Ignore quota exhaustion and keep auto-clicking Allow / continuing (Hydrogen accounts).
+      --enforce-quota       Enforce normal quota pause behavior (default).
       --toggle-ignore-quota Toggle ignore-quota hot switch and print the new status.
-      --quota-status      Print current ignore-quota status (IGNORE_QUOTA / ENFORCE_QUOTA).
-      --restart-gemini    Gracefully quit and relaunch Gemini.app, then exit.
-      --probe             Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
-      --probe-chat <id>   Switch to sidebar conversation <id>, inspect latest rows and exit.
-      --selftest-quota    Run offline self-tests for the quota limit/recovery detector and exit.
-      --selftest-events   Run offline self-tests for SQLite watermarks, any-chat reconnect & event dedup.
-      -h, --help          Show this help message.
+      --quota-status        Print current ignore-quota status (IGNORE_QUOTA / ENFORCE_QUOTA).
+      --restart-gemini      Gracefully quit and relaunch Gemini.app, then exit.
+      --authorized-folders  Print active account's authorized connected folders as JSON and exit.
+      --resolve-mount <dir> Check whether <dir> is under an authorized connected folder as JSON and exit.
+      --sidebar-scroll <v>  Read ('read') or set ('0.0'..'1.0') sidebar AXVerticalScrollBar position as JSON and exit.
+      --probe               Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
+      --probe-chat <id>     Switch to sidebar conversation <id>, inspect latest rows and exit.
+      --selftest-quota      Run offline self-tests for the quota limit/recovery detector and exit.
+      --selftest-events     Run offline self-tests for SQLite watermarks, any-chat reconnect & event dedup.
+      --selftest-health     Run offline self-tests for authorized folder resolution, backup-limit card & app health monitor.
+      -h, --help            Show this help message.
 
     Control:
       Pause all:     touch ~/.gemini-allow.STOP
@@ -69,6 +75,12 @@ let isLaunchd = (ProcessInfo.processInfo.environment["XPC_SERVICE_NAME"] != nil)
 let probe = CommandLine.arguments.contains("--probe")
 let probeChatId: String? = {
     if let idx = CommandLine.arguments.firstIndex(of: "--probe-chat"), idx + 1 < CommandLine.arguments.count {
+        return CommandLine.arguments[idx + 1]
+    }
+    return nil
+}()
+let sidebarScrollArg: String? = {
+    if let idx = CommandLine.arguments.firstIndex(of: "--sidebar-scroll"), idx + 1 < CommandLine.arguments.count {
         return CommandLine.arguments[idx + 1]
     }
     return nil
@@ -125,6 +137,14 @@ var remoteRestartNeedleRaw = "重启 Gemini|重启Gemini|重启 gemini|重启gem
 var remoteRestartReplyText = "Gemini 已重启并连接上了"
 var remoteRestartMaxMsgLen = 60
 var remoteRestartCooldownSec = 60
+// 备份上限确认卡片自动放行与 AX 性能退化自愈重启
+var autoDismissBackupLimitEnabled = true
+var autoRestartOnSlowEnabled = true
+var slowScanMedianSec: Double = 12.0
+var slowScanWindow = 5
+var slowTimeoutStreakThreshold = 3
+var autoRestartCooldownSec = 1800
+var autoRestartMaxUptimeSec = 0
 let shortOnlyErrorNeedles: Set<String> = [
     "出了点问题", "发生错误。请重试", "Something went wrong",
     "用时过长", "That took too long", "我无法完成该请求", "暂时无法使用",
@@ -234,6 +254,23 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             case "REMOTE_RESTART_REPLY_TEXT": remoteRestartReplyText = val
             case "REMOTE_RESTART_MAX_MSG_LEN": if let n = Int(val), n >= 0 { remoteRestartMaxMsgLen = n }
             case "REMOTE_RESTART_COOLDOWN_SEC": if let n = Int(val), n > 0 { remoteRestartCooldownSec = n }
+            case "AUTO_DISMISS_BACKUP_LIMIT":
+                switch val.lowercased() {
+                    case "1", "true", "yes", "on": autoDismissBackupLimitEnabled = true
+                    case "0", "false", "no", "off": autoDismissBackupLimitEnabled = false
+                    default: break
+                }
+            case "AUTO_RESTART_ON_SLOW":
+                switch val.lowercased() {
+                    case "1", "true", "yes", "on": autoRestartOnSlowEnabled = true
+                    case "0", "false", "no", "off": autoRestartOnSlowEnabled = false
+                    default: break
+                }
+            case "SLOW_SCAN_MEDIAN_SEC": if let n = Double(val), n > 0 { slowScanMedianSec = n }
+            case "SLOW_SCAN_WINDOW": if let n = Int(val), n > 0 { slowScanWindow = n }
+            case "SLOW_TIMEOUT_STREAK": if let n = Int(val), n > 0 { slowTimeoutStreakThreshold = n }
+            case "AUTO_RESTART_COOLDOWN_SEC": if let n = Int(val), n >= 0 { autoRestartCooldownSec = n }
+            case "AUTO_RESTART_MAX_UPTIME_SEC": if let n = Int(val), n >= 0 { autoRestartMaxUptimeSec = n }
             default: break
         }
     }
@@ -721,6 +758,205 @@ struct WindowScan {
     var latestUserIdent: String = ""
 }
 
+// ---- 多账号与已授权文件夹静默解析（account_config protobuf + plist Security-Scoped Bookmarks） ----
+
+func canonicalizeMountPath(_ raw: String) -> String {
+    let expanded = (raw as NSString).expandingTildeInPath
+    guard !expanded.isEmpty else { return "" }
+    let url = URL(fileURLWithPath: expanded).standardizedFileURL
+    let resolved = url.resolvingSymlinksInPath().path
+    if resolved.count > 1 && resolved.hasSuffix("/") {
+        return String(resolved.dropLast())
+    }
+    return resolved
+}
+
+func isMountPath(_ targetCanonical: String, under rootCanonical: String) -> Bool {
+    guard !targetCanonical.isEmpty, !rootCanonical.isEmpty else { return false }
+    if targetCanonical == rootCanonical { return true }
+    let prefix = rootCanonical == "/" ? "/" : rootCanonical + "/"
+    return targetCanonical.hasPrefix(prefix)
+}
+
+func readProtobufVarint(_ bytes: [UInt8], offset: inout Int) -> UInt64? {
+    var result: UInt64 = 0
+    var shift: UInt64 = 0
+    while offset < bytes.count {
+        let byte = bytes[offset]
+        offset += 1
+        if shift == 63 && byte > 1 {
+            return nil
+        }
+        result |= UInt64(byte & 0x7F) << shift
+        if (byte & 0x80) == 0 {
+            return result
+        }
+        shift += 7
+        if shift > 63 {
+            return nil
+        }
+    }
+    return nil
+}
+
+/// 解析 Gemini.app `account_config`（protobuf `argo.auth.AccountManagerConfig`）中的 field 4 (`active_user_alias`)。
+func parseActiveUserAliasFromAccountConfigData(_ data: Data) -> String? {
+    let bytes = [UInt8](data)
+    var offset = 0
+    var activeAlias: String? = nil
+
+    while offset < bytes.count {
+        guard let tag = readProtobufVarint(bytes, offset: &offset) else { return nil }
+        let fieldNumber = tag >> 3
+        let wireType = tag & 0x7
+        guard fieldNumber > 0 else { return nil }
+
+        switch wireType {
+        case 0:
+            guard readProtobufVarint(bytes, offset: &offset) != nil else { return nil }
+        case 1:
+            guard bytes.count - offset >= 8 else { return nil }
+            offset += 8
+        case 2:
+            guard let lenU64 = readProtobufVarint(bytes, offset: &offset),
+                  lenU64 <= UInt64(bytes.count - offset) else { return nil }
+            let len = Int(lenU64)
+            let start = offset
+            offset += len
+            if fieldNumber == 4 {
+                if len == 0 {
+                    activeAlias = nil
+                } else {
+                    guard let raw = String(bytes: bytes[start..<offset], encoding: .utf8) else { return nil }
+                    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty,
+                          trimmed == raw,
+                          trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x21 && $0.value <= 0x7E }) else {
+                        return nil
+                    }
+                    activeAlias = trimmed
+                }
+            }
+        case 5:
+            guard bytes.count - offset >= 4 else { return nil }
+            offset += 4
+        default:
+            return nil
+        }
+    }
+    return activeAlias
+}
+
+func resolveActiveUserAlias(
+    accountConfigPathOverride: String? = nil,
+    envAliasOverride: String? = nil
+) -> String? {
+    let env = ProcessInfo.processInfo.environment
+    if let raw = (envAliasOverride ?? env["GEMINI_ALLOW_USER_ALIAS"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !raw.isEmpty {
+        return raw
+    }
+    let cfgPath: String? = {
+        if let ov = accountConfigPathOverride {
+            let t = ov.trimmingCharacters(in: .whitespacesAndNewlines)
+            return t.isEmpty ? nil : canonicalizeMountPath(t)
+        }
+        if let customCfg = env["GEMINI_ALLOW_ACCOUNT_CONFIG"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customCfg.isEmpty {
+            return canonicalizeMountPath(customCfg)
+        }
+        if let customPlist = env["GEMINI_ALLOW_PLIST"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !customPlist.isEmpty {
+            return nil
+        }
+        return home + "/Library/Application Support/com.google.GeminiMacOS/account_config"
+    }()
+    guard let p = cfgPath,
+          let data = try? Data(contentsOf: URL(fileURLWithPath: p)),
+          let alias = parseActiveUserAliasFromAccountConfigData(data) else {
+        return nil
+    }
+    return alias
+}
+
+func geminiPreferencesPlistPath(override: String? = nil) -> String {
+    if let ov = override?.trimmingCharacters(in: .whitespacesAndNewlines), !ov.isEmpty {
+        return canonicalizeMountPath(ov)
+    }
+    if let envP = ProcessInfo.processInfo.environment["GEMINI_ALLOW_PLIST"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !envP.isEmpty {
+        return canonicalizeMountPath(envP)
+    }
+    return home + "/Library/Preferences/com.google.GeminiMacOS.plist"
+}
+
+func readAuthorizedConnectedFolders(
+    plistPathOverride: String? = nil,
+    activeUserAlias: String? = resolveActiveUserAlias()
+) -> [String] {
+    let pPath = geminiPreferencesPlistPath(override: plistPathOverride)
+    guard let dict = NSDictionary(contentsOfFile: pPath) else { return [] }
+    let suffix = "_connected_folders_bookmarks"
+    var bookmarkDicts: [[String: Data]] = []
+
+    if let alias = activeUserAlias, !alias.isEmpty {
+        if let bms = dict[alias + suffix] as? [String: Data] {
+            bookmarkDicts.append(bms)
+        }
+    } else {
+        let keys = (dict.allKeys as? [String] ?? []).sorted()
+        for key in keys {
+            let isBmKey = (key.count > suffix.count && key.hasSuffix(suffix)) || key == "connected_folders_bookmarks"
+            guard isBmKey, let bms = dict[key] as? [String: Data] else { continue }
+            bookmarkDicts.append(bms)
+        }
+    }
+
+    var paths: Set<String> = []
+    for bms in bookmarkDicts {
+        for (_, data) in bms {
+            var isStale = false
+            if let url = try? URL(
+                resolvingBookmarkData: data,
+                options: [.withoutUI, .withoutMounting],
+                relativeTo: nil,
+                bookmarkDataIsStale: &isStale
+            ), !isStale {
+                let p = canonicalizeMountPath(url.path)
+                if !p.isEmpty && p != "/" { paths.insert(p) }
+            } else if let vals = URL.resourceValues(forKeys: [.pathKey], fromBookmarkData: data),
+                      let rawPath = vals.path, !rawPath.isEmpty {
+                let p = canonicalizeMountPath(rawPath)
+                if !p.isEmpty && p != "/" && FileManager.default.fileExists(atPath: p) {
+                    paths.insert(p)
+                }
+            }
+        }
+    }
+    if plistPathOverride != nil || ProcessInfo.processInfo.environment["GEMINI_ALLOW_PLIST"] != nil,
+       let testArr = dict["test_connected_folders"] as? [String] {
+        for raw in testArr {
+            let p = canonicalizeMountPath(raw)
+            if !p.isEmpty && p != "/" { paths.insert(p) }
+        }
+    }
+    return paths.sorted()
+}
+
+func findBestAuthorizedMount(targetPath: String, authorizedRoots: [String]) -> String? {
+    let targetCanon = canonicalizeMountPath(targetPath)
+    guard !targetCanon.isEmpty else { return nil }
+    var best: String? = nil
+    for raw in authorizedRoots {
+        let r = canonicalizeMountPath(raw)
+        guard isMountPath(targetCanon, under: r) else { continue }
+        if best == nil || r.count > best!.count {
+            best = r
+        }
+    }
+    return best
+}
+
 struct ConversationWatermark: Equatable {
     let chatUuid: String
     let robinId: String
@@ -814,6 +1050,12 @@ final class ChatStoreMetaObserver {
 
     private func discoverStorePaths() -> [String] {
         let fm = FileManager.default
+        if let alias = resolveActiveUserAlias() {
+            let preferred = geminiCacheBase + "/" + alias + "/ChatInfo2.store"
+            if fm.fileExists(atPath: preferred) {
+                return [preferred]
+            }
+        }
         guard let entries = try? fm.contentsOfDirectory(atPath: geminiCacheBase) else { return [] }
         var bestPath: String?
         var bestMtime: Date = .distantPast
@@ -2217,6 +2459,171 @@ func isStopButtonPresent(in window: AXUIElement, maxNodes: Int = 180, timeBudget
     } != nil
 }
 
+// ---- 备份上限阻断卡片识别与放行 ----
+
+func textIndicatesBackupLimit(_ text: String) -> Bool {
+    if text.isEmpty { return false }
+    let lower = text.lowercased()
+    if lower.contains("backup can’t be completed")
+        || lower.contains("backup can't be completed")
+        || lower.contains("backup limit")
+        || lower.contains("failed backups")
+        || lower.contains("continue without a backup") {
+        return true
+    }
+    return text.contains("无法完成备份")
+        || text.contains("备份上限")
+        || text.contains("备份失败")
+        || text.contains("不备份继续")
+}
+
+func isBackupLimitContinueButton(role: String, ident: String, title: String, desc: String) -> Bool {
+    guard role == "AXButton" else { return false }
+    let label = title.isEmpty ? desc : title
+    let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    if denyWords.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
+        return false
+    }
+    if ident == "tab_stop_继续" || ident == "tab_stop_Continue" {
+        return true
+    }
+    return trimmed == "继续"
+        || trimmed == "Continue"
+        || trimmed.hasPrefix("继续，")
+        || trimmed.hasPrefix("继续,")
+        || trimmed.hasPrefix("Continue,")
+        || trimmed.hasPrefix("Continue，")
+}
+
+func findBackupLimitContinueButton(in window: AXUIElement, maxNodes: Int = 220, timeBudgetSec: TimeInterval = 0.4) -> AXUIElement? {
+    let deadline = Date().addingTimeInterval(timeBudgetSec)
+    var visited = 0
+    var timeouts = 0
+
+    func groupHasBackupSignal(_ group: AXUIElement) -> Bool {
+        if textIndicatesBackupLimit(str(group, "AXDescription")) { return true }
+        var localNodes = 0
+        func checkSignal(_ el: AXUIElement, _ d: Int) -> Bool {
+            if d > 3 || localNodes >= 35 || visited >= maxNodes || timeouts >= 3 || Date() >= deadline { return false }
+            visited += 1
+            localNodes += 1
+            let (role, ident, err) = copyRoleAndId(el)
+            if err == .cannotComplete { timeouts += 1; return false }
+            if err != .success { return false }
+            timeouts = 0
+            if role == "AXLink" && ident == "gemini://settings/tasks" { return true }
+            if role == "AXHeading" || role == "AXStaticText" {
+                let desc = str(el, "AXDescription")
+                let val = copyStaticText(el)
+                if textIndicatesBackupLimit(desc) || textIndicatesBackupLimit(val) { return true }
+                return false
+            }
+            if leafRoles.contains(role) { return false }
+            guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return false }
+            for k in kids.prefix(16) {
+                if checkSignal(k, d + 1) { return true }
+            }
+            return false
+        }
+        return checkSignal(group, 0)
+    }
+
+    func findContinueInGroup(_ el: AXUIElement, _ d: Int) -> AXUIElement? {
+        if d > 4 || visited >= maxNodes || timeouts >= 3 || Date() >= deadline { return nil }
+        visited += 1
+        let (role, ident, err) = copyRoleAndId(el)
+        if err == .cannotComplete { timeouts += 1; return nil }
+        if err != .success { return nil }
+        timeouts = 0
+        if role == "AXButton" {
+            let (t, desc) = copyTitleAndDesc(el)
+            if isBackupLimitContinueButton(role: role, ident: ident, title: t, desc: desc) && isElementEnabled(el) {
+                return el
+            }
+            return nil
+        }
+        if leafRoles.contains(role) { return nil }
+        guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return nil }
+        for k in kids.prefix(16) {
+            if let hit = findContinueInGroup(k, d + 1) { return hit }
+        }
+        return nil
+    }
+
+    func walk(_ el: AXUIElement, _ depth: Int) -> AXUIElement? {
+        if depth > 14 || visited >= maxNodes || timeouts >= 3 || Date() >= deadline { return nil }
+        visited += 1
+        let (role, _, err) = copyRoleAndId(el)
+        if err == .cannotComplete { timeouts += 1; return nil }
+        if err != .success { return nil }
+        timeouts = 0
+        if (depth > 0 && role == "AXApplication") || leafRoles.contains(role) { return nil }
+        if role == "AXGroup" && groupHasBackupSignal(el) {
+            if let btn = findContinueInGroup(el, 0) {
+                return btn
+            }
+        }
+        guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return nil }
+        for k in kids.prefix(35) {
+            if let hit = walk(k, depth + 1) { return hit }
+        }
+        return nil
+    }
+
+    return walk(window, 0)
+}
+
+// ---- 原生 AXVerticalScrollBar 侧边栏精确滚动 ----
+
+func findSidebarVerticalScrollBar(in window: AXUIElement, maxDepth: Int = 14) -> AXUIElement? {
+    func findScrollAreaWithOutline(_ el: AXUIElement, _ d: Int) -> AXUIElement? {
+        if d > maxDepth { return nil }
+        let (role, _, err) = copyRoleAndId(el)
+        if err != .success || (d > 0 && role == "AXApplication") || leafRoles.contains(role) { return nil }
+        if role == "AXScrollArea" {
+            func hasOutline(_ sub: AXUIElement, _ sd: Int) -> Bool {
+                if sd > 4 { return false }
+                let sr = str(sub, "AXRole")
+                if sr == "AXOutline" { return true }
+                if leafRoles.contains(sr) { return false }
+                guard let sk = attr(sub, "AXChildren") as? [AXUIElement] else { return false }
+                return sk.prefix(12).contains { hasOutline($0, sd + 1) }
+            }
+            if hasOutline(el, 0) { return el }
+        }
+        guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return nil }
+        for k in kids.prefix(24) {
+            if let hit = findScrollAreaWithOutline(k, d + 1) { return hit }
+        }
+        return nil
+    }
+
+    guard let area = findScrollAreaWithOutline(window, 0) else { return nil }
+    if let obj = attr(area, "AXVerticalScrollBar"),
+       CFGetTypeID(obj) == AXUIElementGetTypeID() {
+        return (obj as! AXUIElement)
+    }
+    guard let kids = attr(area, "AXChildren") as? [AXUIElement] else { return nil }
+    for k in kids.prefix(12) {
+        if str(k, "AXRole") == "AXScrollBar" && str(k, "AXOrientation") == "AXVerticalOrientation" {
+            return k
+        }
+    }
+    return nil
+}
+
+func readSidebarScrollPos(in window: AXUIElement) -> Double? {
+    guard let sb = findSidebarVerticalScrollBar(in: window),
+          let num = attr(sb, "AXValue") as? NSNumber else { return nil }
+    return num.doubleValue
+}
+
+func setSidebarScrollPos(in window: AXUIElement, value: Double) -> Bool {
+    guard let sb = findSidebarVerticalScrollBar(in: window) else { return false }
+    let clamped = min(1.0, max(0.0, value))
+    return AXUIElementSetAttributeValue(sb, "AXValue" as CFString, NSNumber(value: clamped) as CFTypeRef) == .success
+}
+
 // 防重复点击：同一按钮 1 秒内只点一次。
 var lastPress: [String: Date] = [:]
 // 带旗会话上次尝试状态（时间和连续未命中次数，避免用量限额等无按钮会话频繁空跳）。
@@ -2923,8 +3330,91 @@ func waitForRunningDispatchQueue(maxWaitSec: Double = 8.0) {
     }
 }
 
+final class AppHealthMonitor {
+    private let enabled: Bool
+    private let slowMedianSec: Double
+    private let windowSize: Int
+    private let timeoutStreakThreshold: Int
+    private let cooldownSec: TimeInterval
+    private let maxUptimeSec: TimeInterval
+
+    private var scanDurations: [Double] = []
+    private(set) var consecutiveTimeouts: Int = 0
+    private(set) var lastRestartAt: Date = .distantPast
+
+    init(
+        enabled: Bool = autoRestartOnSlowEnabled,
+        slowMedianSec: Double = slowScanMedianSec,
+        windowSize: Int = slowScanWindow,
+        timeoutStreakThreshold: Int = slowTimeoutStreakThreshold,
+        cooldownSec: TimeInterval = TimeInterval(autoRestartCooldownSec),
+        maxUptimeSec: TimeInterval = TimeInterval(autoRestartMaxUptimeSec)
+    ) {
+        self.enabled = enabled
+        self.slowMedianSec = max(1.0, slowMedianSec)
+        self.windowSize = max(1, windowSize)
+        self.timeoutStreakThreshold = max(1, timeoutStreakThreshold)
+        self.cooldownSec = max(0.0, cooldownSec)
+        self.maxUptimeSec = max(0.0, maxUptimeSec)
+    }
+
+    func recordScan(durationSec: Double, timedOut: Bool) {
+        if timedOut {
+            consecutiveTimeouts += 1
+        } else {
+            consecutiveTimeouts = 0
+        }
+        scanDurations.append(max(0.0, durationSec))
+        if scanDurations.count > windowSize {
+            scanDurations.removeFirst(scanDurations.count - windowSize)
+        }
+    }
+
+    var currentMedianSec: Double {
+        guard !scanDurations.isEmpty else { return 0.0 }
+        let sorted = scanDurations.sorted()
+        let mid = sorted.count / 2
+        if sorted.count % 2 == 0 {
+            return (sorted[mid - 1] + sorted[mid]) / 2.0
+        }
+        return sorted[mid]
+    }
+
+    func evaluateRestart(
+        now: Date = Date(),
+        appUptimeSec: Double? = nil,
+        hasActiveWork: Bool,
+        dispatchBusy: Bool
+    ) -> (shouldRestart: Bool, reason: String) {
+        guard enabled else { return (false, "") }
+        if dispatchBusy { return (false, "") }
+        if lastRestartAt != .distantPast && now.timeIntervalSince(lastRestartAt) < cooldownSec {
+            return (false, "")
+        }
+        if consecutiveTimeouts >= timeoutStreakThreshold {
+            return (true, "consecutive_timeouts=\(consecutiveTimeouts)")
+        }
+        if !hasActiveWork && scanDurations.count >= windowSize {
+            let med = currentMedianSec
+            if med > slowMedianSec {
+                return (true, String(format: "slow_scan_median=%.2fs>%.1fs", med, slowMedianSec))
+            }
+        }
+        if maxUptimeSec > 0, !hasActiveWork, let up = appUptimeSec, up >= maxUptimeSec {
+            return (true, String(format: "max_uptime=%.0fs>=%.0fs", up, maxUptimeSec))
+        }
+        return (false, "")
+    }
+
+    func markRestarted(at now: Date = Date()) {
+        lastRestartAt = now
+        consecutiveTimeouts = 0
+        scanDurations.removeAll()
+    }
+}
+
 @discardableResult
-func restartGeminiApplication(reason: String) -> Bool {
+func restartGeminiApplication(reason: String, backgroundLaunch: Bool = false) -> Bool {
     waitForRunningDispatchQueue(maxWaitSec: 8.0)
     let running = targetApps()
     for app in running {
@@ -2962,14 +3452,15 @@ func restartGeminiApplication(reason: String) -> Bool {
         }
     }
 
-    var launched = runOpen(["-b", "com.google.GeminiMacOS"])
+    let openFlags = backgroundLaunch ? ["-g", "-j"] : []
+    var launched = runOpen(openFlags + ["-b", "com.google.GeminiMacOS"])
     if !launched {
-        launched = runOpen(["-a", "/Applications/Gemini.app"])
+        launched = runOpen(openFlags + ["-a", "/Applications/Gemini.app"])
     }
     if launched {
-        log("RESTART_GEMINI[执行完成] reason=\(reason) -> relaunched")
+        log("RESTART_GEMINI[执行完成] reason=\(reason) bg=\(backgroundLaunch ? 1 : 0) -> relaunched")
     } else {
-        log("RESTART_GEMINI[执行失败] reason=\(reason) -> launch failed")
+        log("RESTART_GEMINI[执行失败] reason=\(reason) bg=\(backgroundLaunch ? 1 : 0) -> launch failed")
     }
     return launched
 }
@@ -3505,6 +3996,139 @@ func handleQuotaToggleCLI() {
     exit(0)
 }
 
+func runHealthAndMountSelfTest() -> Bool {
+    var failures: [String] = []
+    var checks = 0
+    func check(_ cond: Bool, _ msg: String) {
+        checks += 1
+        if !cond { failures.append(msg) }
+    }
+
+    // 1. Protobuf account_config 解析
+    let validAliasBytes: [UInt8] = [0x08, 0x01, 0x22, 0x05] + Array("user2".utf8)
+    check(parseActiveUserAliasFromAccountConfigData(Data(validAliasBytes)) == "user2", "H1 解析 field 4 user2")
+    let emptyAliasBytes: [UInt8] = [0x08, 0x01, 0x22, 0x00]
+    check(parseActiveUserAliasFromAccountConfigData(Data(emptyAliasBytes)) == nil, "H2 空 field 4 返回 nil")
+    let truncatedBytes: [UInt8] = [0x22, 0x05, 0x75]
+    check(parseActiveUserAliasFromAccountConfigData(Data(truncatedBytes)) == nil, "H3 截断 protobuf 返回 nil")
+    let badUtf8Bytes: [UInt8] = [0x22, 0x02, 0xFF, 0xFE]
+    check(parseActiveUserAliasFromAccountConfigData(Data(badUtf8Bytes)) == nil, "H4 非法 UTF-8 返回 nil")
+
+    // 2. plist 已授权目录与最长前缀边界匹配
+    let fm = FileManager.default
+    let tmpDir = "/tmp/gemini-allow-selftest-health-\(getpid())"
+    let workDir = tmpDir + "/work"
+    let workSubDir = workDir + "/sub"
+    let workSubRepo = workSubDir + "/repo"
+    let work2Repo = tmpDir + "/work2/repo"
+    try? fm.removeItem(atPath: tmpDir)
+    try? fm.createDirectory(atPath: workSubRepo, withIntermediateDirectories: true)
+    try? fm.createDirectory(atPath: work2Repo, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: tmpDir) }
+
+    let plistFile = tmpDir + "/test.plist"
+    let plistDict: NSDictionary = ["test_connected_folders": [workDir, workSubDir]]
+    check(plistDict.write(toFile: plistFile, atomically: true), "H5 写入测试 plist")
+    let roots = readAuthorizedConnectedFolders(plistPathOverride: plistFile, activeUserAlias: nil)
+    check(roots.count == 2, "H6 读取 2 个 test_connected_folders")
+    check(findBestAuthorizedMount(targetPath: workSubRepo, authorizedRoots: roots) == canonicalizeMountPath(workSubDir), "H7 最长前缀匹配子目录")
+    check(findBestAuthorizedMount(targetPath: work2Repo, authorizedRoots: [workDir]) == nil, "H8 严格路径边界拒绝 /work2 匹配 /work")
+
+    // 3. 备份上限阻断卡片识别
+    check(textIndicatesBackupLimit("此任务无法完成备份"), "H9 中文备份上限文本识别")
+    check(textIndicatesBackupLimit("Backup can’t be completed"), "H10 英文备份上限文本识别")
+    check(!textIndicatesBackupLimit("普通对话文本"), "H11 非备份文本不误报")
+    check(isBackupLimitContinueButton(role: "AXButton", ident: "tab_stop_继续", title: "继续", desc: ""), "H12 中文继续按钮匹配")
+    check(isBackupLimitContinueButton(role: "AXButton", ident: "", title: "Continue, keyboard shortcut Command Return", desc: ""), "H13 英文继续按钮匹配")
+    check(!isBackupLimitContinueButton(role: "AXButton", ident: "", title: "取消", desc: ""), "H14 拒绝词按钮拦截")
+    check(!isBackupLimitContinueButton(role: "AXStaticText", ident: "", title: "继续", desc: ""), "H15 非 AXButton 拦截")
+
+    // 4. AppHealthMonitor 延迟退化与冷却状态机
+    let mon = AppHealthMonitor(
+        enabled: true,
+        slowMedianSec: 10.0,
+        windowSize: 5,
+        timeoutStreakThreshold: 3,
+        cooldownSec: 600,
+        maxUptimeSec: 3600
+    )
+    for d in [11.0, 12.0, 15.0, 9.0, 14.0] {
+        mon.recordScan(durationSec: d, timedOut: false)
+    }
+    let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    check(!mon.evaluateRestart(now: t0, appUptimeSec: 100, hasActiveWork: true, dispatchBusy: false).shouldRestart, "H16 活跃会话期间不因慢扫描重启")
+    check(!mon.evaluateRestart(now: t0, appUptimeSec: 100, hasActiveWork: false, dispatchBusy: true).shouldRestart, "H17 派发队列忙碌时不重启")
+    let rSlow = mon.evaluateRestart(now: t0, appUptimeSec: 100, hasActiveWork: false, dispatchBusy: false)
+    check(rSlow.shouldRestart && rSlow.reason.contains("slow_scan_median"), "H18 空闲且中位数超阈值触发重启")
+
+    mon.markRestarted(at: t0)
+    for _ in 0..<3 { mon.recordScan(durationSec: 2.0, timedOut: true) }
+    check(!mon.evaluateRestart(now: t0.addingTimeInterval(10), appUptimeSec: 10, hasActiveWork: true, dispatchBusy: false).shouldRestart, "H19 冷却期内禁止重复重启")
+    check(!mon.evaluateRestart(now: t0.addingTimeInterval(601), appUptimeSec: 601, hasActiveWork: true, dispatchBusy: true).shouldRestart, "H20 连续超时但派发忙碌时礼让")
+    let rTout = mon.evaluateRestart(now: t0.addingTimeInterval(601), appUptimeSec: 601, hasActiveWork: true, dispatchBusy: false)
+    check(rTout.shouldRestart && rTout.reason.contains("consecutive_timeouts=3"), "H21 冷却外连续 3 次超时触发重启")
+
+    let monUptime = AppHealthMonitor(enabled: true, slowMedianSec: 12.0, windowSize: 5, timeoutStreakThreshold: 3, cooldownSec: 600, maxUptimeSec: 3600)
+    let rUp = monUptime.evaluateRestart(now: t0, appUptimeSec: 3700, hasActiveWork: false, dispatchBusy: false)
+    check(rUp.shouldRestart && rUp.reason.contains("max_uptime="), "H22 预防性最大运行时长触发重启")
+
+    if failures.isEmpty {
+        print("selftest-health: \(checks) checks PASSED")
+        return true
+    }
+    for f in failures { print("selftest-health FAIL: \(f)") }
+    print("selftest-health: \(failures.count)/\(checks) FAILED")
+    return false
+}
+
+if CommandLine.arguments.contains("--selftest-health") {
+    exit(runHealthAndMountSelfTest() ? 0 : 1)
+}
+
+func emitJSONAndExit(_ obj: [String: Any], code: Int32 = 0) -> Never {
+    if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+       let s = String(data: data, encoding: .utf8) {
+        print(s)
+    } else {
+        print("{\"ok\":false,\"error\":\"json_encode_failed\"}")
+    }
+    fflush(stdout)
+    exit(code)
+}
+
+func handleMountQueryCLI() {
+    let cliArgs = Array(CommandLine.arguments.dropFirst())
+    guard let first = cliArgs.first else { return }
+    if first == "--authorized-folders" || first == "authorized-folders" {
+        let alias = resolveActiveUserAlias()
+        let folders = readAuthorizedConnectedFolders(activeUserAlias: alias)
+        emitJSONAndExit([
+            "ok": true,
+            "active_user_alias": alias ?? "",
+            "plist_path": geminiPreferencesPlistPath(),
+            "authorized_folders": folders,
+        ])
+    }
+    if first == "--resolve-mount" || first == "resolve-mount" {
+        guard cliArgs.count >= 2 else {
+            emitJSONAndExit(["ok": false, "error": "missing directory argument"], code: 2)
+        }
+        let targetRaw = cliArgs[1]
+        let targetCanon = canonicalizeMountPath(targetRaw)
+        let alias = resolveActiveUserAlias()
+        let folders = readAuthorizedConnectedFolders(activeUserAlias: alias)
+        let mountDir = findBestAuthorizedMount(targetPath: targetCanon, authorizedRoots: folders)
+        emitJSONAndExit([
+            "ok": true,
+            "target": targetCanon,
+            "active_user_alias": alias ?? "",
+            "mounted": mountDir != nil,
+            "mount_dir": mountDir ?? "",
+            "authorized_folders": folders,
+        ])
+    }
+}
+handleMountQueryCLI()
 func handleAutoToggleCLI() {
     let args = Array(CommandLine.arguments.dropFirst())
     enum AutoAction { case pause, resume, toggle, status }
@@ -3668,6 +4292,9 @@ rotateLogIfNeeded()
 // macOS 启动/登录瞬间 TCC 可能尚未就绪，AXIsProcessTrusted() 一旦在同进程返回 false 会被缓存。
 // 因此首次遇到 false 时不弹窗、等待 15s 后重启进程重检；二次仍 false 才弹一次系统授权提示。
 if !AXIsProcessTrusted() {
+    if sidebarScrollArg != nil {
+        emitJSONAndExit(["ok": false, "error": "accessibility_not_trusted"], code: 1)
+    }
     if probe || probeChatId != nil {
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         log("WAIT 辅助功能未授权，无法执行 --probe；请在系统设置 > 隐私与安全性 > 辅助功能中勾选")
@@ -3918,6 +4545,34 @@ if robinEventsEnabled || remoteReconnectEnabled || remoteRestartEnabled || autoC
 }
 if robinEventsEnabled || limitResumeEnabled {
     _ = diagTailer.poll(metaObserver: metaObserver)
+}
+
+if let scrollMode = sidebarScrollArg {
+    let apps = targetApps()
+    guard !apps.isEmpty else {
+        emitJSONAndExit(["ok": false, "error": "gemini_not_running"], code: 1)
+    }
+    for app in apps {
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.5)
+        guard let wins = attr(ax, "AXWindows") as? [AXUIElement] else { continue }
+        for w in wins where !isSettingsWindowTitle(str(w, "AXTitle")) {
+            if scrollMode == "read" {
+                if let pos = readSidebarScrollPos(in: w) {
+                    emitJSONAndExit(["ok": true, "mode": "read", "pos": pos])
+                }
+            } else if let targetVal = Double(scrollMode) {
+                let clamped = min(1.0, max(0.0, targetVal))
+                if setSidebarScrollPos(in: w, value: clamped) {
+                    let posAfter = readSidebarScrollPos(in: w) ?? clamped
+                    emitJSONAndExit(["ok": true, "mode": "set", "pos": posAfter])
+                }
+            } else {
+                emitJSONAndExit(["ok": false, "error": "invalid_scroll_value:\(scrollMode)"], code: 2)
+            }
+        }
+    }
+    emitJSONAndExit(["ok": false, "error": "sidebar_scrollbar_not_found"], code: 1)
 }
 
 if let targetChatId = probeChatId {
@@ -4186,6 +4841,8 @@ var autoPaused = false
 var scanTimeSum: TimeInterval = 0
 var scanNodesSum = 0
 var scanCount = 0
+var lastBackupDismissByPid: [Int32: Date] = [:]
+let appHealthMonitor = AppHealthMonitor()
 
 while true {
     if shouldYieldToDispatchOrStop() {
@@ -4317,6 +4974,7 @@ while true {
             guard let wins = winsVal as? [AXUIElement] else { continue }
             let chatWins = wins.filter { isRealGeminiChatWindow($0) }
             let hasDedicatedSecondaryWin = dedicatedWorkerWindowEnabled && chatWins.count >= 2
+            var didHealthRestart = false
             for (chatWinIdx, w) in chatWins.enumerated() {
                 if shouldYieldToDispatchOrStop() {
                     writePausedAck()
@@ -4378,9 +5036,11 @@ while true {
                     }
                 }
 
-                scanTimeSum += Date().timeIntervalSince(tScan0)
+                let scanElapsed = Date().timeIntervalSince(tScan0)
+                scanTimeSum += scanElapsed
                 scanNodesSum += scan.visited
                 scanCount += 1
+                appHealthMonitor.recordScan(durationSec: scanElapsed, timedOut: scan.timedOut)
 
                 let now = Date()
                 if !isPrimaryProtectedWin && (scan.usedVisibleRows || !scan.inProgressConvIds.isEmpty) {
@@ -4451,6 +5111,35 @@ while true {
                         autoTagIdleSince.removeValue(forKey: curKey)
                         continue
                     }
+                }
+
+                // 1.1) 备份上限阻断卡片自动放行（仅点击包含备份上限或 settings/tasks 特征的卡片内「继续」按钮）。
+                if autoDismissBackupLimitEnabled, !shouldYieldToDispatchOrStop(),
+                   (lastBackupDismissByPid[pid].map { now.timeIntervalSince($0) >= 10.0 } ?? true),
+                   let backupBtn = findBackupLimitContinueButton(in: w) {
+                    lastBackupDismissByPid[pid] = now
+                    let bErr = AXUIElementPerformAction(backupBtn, "AXPress" as CFString)
+                    log("BACKUP_LIMIT_DISMISS [pid=\(pid)] [\(curKey.prefix(40))] -> \(bErr == .success ? "ok" : "err(\(bErr.rawValue))")")
+                    if bErr == .success {
+                        continue
+                    }
+                }
+
+                // 1.2) 性能退化 / 连续 AX 超时自愈后台重启（仅在无派发任务且冷却期外触发）。
+                let appUptimeSec = app.launchDate.map { now.timeIntervalSince($0) }
+                let hasActiveWork = scan.isStreaming || !scan.inProgressConvIds.isEmpty || hasUserDraft(scan) || !scan.allowButtons.isEmpty || !pendingRemoteReconnectConvIds.isEmpty || remoteRestartState.pendingReply != nil
+                let (shouldHealthRestart, healthReason) = appHealthMonitor.evaluateRestart(
+                    now: now,
+                    appUptimeSec: appUptimeSec,
+                    hasActiveWork: hasActiveWork,
+                    dispatchBusy: isDispatchQueueBusy() || shouldYieldToDispatchOrStop()
+                )
+                if shouldHealthRestart {
+                    log("HEALTH_RESTART [pid=\(pid)] \(healthReason) -> background relaunch")
+                    appHealthMonitor.markRestarted(at: now)
+                    _ = restartGeminiApplication(reason: "health:\(healthReason)", backgroundLaunch: true)
+                    didHealthRestart = true
+                    break
                 }
 
                 // 1.5) 当前会话无允许按钮：优先查对话触发重启 Gemini，再查手机远程重连 [管理] Tab，最后查断连/报错与 [Auto] 标签空闲自动恢复。
@@ -5062,6 +5751,7 @@ while true {
                     lastSweepTime = Date()
                 }
             }
+            if didHealthRestart { break }
         }
     }
     ticks += 1

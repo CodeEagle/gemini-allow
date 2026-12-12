@@ -1,0 +1,335 @@
+#!/usr/bin/env python3
+"""Minimal zero-dependency stdio MCP server for gemini-dispatch-queue & gemini-task-tracker (Python 3.9+)."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+SERVER_INFO = {"name": "gemini-dispatch", "version": "1.0.0"}
+PROTOCOL_VERSION = "2024-11-05"
+
+_STANDARD_PATHS = [
+    "/opt/homebrew/bin",
+    "/opt/homebrew/sbin",
+    "/usr/local/bin",
+    str(Path.home() / ".local" / "bin"),
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+]
+
+
+def _resolve_script_bin(env_var: str, sibling_name: str, cli_name: str) -> Path:
+    override = (os.environ.get(env_var) or "").strip()
+    if override:
+        return Path(override).expanduser()
+    sibling = SCRIPT_DIR / sibling_name
+    if sibling.is_file():
+        return sibling
+    which_hit = shutil.which(cli_name)
+    if which_hit:
+        return Path(which_hit)
+    return Path.home() / ".local" / "bin" / cli_name
+
+
+def _queue_bin() -> Path:
+    return _resolve_script_bin("GEMINI_DISPATCH_QUEUE_BIN", "gemini_dispatch_queue.py", "gemini-dispatch-queue")
+
+
+def _tracker_bin() -> Path:
+    return _resolve_script_bin("GEMINI_TASK_TRACKER_BIN", "gemini_task_tracker.py", "gemini-task-tracker")
+
+
+def _subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    cur = [p for p in env.get("PATH", "").split(":") if p]
+    for p in _STANDARD_PATHS:
+        if p not in cur:
+            cur.append(p)
+    env["PATH"] = ":".join(cur)
+    if not env.get("GEMINI_DISPATCH_STATE_DIR"):
+        local_state = Path.home() / ".local" / "state" / "gemini-dispatch"
+        if local_state.exists():
+            env["GEMINI_DISPATCH_STATE_DIR"] = str(local_state)
+    return env
+
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "dispatch",
+        "description": "向本机 Gemini.app 派发后台任务（入队 FIFO 队列，自动挂载 ~ 与目标目录并遵守四层隔离规则）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dir": {"type": "string", "description": "目标仓库或 worktree 的绝对路径"},
+                "title": {"type": "string", "description": "规范标题，格式必须为 [进行中][项目]<内容>"},
+                "prompt": {"type": "string", "description": "完整自包含任务提示词"},
+                "branch": {"type": "string", "description": "可选 Git 分支名"},
+                "priority": {"type": "integer", "description": "优先级（数值越大越先执行，默认 0）", "default": 0},
+                "urgent": {"type": "boolean", "description": "是否绕过用户空闲门禁立即派发", "default": False},
+                "extra_dirs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选额外挂载目录列表",
+                },
+                "no_home": {"type": "boolean", "description": "显式关闭默认 ~ 主目录挂载（谨慎使用）", "default": False},
+                "require_authorized": {"type": "boolean", "description": "若目录不在 Gemini 已授权目录内则拒绝入队", "default": False},
+            },
+            "required": ["dir", "title", "prompt"],
+        },
+    },
+    {
+        "name": "status",
+        "description": "查看 gemini-dispatch-queue 当前门禁、额度与各状态队列计数（可选附带任务明细）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "include_jobs": {"type": "boolean", "description": "是否附带任务列表", "default": False},
+                "all_jobs": {"type": "boolean", "description": "include_jobs=true 时是否包含 done/failed 历史任务", "default": False},
+            },
+        },
+    },
+    {
+        "name": "patrol",
+        "description": "只读巡检已派发任务的运行状态（支持 --no-ui 零 AX 巡检）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "no_ui": {"type": "boolean", "description": "仅读取 SQLite/诊断日志/Git worktree，不触发 AX UI 扫描", "default": False},
+            },
+        },
+    },
+    {
+        "name": "rename",
+        "description": "纯后台重命名 Gemini.app 侧边栏会话标题，并在终态时可选关闭 tracker 账本。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "新标题，如 [已完成][项目]<内容>"},
+                "conversation_id": {"type": "string", "description": "会话 ID（如 c_...）"},
+                "match_title": {"type": "string", "description": "按既有标题前缀匹配"},
+                "close_tracker": {"type": "boolean", "description": "是否同时关闭 tracker 账本记录", "default": False},
+                "summary": {"type": "string", "description": "可选关闭摘要"},
+                "allow_mgmt_rename": {"type": "boolean", "description": "是否允许在 [管理] 标题之间重命名", "default": False},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "delete",
+        "description": "纯后台安全删除已完结会话（受四层防火墙保护：绝不删 [管理] 或 [进行中]）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {"type": "string", "description": "目标会话 ID（c_...）"},
+                "match_title": {"type": "string", "description": "精确终态标题"},
+                "prefixes": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "按终态前缀批量清理（如 ['[已完成][项目]']）",
+                },
+                "allow_global_prefix": {"type": "boolean", "description": "允许跨项目裸终态前缀（如 [已完成]）", "default": False},
+                "summary": {"type": "string", "description": "可选 tracker 关闭摘要"},
+            },
+        },
+    },
+    {
+        "name": "resolve_mount",
+        "description": "检查目标目录是否已被本机 Gemini.app 活跃账号授权挂载（只读，不碰 UI）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dir": {"type": "string", "description": "需要校验的绝对目录路径"},
+            },
+            "required": ["dir"],
+        },
+    },
+]
+
+
+def _run_json_cmd(cmd: list[str], *, ok_exit_codes: tuple[int, ...] = (0,)) -> dict[str, Any]:
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=_subprocess_env(), timeout=60)
+    except Exception as exc:
+        return {"isError": True, "content": [{"type": "text", "text": f"命令执行失败: {exc}"}]}
+    out_text = (proc.stdout or "").strip()
+    err_text = (proc.stderr or "").strip()
+    if proc.returncode not in ok_exit_codes:
+        msg = out_text or err_text or f"exit {proc.returncode}"
+        return {"isError": True, "content": [{"type": "text", "text": f"执行失败 (exit {proc.returncode}): {msg}"}]}
+    text = out_text or err_text or json.dumps({"ok": True, "returncode": proc.returncode})
+    return {"content": [{"type": "text", "text": text}]}
+
+
+def _call_dispatch(args: dict[str, Any]) -> dict[str, Any]:
+    prompt_b64 = base64.b64encode(str(args["prompt"]).encode("utf-8")).decode("ascii")
+    cmd = [
+        sys.executable,
+        str(_queue_bin()),
+        "add",
+        "--title",
+        str(args["title"]),
+        "--dir",
+        str(args["dir"]),
+        "--prompt-b64",
+        prompt_b64,
+    ]
+    if args.get("branch"):
+        cmd.extend(["--branch", str(args["branch"])])
+    if args.get("priority") is not None:
+        cmd.extend(["--priority", str(int(args["priority"]))])
+    if args.get("urgent"):
+        cmd.append("--urgent")
+    for ed in args.get("extra_dirs") or []:
+        if str(ed).strip():
+            cmd.extend(["--extra-dir", str(ed)])
+    if args.get("no_home"):
+        cmd.append("--no-home")
+    if args.get("require_authorized"):
+        cmd.append("--require-authorized")
+    return _run_json_cmd(cmd)
+
+
+def _call_status(args: dict[str, Any]) -> dict[str, Any]:
+    q_bin = str(_queue_bin())
+    res = _run_json_cmd([sys.executable, q_bin, "status"])
+    if res.get("isError") or not args.get("include_jobs"):
+        return res
+    list_cmd = [sys.executable, q_bin, "list"]
+    if args.get("all_jobs"):
+        list_cmd.append("--all")
+    list_res = _run_json_cmd(list_cmd)
+    if list_res.get("isError"):
+        return list_res
+    try:
+        st_obj = json.loads(res["content"][0]["text"])
+        ls_obj = json.loads(list_res["content"][0]["text"])
+        combined = {"status": st_obj, "list": ls_obj}
+        return {"content": [{"type": "text", "text": json.dumps(combined, ensure_ascii=False, indent=2)}]}
+    except Exception:
+        return res
+
+
+def _call_patrol(args: dict[str, Any]) -> dict[str, Any]:
+    cmd = [sys.executable, str(_tracker_bin()), "patrol"]
+    if args.get("no_ui"):
+        cmd.append("--no-ui")
+    # patrol uses 0 (all_terminal), 10 (still_running), 20 (actionable), 30 (unavailable) as semantic exit codes
+    return _run_json_cmd(cmd, ok_exit_codes=(0, 10, 20, 30))
+
+
+def _call_rename(args: dict[str, Any]) -> dict[str, Any]:
+    cmd = [sys.executable, str(_queue_bin()), "rename", "--title", str(args["title"])]
+    if args.get("conversation_id"):
+        cmd.extend(["--conversation-id", str(args["conversation_id"])])
+    if args.get("match_title"):
+        cmd.extend(["--match-title", str(args["match_title"])])
+    if args.get("close_tracker"):
+        cmd.append("--close-tracker")
+    if args.get("summary"):
+        cmd.extend(["--summary", str(args["summary"])])
+    if args.get("allow_mgmt_rename"):
+        cmd.append("--allow-mgmt-rename")
+    return _run_json_cmd(cmd)
+
+
+def _call_delete(args: dict[str, Any]) -> dict[str, Any]:
+    cmd = [sys.executable, str(_queue_bin()), "delete"]
+    if args.get("conversation_id"):
+        cmd.extend(["--conversation-id", str(args["conversation_id"])])
+    if args.get("match_title"):
+        cmd.extend(["--match-title", str(args["match_title"])])
+    for pref in args.get("prefixes") or []:
+        if str(pref).strip():
+            cmd.extend(["--prefix", str(pref)])
+    if args.get("allow_global_prefix"):
+        cmd.append("--allow-global-prefix")
+    if args.get("summary"):
+        cmd.extend(["--summary", str(args["summary"])])
+    return _run_json_cmd(cmd)
+
+
+def _call_resolve_mount(args: dict[str, Any]) -> dict[str, Any]:
+    cmd = [sys.executable, str(_queue_bin()), "resolve-mount", "--dir", str(args["dir"])]
+    return _run_json_cmd(cmd, ok_exit_codes=(0, 1))
+
+
+def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+
+    if method == "notifications/initialized" or req_id is None:
+        return None
+    if method == "initialize":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": SERVER_INFO,
+            },
+        }
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+    if method == "tools/list":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+    if method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        handlers = {
+            "dispatch": _call_dispatch,
+            "status": _call_status,
+            "patrol": _call_patrol,
+            "rename": _call_rename,
+            "delete": _call_delete,
+            "resolve_mount": _call_resolve_mount,
+        }
+        fn = handlers.get(str(name))
+        if fn is None:
+            return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
+        try:
+            res = fn(args)
+        except KeyError as exc:
+            res = {"isError": True, "content": [{"type": "text", "text": f"缺少必填参数: {exc}"}]}
+        return {"jsonrpc": "2.0", "id": req_id, "result": res}
+
+    return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+
+
+def main() -> int:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            resp: dict[str, Any] = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            continue
+        if not isinstance(req, dict):
+            resp = {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}
+            sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+            continue
+        out = handle_request(req)
+        if out is not None:
+            sys.stdout.write(json.dumps(out, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

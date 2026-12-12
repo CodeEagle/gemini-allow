@@ -164,3 +164,23 @@ REMOTE_RESTART_COOLDOWN_SEC=60
 #   - gemini-allow 不再进入 LIMIT_PAUSE，继续原地点击「允许」、跨会话红旗跳转点「允许」、断连续命与 [Auto] 续命；
 #   - 仅忽略用量限额提示，遇到「需要重新登录」「你已让系统停止回答」等非限额硬停止依然正常拦截。
 IGNORE_QUOTA=0
+
+# === 备份上限卡片自动放行 & AX 性能退化自愈重启 ===
+# 检测到「无法完成备份 / Backup can’t be completed」阻断卡片时自动点击「继续」（1 开启，0 关闭）。
+AUTO_DISMISS_BACKUP_LIMIT=1
+
+# 当近期窗口扫描中位数耗时过慢或连续 AX 超时时自动后台重启 Gemini.app（1 开启，0 关闭）。
+AUTO_RESTART_ON_SLOW=1
+
+# 最近 SLOW_SCAN_WINDOW 次扫描耗时中位数阈值（秒，空闲时触发）。
+SLOW_SCAN_MEDIAN_SEC=12
+SLOW_SCAN_WINDOW=5
+
+# 连续扫描 AX 超时达到此次数时触发重启。
+SLOW_TIMEOUT_STREAK=3
+
+# 自动健康重启全局冷却时间（秒，默认 1800s = 30 分钟）。
+AUTO_RESTART_COOLDOWN_SEC=1800
+
+# 预防性最大运行时长重启阈值（秒，0 表示关闭；例如设 21600 表示 6 小时且完全空闲时预防重启）。
+AUTO_RESTART_MAX_UPTIME_SEC=0

@@ -654,6 +654,96 @@ def resolve_cua_bin() -> Optional[str]:
     return None
 
 
+def resolve_gemini_allow_bin() -> Optional[str]:
+    candidates = [
+        os.environ.get("GEMINI_ALLOW_BIN") or "",
+        shutil.which("gemini-allow") or "",
+        str(_real_user_home() / ".local" / "bin" / "gemini-allow"),
+        str(Path.home() / ".local" / "bin" / "gemini-allow"),
+    ]
+    for cand in candidates:
+        if cand and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def resolve_authorized_folders(timeout_s: float = 1.5) -> Optional[dict[str, Any]]:
+    raw_override = (os.environ.get("GEMINI_DISPATCH_AUTHORIZED_FOLDERS_JSON") or "").strip()
+    if raw_override:
+        try:
+            text = raw_override if raw_override.startswith("{") else Path(raw_override).read_text(encoding="utf-8")
+            parsed = json.loads(text)
+            if isinstance(parsed, dict) and isinstance(parsed.get("authorized_folders"), list):
+                return parsed
+        except Exception:
+            return None
+    if os.environ.get("GEMINI_DISPATCH_MOUNT_CHECK", "1") == "0":
+        return None
+    bin_path = resolve_gemini_allow_bin()
+    if not bin_path:
+        return None
+    try:
+        res = subprocess.run(
+            [bin_path, "--authorized-folders"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+        )
+        if res.returncode == 0:
+            parsed = _parse_json_dict(res.stdout)
+            if parsed and parsed.get("ok") and isinstance(parsed.get("authorized_folders"), list):
+                return parsed
+    except Exception:
+        pass
+    return None
+
+
+def _is_under_root(target_norm: str, root_norm: str) -> bool:
+    if not target_norm or not root_norm:
+        return False
+    if target_norm == root_norm:
+        return True
+    prefix = "/" if root_norm == "/" else root_norm + os.sep
+    return target_norm.startswith(prefix)
+
+
+def check_dirs_mount_coverage(
+    dirs: list[str],
+    auth_info: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    info = auth_info if auth_info is not None else resolve_authorized_folders()
+    if not info:
+        return {
+            "checked": False,
+            "active_user_alias": "",
+            "authorized_folders": [],
+            "covered": {},
+            "uncovered_dirs": [],
+        }
+    roots = [norm_dir(str(r)) for r in (info.get("authorized_folders") or []) if str(r).strip()]
+    covered: dict[str, str] = {}
+    uncovered: list[str] = []
+    for raw_d in dirs:
+        d = norm_dir(raw_d)
+        if not d:
+            continue
+        best = ""
+        for r in roots:
+            if _is_under_root(d, r) and len(r) > len(best):
+                best = r
+        if best:
+            covered[d] = best
+        else:
+            uncovered.append(d)
+    return {
+        "checked": True,
+        "active_user_alias": str(info.get("active_user_alias") or ""),
+        "authorized_folders": roots,
+        "covered": covered,
+        "uncovered_dirs": uncovered,
+    }
+
+
 def _parse_json_dict(text: str) -> Optional[dict[str, Any]]:
     s = (text or "").strip()
     if not s:
@@ -2308,6 +2398,25 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     )
     if preflight_err:
         return 2, {"ok": False, "action": "add", "error": preflight_err}
+    pending_dirs = [directory] + [d for d in merged_extra_dirs if d != directory]
+    if needs_home:
+        home_norm = norm_dir(str(_real_user_home()))
+        if home_norm not in pending_dirs:
+            pending_dirs = [home_norm] + pending_dirs
+    mount_check = check_dirs_mount_coverage(pending_dirs)
+    require_auth = bool(getattr(args, "require_authorized", False)) or (
+        os.environ.get("GEMINI_DISPATCH_REQUIRE_AUTHORIZED", "0") == "1"
+    )
+    if mount_check.get("checked") and mount_check.get("uncovered_dirs"):
+        uncovered = mount_check["uncovered_dirs"]
+        if require_auth:
+            return 2, {
+                "ok": False,
+                "action": "add",
+                "error": f"directories not under Gemini authorized folders: {', '.join(uncovered)}",
+                "mount_check": mount_check,
+            }
+        log(f"QUEUE add mount_check warning: uncovered_dirs={uncovered} alias={mount_check.get('active_user_alias') or '-'}")
     dedupe_key = args.dedupe_key or hashlib.sha1(f"{directory}\0{title}\0{prompt}".encode("utf-8")).hexdigest()[:16]
 
     with queue_lock(root):
@@ -2358,6 +2467,29 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "position": position,
         "attached_dirs": attached_dirs,
         "auto_inferred_extra_dirs": inferred_extra_dirs,
+        "mount_check": mount_check,
+    }
+
+
+def cmd_resolve_mount(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    target = norm_dir(args.dir)
+    cov = check_dirs_mount_coverage([target])
+    if not cov.get("checked"):
+        return 1, {
+            "ok": False,
+            "action": "resolve-mount",
+            "target": target,
+            "error": "gemini-allow --authorized-folders unavailable",
+        }
+    mount_dir = (cov.get("covered") or {}).get(target, "")
+    return 0, {
+        "ok": True,
+        "action": "resolve-mount",
+        "target": target,
+        "active_user_alias": cov.get("active_user_alias", ""),
+        "mounted": bool(mount_dir),
+        "mount_dir": mount_dir,
+        "authorized_folders": cov.get("authorized_folders", []),
     }
 
 
@@ -6062,6 +6194,39 @@ def _pick_sidebar_scroll_anchor(
     return str(rows[idx]["element_token"])
 
 
+def _scroll_sidebar_native_ax(direction: str, amount: int) -> bool:
+    if os.environ.get("GEMINI_DISPATCH_NATIVE_SCROLL", "1") == "0":
+        return False
+    bin_path = resolve_gemini_allow_bin()
+    if not bin_path:
+        return False
+    try:
+        r_res = subprocess.run(
+            [bin_path, "--sidebar-scroll", "read"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        r_data = _parse_json_dict(r_res.stdout) if r_res.returncode == 0 else None
+        if not r_data or not r_data.get("ok") or r_data.get("pos") is None:
+            return False
+        cur_pos = float(r_data["pos"])
+        step = min(0.45, max(0.08, float(amount) * 0.03))
+        new_pos = min(1.0, cur_pos + step) if direction == "down" else max(0.0, cur_pos - step)
+        if abs(new_pos - cur_pos) < 0.005:
+            return False
+        s_res = subprocess.run(
+            [bin_path, "--sidebar-scroll", f"{new_pos:.4f}"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        s_data = _parse_json_dict(s_res.stdout) if s_res.returncode == 0 else None
+        return bool(s_data and s_data.get("ok"))
+    except Exception:
+        return False
+
+
 def _scroll_sidebar_cua(
     pid: int,
     win_id: int,
@@ -6073,6 +6238,9 @@ def _scroll_sidebar_cua(
     win_geom: Optional[dict[str, int]] = None,
     prefer_coords: bool = False,
 ) -> bool:
+    if os.environ.get("GEMINI_DISPATCH_NATIVE_SCROLL", "0") == "1":
+        if _scroll_sidebar_native_ax(direction, amount):
+            return True
     anchor_tok = "" if prefer_coords else _pick_sidebar_scroll_anchor(sb_els, direction=direction, win_geom=win_geom)
     target = {"kind": "window", "pid": pid, "window_id": win_id}
     if anchor_tok:
@@ -6130,7 +6298,9 @@ def _scroll_sidebar_cua(
         {"target": target, "direction": direction, "amount": amount, "session": session},
         timeout_s=8.0,
     )
-    return ok_w
+    if ok_w:
+        return True
+    return _scroll_sidebar_native_ax(direction, amount)
 
 
 def _resolve_sidebar_conv_ids_from_db(conv_id: str) -> list[str]:
@@ -8461,6 +8631,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     a.add_argument("--allow-missing-dir", action="store_true")
     a.add_argument("--allow-mgmt-title", action="store_true", help="Allow [管理] <Title> for management orchestrator handoff (skips task tracker).")
+    a.add_argument("--require-authorized", action="store_true", help="Reject enqueue if target dirs are not under Gemini authorized folders.")
     a.add_argument("--force", action="store_true", help="Skip duplicate detection.")
 
     rn = sub.add_parser("rename", help="Enqueue a pure-background Gemini.app sidebar rename job (exempt from quota/open_cap).")
@@ -8644,6 +8815,8 @@ def build_parser() -> argparse.ArgumentParser:
     il.add_argument("--backend", default=DEFAULT_BACKEND, choices=["auto", "cua", "agy"])
     sub.add_parser("uninstall-launchd", help="Remove the LaunchAgent.")
     sub.add_parser("resume-limit", help="Manually clear quota limit pause state and allow queue drain to resume.")
+    rm = sub.add_parser("resolve-mount", help="Check whether --dir is covered by Gemini.app authorized folders.")
+    rm.add_argument("--dir", required=True, help="Directory path to check.")
     return p
 
 
@@ -8700,6 +8873,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[int, dict[str, Any]]]] 
     "install-launchd": cmd_install_launchd,
     "uninstall-launchd": cmd_uninstall_launchd,
     "resume-limit": cmd_resume_limit,
+    "resolve-mount": cmd_resolve_mount,
 }
 
 

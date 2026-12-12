@@ -56,6 +56,9 @@ cp "$SRC_SKILL_DIR/references/gemini-ui-map.md" "$NEW_SKILL_DIR/references/gemin
 cp "$SRC_SKILL_DIR/scripts/gemini_dispatch_queue.py" "$NEW_SKILL_DIR/scripts/gemini_dispatch_queue.py"
 cp "$SRC_SKILL_DIR/scripts/gemini_dispatch_guard.py" "$NEW_SKILL_DIR/scripts/gemini_dispatch_guard.py"
 cp "$SRC_SKILL_DIR/scripts/gemini_task_tracker.py" "$NEW_SKILL_DIR/scripts/gemini_task_tracker.py"
+if [ -f "$SRC_SKILL_DIR/scripts/gemini_dispatch_mcp.py" ]; then
+  cp "$SRC_SKILL_DIR/scripts/gemini_dispatch_mcp.py" "$NEW_SKILL_DIR/scripts/gemini_dispatch_mcp.py"
+fi
 chmod +x "$NEW_SKILL_DIR/scripts/"*.py
 
 # 让 guard 和 tracker 自动优先识别 ~/.local/state/gemini-dispatch
@@ -89,6 +92,9 @@ if [ -f "$NEW_SKILL_DIR/scripts/gemini_dispatch_guard.py" ]; then
 fi
 if [ -f "$NEW_SKILL_DIR/scripts/gemini_task_tracker.py" ]; then
   ln -sfn "$NEW_SKILL_DIR/scripts/gemini_task_tracker.py" "$LOCAL_BIN/gemini-task-tracker"
+fi
+if [ -f "$NEW_SKILL_DIR/scripts/gemini_dispatch_mcp.py" ]; then
+  ln -sfn "$NEW_SKILL_DIR/scripts/gemini_dispatch_mcp.py" "$LOCAL_BIN/gemini-dispatch-mcp"
 fi
 
 echo "==> [4/6] 校验 cua-driver 固定版本 (>= $REQUIRED_CUA_VERSION) 与权限"

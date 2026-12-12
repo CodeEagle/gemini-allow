@@ -1,0 +1,48 @@
+name: macOS CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  verify:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile gemini-allow.swift (0 warnings check)
+        run: |
+          xcrun swiftc -O -swift-version 5 -warnings-as-errors -lsqlite3 \
+            -o /tmp/gemini-allow-ci sources/gemini-allow.swift
+
+      - name: Run Swift offline self-tests & CLI smoke
+        run: |
+          /tmp/gemini-allow-ci --help
+          /tmp/gemini-allow-ci --selftest-quota
+          /tmp/gemini-allow-ci --selftest-events
+          /tmp/gemini-allow-ci --selftest-health
+          /tmp/gemini-allow-ci --authorized-folders
+          /tmp/gemini-allow-ci --resolve-mount "$PWD"
+          rm -f /tmp/gemini-allow-ci
+
+      - name: Shell syntax checks
+        run: |
+          bash -n scripts/*.sh swiftbar/*.sh
+
+      - name: Run Python unit tests (default python3)
+        run: |
+          python3 -m unittest discover -s skills/gemini-task-dispatch/scripts -p 'test_*.py' -v
+          python3 -m unittest discover -s skills/ios-crash-bridge/tests -p 'test_*.py' -v
+
+      - name: Live MCP stdio handshake (macOS system /usr/bin/python3)
+        run: |
+          /usr/bin/python3 skills/gemini-task-dispatch/scripts/gemini_dispatch_mcp.py <<'EOF' | grep -q '"gemini-dispatch"'
+          {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+          {"jsonrpc":"2.0","method":"notifications/initialized"}
+          {"jsonrpc":"2.0","id":2,"method":"tools/list"}
+          EOF
+          /usr/bin/python3 -m unittest discover -s skills/gemini-task-dispatch/scripts -p 'test_gemini_dispatch_mcp.py' -v

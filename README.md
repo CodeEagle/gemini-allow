@@ -30,6 +30,9 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 - 🩺 **iOS 真机崩溃与 Jetsam 沙盒外桥接 (`ios-crash-bridge`)**：通过宿主机 LaunchAgent (`local.ios-crash-bridge`) 监听 `/tmp/ios-crash-bridge/requests/`，支持 `pymobiledevice3` / `idevicecrashreport -k` / `xcrun devicectl` / `CrashReporter/MobileDevice` 多后端增量拉取，同时解析 `bug_type 309` Crash 与 `bug_type 298` Jetsam 内存强杀，并经 `dwarfdump --uuid` 严格校验后调用 `xcrun atos` 输出 LLM 友好的 `/tmp/ios-crash-bridge/latest/summary.md`。
 - 🎬 **跨端无缝动态资产与实况壁纸管线 (`ambient-asset-loop`)**：内置 Google Flow 单首帧只读回环喂图桥接（`flow_upload_bridge.py` + `flow_dom_injector.js`）、FFmpeg 帧精确静音无缝循环与 `3x2` 六宫格质检门禁（`make-seamless-loop`：支持 `9:16` `720x1280` / `16:9` `1280x720` `<= 2.0 MB` 移动游戏轻量 MP4、`<= 1.8 MB` VP9 WebM、App Preview 与 4K Lo-Fi 流）及 macOS 原生 Swift Live Photo 导出器（`make-live-photo`：`.heic MakerApple[17]` + `.mov still-image-time`），随附四大产品线 22 景成对锁镜提示词清单。
 - 🔐 **Seatbelt 沙盒 Git 远程同步工作流 (`sandbox-git-workflow`)**：针对 Gemini Desktop macOS Seatbelt 沙盒拦截 `~/.gitconfig`、`osxkeychain (-50)` 与 `~/.ssh/config` 的限制，沉淀 `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1` 全局配置隔离与 `ssh.github.com:443` 按组织显式密钥路由规范，确保沙盒内 `fetch` / `pull` / `merge` / `rebase` / `commit` / `push` 可靠执行。
+- 📂 **静默多账号授权目录解析与入队预检**：通过读取 `account_config`（protobuf field 4）与 `com.google.GeminiMacOS.plist` Security-Scoped Bookmarks，零 UI 探测当前活跃账号已挂载目录（`gemini-allow --authorized-folders` / `--resolve-mount <dir>`），并在 `gemini-dispatch-queue add` 阶段提前预警或按需拦截未授权目录（`--require-authorized`）。
+- 🛡️ **备份上限卡片自动放行 & 性能退化自愈重启**：自动识别「无法完成备份 / Backup can’t be completed」阻断卡片并点击「继续」（`AUTO_DISMISS_BACKUP_LIMIT=1`）；新增 `AppHealthMonitor` 监控窗口扫描中位数延迟与连续 AX 超时，空闲且异常变慢时礼让队列后后台静默重启恢复（`AUTO_RESTART_ON_SLOW=1`）；支持原生 `AXVerticalScrollBar` 精确侧边栏滚动（`--sidebar-scroll`）。
+- 🔌 **零依赖 Stdio MCP 服务与一键多宿主接入**：内置纯标准库 `gemini_dispatch_mcp.py`（Python 3.9+，提供 `dispatch` / `status` / `patrol` / `rename` / `delete` / `resolve_mount`），配合 `scripts/setup-agent.sh` 一键接入 Antigravity、Codex、Claude Code 与 Cursor，以及 `scripts/doctor.sh` 全链路体检与 macOS CI 校验。
 - ⚙️ **外部配置解耦**：匹配规则、会话重试间隔、心跳频率与远程重连策略均保存在 `~/.gemini-allow.conf`，热修改免重编译。
 
 ---
@@ -47,10 +50,12 @@ gemini-allow/
 │   └── local.ios-crash-bridge.plist.template # ios-crash-bridge WatchPaths 守护模板
 ├── scripts/
 │   ├── build.sh                          # 编译并签名 Swift 源码
+│   ├── doctor.sh                         # 一键全链路体检（签名/TCC/队列/MCP）
 │   ├── install.sh                        # 一键安装 gemini-allow + dispatch + crash-bridge + ambient-loop
 │   ├── install-dispatch.sh               # 独立安装/迁移 dispatch（校验 cua-driver >= 0.73.7）
 │   ├── install-crash-bridge.sh           # 独立安装并启动 iOS 真机崩溃日志桥接守护
 │   ├── install-ambient-loop.sh           # 独立同步 ambient-asset-loop 资源与 CLI 软链
+│   ├── setup-agent.sh                    # 一键接入 Antigravity/Codex/Claude/Cursor MCP
 │   ├── setup-cert.sh                     # 本地持久化自签名证书初始化
 │   └── uninstall.sh                      # 一键卸载清理
 ├── skills/
@@ -59,10 +64,13 @@ gemini-allow/
 │   │   ├── assets/batch_manifest.json
 │   │   ├── references/project_ambient_cookbook.md
 │   │   └── scripts/
-│   ├── gemini-task-dispatch/             # Gemini Desktop + agy 双宿主纯后台派发套件
+│   ├── gemini-task-dispatch/             # Gemini Desktop + agy + MCP 纯后台派发套件
 │   │   ├── SKILL.md
 │   │   ├── references/gemini-ui-map.md
-│   │   └── scripts/gemini_dispatch_queue.py
+│   │   └── scripts/
+│   │       ├── gemini_dispatch_queue.py
+│   │       ├── gemini_dispatch_mcp.py    # 零依赖 Stdio MCP Server
+│   │       └── gemini_task_tracker.py
 │   ├── ios-crash-bridge/                 # iOS 真机崩溃与 Jetsam 沙盒外桥接工具
 │   │   ├── SKILL.md
 │   │   ├── AGENT_USAGE.md
@@ -70,6 +78,7 @@ gemini-allow/
 │   │   └── tests/test_ios_crash_bridge.py
 │   └── sandbox-git-workflow/             # Gemini Desktop Seatbelt 沙盒 Git 远程同步技能
 │       └── SKILL.md
+├── .github/workflows/ci.yml              # macOS CI（Swift 0 警告编译 + 自测 + 单测）
 ├── sources/
 │   └── gemini-allow.swift                # 核心守护进程源码
 └── swiftbar/
@@ -152,6 +161,13 @@ cd gemini-allow
 - **重启 Gemini 客户端**（CLI / SwiftBar 一键重启）：
   ```bash
   gemini-allow --restart-gemini   # 或: gemini-allow restart-gemini
+  ```
+- **授权目录静默探测 & 全链路体检 & 多宿主 MCP 接入**：
+  ```bash
+  gemini-allow --authorized-folders        # 输出活跃账号已授权挂载目录 JSON
+  gemini-allow --resolve-mount ~/Develop   # 校验目录是否在已授权树内
+  bash scripts/doctor.sh                   # 一键环境、签名、TCC、LaunchAgent 与 MCP 握手体检
+  bash scripts/setup-agent.sh --agent all  # 一键接入 Antigravity / Codex / Claude Code / Cursor
   ```
 - **重启服务**：
   ```bash

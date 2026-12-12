@@ -32,6 +32,7 @@ rm -f "$HOME/Library/Logs/gemini-allow.stdout.log" \
 rm -f "$HOME/.local/bin/gemini-dispatch-queue" \
     "$HOME/.local/bin/gemini-dispatch-guard" \
     "$HOME/.local/bin/gemini-task-tracker" \
+    "$HOME/.local/bin/gemini-dispatch-mcp" \
     "$HOME/.local/bin/ios-crash-bridge" \
     "$HOME/.local/bin/make-seamless-loop" \
     "$HOME/.local/bin/make-live-photo"
