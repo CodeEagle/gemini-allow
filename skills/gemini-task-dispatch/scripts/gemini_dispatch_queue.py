@@ -1404,7 +1404,7 @@ def _read_elements(
     session: str,
     query: str = "",
     max_elements: int = 400,
-    timeout_ms: int = 9000,
+    timeout_ms: int = 15000,
     since: str = "",
     max_depth: Optional[int] = 13,
 ) -> tuple[bool, list[dict[str, Any]], str]:
@@ -1480,10 +1480,9 @@ def _read_elements(
     return True, els, md
 
 
-def _composer_query(*extra: str) -> str:
-    """Strict composer/toolbar AX query (paired with max_depth=12/13 so WebView/Notebook subtrees never starve composer buttons)."""
-    parts = [
-        "sidebar.conversation.",
+def _composer_query(*extra: str, include_sidebar: bool = True) -> str:
+    """Strict composer/toolbar AX query (paired with max_depth=13 & 15s ceiling so WebView streaming never truncates composer buttons)."""
+    parts = (["sidebar.conversation."] if include_sidebar else []) + [
         "chat_input_text_field",
         "chat-input-mode-assign",
         "Folders",
@@ -3978,11 +3977,11 @@ def _attach_one_folder_cua(
     pre_els: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[bool, str]:
     basename = Path(folder_path).name
-    comp_q = _composer_query(basename)
+    comp_q = _composer_query(basename, include_sidebar=False)
     if pre_els:
         ok, els, md = True, list(pre_els), ""
     else:
-        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=900, timeout_ms=9000, max_depth=13)
+        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=900, timeout_ms=15000, max_depth=13)
     if not ok:
         return False, f"cannot read composer before folder attach: {md}"
 
@@ -3996,8 +3995,8 @@ def _attach_one_folder_cua(
 
     folder_btn, is_exact = _find_folder_menu_button(els)
     if folder_btn is None and pre_els:
-        # pre_els may have been truncated; re-read composer directly with a generous 9s timeout
-        ok_f, els_f, md_f = _read_elements(pid, win_id, session, query=comp_q, max_elements=900, timeout_ms=9000, max_depth=13)
+        # pre_els may have been truncated; re-read composer directly with a generous 15s timeout
+        ok_f, els_f, md_f = _read_elements(pid, win_id, session, query=comp_q, max_elements=900, timeout_ms=15000, max_depth=13)
         if ok_f and els_f:
             if _folder_chip_attached(els_f, folder_path):
                 return True, ""
@@ -4006,7 +4005,7 @@ def _attach_one_folder_cua(
 
     if folder_btn is None:
         # Unfiltered fallback read in case the attached folder chip label was excluded by comp_q
-        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=9000, max_depth=13)
+        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=15000, max_depth=13)
         if ok_u and els_u:
             banner_u = "" if _is_ignore_quota_enabled() else _find_quota_banner(els_u, md_u)
             if banner_u:
@@ -4151,6 +4150,7 @@ def _attach_one_folder_cua(
                     timeout_s=5.0,
                 )
             time.sleep(0.15)
+        time.sleep(0.35)
         _trace_step(
             "dismissed_stale_open_panel",
             stale_pid=stale_pid,
@@ -4195,9 +4195,11 @@ def _attach_one_folder_cua(
         pid, win_id, str(folder_btn["element_token"]), session, timeout_s=10.0
     )
     ck_err_low = (ck_err or "").lower()
-    if not ok_ck and ("attached sheet" in ck_err_low or "stale_element_token" in ck_err_low):
+    if not ok_ck and any(k in ck_err_low for k in ("attached sheet", "stale_element_token", "app_unresponsive")):
         if "attached sheet" in ck_err_low:
             _click_allow_sheet_early()
+        if "app_unresponsive" in ck_err_low:
+            time.sleep(0.45)
         ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=8000, max_depth=13)
         if not ok_rf_s or not els_rf_s:
             ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=8000, max_depth=14)
@@ -4396,14 +4398,14 @@ def _attach_one_folder_cua(
         return bool(cnt >= 2 and cnt > before_chip_count)
 
     def _inspect_chip_state() -> tuple[bool, int]:
-        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=8500, max_depth=13)
+        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=14000, max_depth=13)
         if ok_v and v_els:
             cnt = _attached_folder_chip_count(v_els)
             if _chip_matches_or_collapsed(v_els, cnt):
                 return True, cnt
             if any(FOLDERS_BTN_RE.match(_el_label(e)) for e in v_els if not _is_sidebar_el(e)):
                 return False, 0
-        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=9000, max_depth=14)
+        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=15000, max_depth=14)
         if ok_v2 and v_els2:
             cnt2 = _attached_folder_chip_count(v_els2)
             if _chip_matches_or_collapsed(v_els2, cnt2):
@@ -5876,7 +5878,7 @@ def cua_direct_executor(
     ok_e2, els2, md2 = False, [], ""
     task_toggle = None
     for attempt_i in range(6):
-        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=9000, max_depth=13)
+        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(include_sidebar=False), max_elements=1000, timeout_ms=15000, max_depth=13)
         if ok_e2:
             task_toggle = next(
                 (e for e in els2 if _el_ident(e) == "chat-input-mode-assign" or TASK_MODE_RE.match(_el_label(e))),
@@ -5904,7 +5906,7 @@ def cua_direct_executor(
         _trace_step("task_mode_toggle", ok=ok_tt, err=err_tt[:120])
         for attempt_j in range(5):
             time.sleep(0.18)
-            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=9000, max_depth=13)
+            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(include_sidebar=False), max_elements=1000, timeout_ms=15000, max_depth=13)
             if ok_e2 and (_find_folder_menu_button(els2)[0] is not None or _find_quota_banner(els2, md2)):
                 break
 
