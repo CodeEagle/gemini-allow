@@ -451,6 +451,12 @@ def load_runtime_config() -> dict[str, Any]:
                     out.pop("max_open", None)
     if "ignore_quota" in out and not isinstance(out.get("ignore_quota"), bool):
         out.pop("ignore_quota", None)
+    if "backend" in out:
+        bval = str(out.get("backend") or "").strip().lower()
+        if bval in ("auto", "native-ax", "cua", "agy"):
+            out["backend"] = bval
+        else:
+            out.pop("backend", None)
     return out
 
 
@@ -484,6 +490,15 @@ def resolve_effective_max_open(
     if not ignore_runtime_config and runtime_val is not None:
         return runtime_val, "queue_config", runtime_val
     return int(cli_max_open), "cli_or_default", runtime_val
+
+
+def resolve_effective_backend(cli_backend: str, *, ignore_runtime_config: bool = False) -> str:
+    req = str(cli_backend or "auto").strip().lower()
+    if not ignore_runtime_config and req in ("", "auto"):
+        cfg_backend = str(load_runtime_config().get("backend") or "").strip().lower()
+        if cfg_backend in ("native-ax", "cua", "agy", "auto"):
+            return cfg_backend
+    return req or "auto"
 
 
 def wake_pending_dir(root: Optional[Path] = None) -> str:
@@ -1359,7 +1374,7 @@ def _read_elements(
     session: str,
     query: str = "",
     max_elements: int = 400,
-    timeout_ms: int = 2500,
+    timeout_ms: int = 5500,
     since: str = "",
     max_depth: Optional[int] = 12,
 ) -> tuple[bool, list[dict[str, Any]], str]:
@@ -1619,7 +1634,7 @@ def _inspect_window_draft_and_selected_conv(
             session,
             query=f"{_composer_query()}|sidebar.conversation.",
             max_elements=800,
-            timeout_ms=2200,
+            timeout_ms=5000,
             max_depth=12,
         )
     if not ok_comb:
@@ -3374,7 +3389,7 @@ def cmd_inject_prompt(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     head_short = prompt_text[:20].strip()
     tail_expect = prompt_text[-40:].strip()
     ok_v, verify_els, verify_md = _read_elements(
-        pid, win_id, session, query=_composer_query(head_short), max_elements=800, timeout_ms=1800, max_depth=12
+        pid, win_id, session, query=_composer_query(head_short), max_elements=800, timeout_ms=4500, max_depth=12
     )
     if not ok_v:
         return 1, {"ok": False, "action": "inject-prompt", "error": f"post-write verify failed: {verify_md}"}
@@ -3937,7 +3952,7 @@ def _attach_one_folder_cua(
     if pre_els:
         ok, els, md = True, list(pre_els), ""
     else:
-        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, max_depth=13)
+        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=900, timeout_ms=5500, max_depth=12)
     if not ok:
         return False, f"cannot read composer before folder attach: {md}"
 
@@ -3950,9 +3965,18 @@ def _attach_one_folder_cua(
         return True, ""
 
     folder_btn, is_exact = _find_folder_menu_button(els)
+    if folder_btn is None and pre_els:
+        # pre_els may have been truncated; re-read composer directly with a generous 5.5s timeout
+        ok_f, els_f, md_f = _read_elements(pid, win_id, session, query=comp_q, max_elements=900, timeout_ms=5500, max_depth=12)
+        if ok_f and els_f:
+            if _folder_chip_attached(els_f, folder_path):
+                return True, ""
+            folder_btn, is_exact = _find_folder_menu_button(els_f)
+            els, md = els_f, md_f
+
     if folder_btn is None:
         # Unfiltered fallback read in case the attached folder chip label was excluded by comp_q
-        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=2000, max_depth=12)
+        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=5500, max_depth=12)
         if ok_u and els_u:
             banner_u = "" if _is_ignore_quota_enabled() else _find_quota_banner(els_u, md_u)
             if banner_u:
@@ -3960,7 +3984,8 @@ def _attach_one_folder_cua(
             if _folder_chip_attached(els_u, folder_path):
                 return True, ""
             folder_btn, is_exact = _find_folder_menu_button(els_u)
-            els, md = els_u, md_u
+            if folder_btn is not None or len(els_u) >= len(els):
+                els, md = els_u, md_u
 
     if folder_btn is None:
         # Retry switching to Task mode once ONLY if not already in Task mode
@@ -3979,8 +4004,8 @@ def _attach_one_folder_cua(
                 timeout_s=10.0,
             )
             time.sleep(0.25)
-            ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=1000, max_depth=13)
-            if ok2:
+            ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=1000, timeout_ms=5500, max_depth=12)
+            if ok2 and els2:
                 els, md = els2, md2
                 banner = "" if _is_ignore_quota_enabled() else _find_quota_banner(els, md)
                 if banner:
@@ -4378,14 +4403,14 @@ def _attach_one_folder_cua(
         return bool(cnt >= 2 and cnt > before_chip_count)
 
     def _inspect_chip_state() -> tuple[bool, int]:
-        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1600, max_depth=13)
+        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=5000, max_depth=12)
         if ok_v and v_els:
             cnt = _attached_folder_chip_count(v_els)
             if _chip_matches_or_collapsed(v_els, cnt):
                 return True, cnt
             if any(FOLDERS_BTN_RE.match(_el_label(e)) for e in v_els if not _is_sidebar_el(e)):
                 return False, 0
-        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=1800, max_depth=12)
+        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=5500, max_depth=12)
         if ok_v2 and v_els2:
             cnt2 = _attached_folder_chip_count(v_els2)
             if _chip_matches_or_collapsed(v_els2, cnt2):
@@ -4407,7 +4432,7 @@ def _attach_one_folder_cua(
                 and str(w.get("title") or "").strip() not in ("Open", "打开")
             ):
                 return w
-        ok_r, r_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1600, max_depth=12)
+        ok_r, r_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=5000, max_depth=12)
         if not ok_r:
             return None
         fb, _ = _find_folder_menu_button(r_els)
@@ -5848,7 +5873,7 @@ def cua_direct_executor(
     ok_e2, els2, md2 = False, [], ""
     task_toggle = None
     for attempt_i in range(6):
-        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=1600, max_depth=13)
+        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=5000, max_depth=12)
         if ok_e2:
             task_toggle = next(
                 (e for e in els2 if _el_ident(e) == "chat-input-mode-assign" or TASK_MODE_RE.match(_el_label(e))),
@@ -5877,7 +5902,7 @@ def cua_direct_executor(
         )
         for attempt_j in range(5):
             time.sleep(0.18)
-            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=1600, max_depth=13)
+            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=5000, max_depth=12)
             if ok_e2 and (_find_folder_menu_button(els2)[0] is not None or _find_quota_banner(els2, md2)):
                 break
 
@@ -5942,7 +5967,7 @@ def cua_direct_executor(
 
     # Refresh top sidebar snapshot BEFORE Step 4 inject-prompt so we don't invalidate send_tok
     ok_sb_pre, sb_pre_els, _ = _read_elements(
-        pid, win_id, session, query="sidebar.conversation.", max_elements=220, timeout_ms=1400, max_depth=13
+        pid, win_id, session, query="sidebar.conversation.", max_elements=220, timeout_ms=4500, max_depth=13
     )
     if ok_sb_pre and sb_pre_els:
         before_convs.update(
@@ -5966,7 +5991,7 @@ def cua_direct_executor(
 
     send_tok = str(inj_res.get("send_element_token") or "")
     if not send_tok:
-        _, els_pre_send, _ = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=1600, max_depth=12)
+        _, els_pre_send, _ = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=5000, max_depth=12)
         _, send_el = _find_composer_and_send(els_pre_send)
         send_tok = str((send_el or {}).get("element_token") or "")
     if not send_tok:
@@ -5983,7 +6008,7 @@ def cua_direct_executor(
         timeout_s=10.0,
     )
     if not ok_send and "stale_element_token" in str(err_send or ""):
-        _, els_retry_send, _ = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=1600, max_depth=12)
+        _, els_retry_send, _ = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=5000, max_depth=12)
         _, retry_send_el = _find_composer_and_send(els_retry_send)
         retry_tok = str((retry_send_el or {}).get("element_token") or "")
         if retry_tok:
@@ -6008,7 +6033,7 @@ def cua_direct_executor(
     for _ in range(14):
         time.sleep(0.18)
         ok_sb, sb_els, _ = _read_elements(
-            pid, win_id, session, query="sidebar.conversation.", max_elements=220, timeout_ms=1400, max_depth=13
+            pid, win_id, session, query="sidebar.conversation.", max_elements=220, timeout_ms=4500, max_depth=13
         )
         if not ok_sb:
             continue
@@ -8988,6 +9013,7 @@ def drain(opts: Options) -> dict[str, Any]:
 def cmd_drain(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     ignore_rc = bool(getattr(args, "ignore_runtime_config", False))
     eff_max_open, _, _ = resolve_effective_max_open(args.max_open, ignore_runtime_config=ignore_rc)
+    eff_backend = resolve_effective_backend(args.backend, ignore_runtime_config=ignore_rc)
     opts = Options(
         max_open=eff_max_open,
         min_idle=args.min_idle,
@@ -8996,7 +9022,7 @@ def cmd_drain(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         exec_timeout=args.exec_timeout,
         effort=args.effort,
         model=args.model,
-        backend=args.backend,
+        backend=eff_backend,
         ignore_runtime_config=ignore_rc,
     )
     summary = drain(opts)
