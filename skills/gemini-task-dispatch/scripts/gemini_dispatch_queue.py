@@ -992,6 +992,36 @@ def _cua_call_with_optional_fg(tool: str, payload: dict[str, Any], *, prefer_fg:
     return cua_call(tool, clean_payload, timeout_s=timeout_s)
 
 
+def _click_or_press_cua(
+    pid: int,
+    win_id: int,
+    element_token: str,
+    session: str,
+    *,
+    timeout_s: float = 10.0,
+) -> tuple[bool, dict[str, Any], str]:
+    """Click element_token via cua-driver, falling back to AXPress perform_action when window is off-Space."""
+    payload = {
+        "target": {"kind": "window", "pid": pid, "window_id": win_id},
+        "element_token": str(element_token),
+        "session": session,
+    }
+    ok, data, err = cua_call("click", payload, timeout_s=timeout_s)
+    if ok:
+        return ok, data, err
+    err_low = (err or "").lower()
+    if any(k in err_low for k in ("off_space", "not_on_screen", "outside_target_window", "ax_unresolved", "not_visible")):
+        ok_pa, data_pa, err_pa = cua_call(
+            "perform_action",
+            {**payload, "action": "AXPress"},
+            timeout_s=timeout_s,
+        )
+        if ok_pa:
+            return ok_pa, data_pa, err_pa
+        return ok_pa, data_pa, f"{err} | perform_action:{err_pa}"
+    return ok, data, err
+
+
 def _el_attrs(el: dict[str, Any]) -> dict[str, Any]:
     attrs = el.get("attributes")
     return attrs if isinstance(attrs, dict) else {}
@@ -3994,15 +4024,7 @@ def _attach_one_folder_cua(
             None,
         )
         if task_toggle and task_toggle.get("element_token") and not _is_already_in_task_mode(task_toggle):
-            cua_call(
-                "click",
-                {
-                    "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                    "element_token": str(task_toggle["element_token"]),
-                    "session": session,
-                },
-                timeout_s=10.0,
-            )
+            _click_or_press_cua(pid, win_id, str(task_toggle["element_token"]), session, timeout_s=10.0)
             time.sleep(0.25)
             ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=1000, timeout_ms=5500, max_depth=12)
             if ok2 and els2:
@@ -4015,20 +4037,19 @@ def _attach_one_folder_cua(
                 folder_btn, is_exact = _find_folder_menu_button(els)
 
     if folder_btn is None:
-        if os.environ.get("GEMINI_QUEUE_DEBUG_STATE") == "1":
-            ok_lw_nf, lw_nf, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=8.0)
-            with contextlib.suppress(Exception):
-                write_json_atomic(
-                    state_dir_path() / "debug-no-folders.json",
-                    {
-                        "t": time.time(),
-                        "comp_q": comp_q,
-                        "els_count": len(els),
-                        "els": els[-40:],
-                        "md": md[-1600:],
-                        "windows": lw_nf.get("windows") if ok_lw_nf else [],
-                    },
-                )
+        ok_lw_nf, lw_nf, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=8.0)
+        with contextlib.suppress(Exception):
+            write_json_atomic(
+                state_dir_path() / "debug-no-folders.json",
+                {
+                    "t": time.time(),
+                    "comp_q": comp_q,
+                    "els_count": len(els),
+                    "els": els[-40:],
+                    "md": md[-1600:],
+                    "windows": lw_nf.get("windows") if ok_lw_nf else [],
+                },
+            )
         observed = _format_observed_buttons(els)
         tail_els = [
             f"{_el_role(e)}:{_el_label(e)!r}[id={_el_ident(e)} val={str(e.get('value') or '')[:30]!r}]"
@@ -4165,49 +4186,29 @@ def _attach_one_folder_cua(
         )
         if a_btn is None:
             return False
-        cua_call(
-            "click",
-            {
-                "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                "element_token": str(a_btn["element_token"]),
-                "session": session,
-            },
-            timeout_s=8.0,
-        )
+        _click_or_press_cua(pid, win_id, str(a_btn["element_token"]), session, timeout_s=8.0)
         _trace_step("clicked_blocking_allow_sheet", win_id=win_id, label=_el_label(a_btn).strip())
         time.sleep(0.25)
         return True
 
-    ok_ck, _, ck_err = cua_call(
-        "click",
-        {
-            "target": {"kind": "window", "pid": pid, "window_id": win_id},
-            "element_token": str(folder_btn["element_token"]),
-            "session": session,
-        },
-        timeout_s=10.0,
+    ok_ck, _, ck_err = _click_or_press_cua(
+        pid, win_id, str(folder_btn["element_token"]), session, timeout_s=10.0
     )
     ck_err_low = (ck_err or "").lower()
     if not ok_ck and ("attached sheet" in ck_err_low or "stale_element_token" in ck_err_low):
         if "attached sheet" in ck_err_low:
             _click_allow_sheet_early()
-        ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1600, max_depth=13)
+        ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=5000, max_depth=12)
         if not ok_rf_s or not els_rf_s:
-            ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=1800, max_depth=12)
+            ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=5000, max_depth=12)
         if ok_rf_s and els_rf_s:
             if _folder_chip_attached(els_rf_s, folder_path):
                 return True, ""
             fb_retry, _ = _find_folder_menu_button(els_rf_s)
             if fb_retry and fb_retry.get("element_token"):
                 folder_btn = fb_retry
-                ok_ck, _, ck_err = cua_call(
-                    "click",
-                    {
-                        "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                        "element_token": str(folder_btn["element_token"]),
-                        "session": session,
-                    },
-                    timeout_s=10.0,
+                ok_ck, _, ck_err = _click_or_press_cua(
+                    pid, win_id, str(folder_btn["element_token"]), session, timeout_s=10.0
                 )
     time.sleep(0.2)
     home_norm = norm_dir(str(Path.home()))
@@ -4383,15 +4384,7 @@ def _attach_one_folder_cua(
             if btn_lbl in ("OK", "好", "确定"):
                 _, al_els, _ = _read_elements(pid, win_id, session, max_elements=120, timeout_ms=600, max_depth=12)
                 alert_texts = [_el_label(x)[:120] for x in al_els if "statictext" in _el_role(x) and _el_label(x)][:5]
-            cua_call(
-                "click",
-                {
-                    "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                    "element_token": str(allow_btn["element_token"]),
-                    "session": session,
-                },
-                timeout_s=8.0,
-            )
+            _click_or_press_cua(pid, win_id, str(allow_btn["element_token"]), session, timeout_s=8.0)
             _trace_step("clicked_folder_allow", win_id=win_id, label=btn_lbl, alert_texts=alert_texts)
             time.sleep(0.18)
 
@@ -4468,14 +4461,8 @@ def _attach_one_folder_cua(
             )
             _trace_step("recent_item_already_checked", label=_el_label(recent_item))
             return True, ""
-        cua_call(
-            "click",
-            {
-                "target": {"kind": "window", "pid": pid, "window_id": target_menu_wid},
-                "element_token": str(recent_item["element_token"]),
-                "session": session,
-            },
-            timeout_s=10.0,
+        _click_or_press_cua(
+            pid, target_menu_wid, str(recent_item["element_token"]), session, timeout_s=10.0
         )
         time.sleep(0.2)
         _click_allow_if_present()
@@ -5807,17 +5794,27 @@ def cua_direct_executor(
             ensure_ascii=False,
         )
     new_btn = next((e for e in els if _el_role(e) in ("button", "axbutton") and NEW_CHAT_RE.search(_el_label(e))), None)
+    def _invoke_new_chat_menu() -> bool:
+        for menu_path in (["File", "New Chat"], ["文件", "新对话"], ["File", "发起新对话"], ["文件", "发起新对话"]):
+            ok_mc, _, _ = cua_call(
+                "invoke_menu",
+                {"pid": pid, "window_id": win_id, "path": menu_path, "session": session},
+                timeout_s=5.0,
+            )
+            if ok_mc:
+                time.sleep(0.25)
+                return True
+        return False
+
+    used_menu_new_chat = False
     if new_btn and new_btn.get("element_token"):
-        cua_call(
-            "click",
-            {
-                "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                "element_token": str(new_btn["element_token"]),
-                "session": session,
-            },
-            timeout_s=10.0,
-        )
-        time.sleep(0.18)
+        ok_nc, _, err_nc = _click_or_press_cua(pid, win_id, str(new_btn["element_token"]), session, timeout_s=10.0)
+        _trace_step("new_chat_click", ok=ok_nc, err=err_nc[:120])
+        if ok_nc:
+            time.sleep(0.18)
+        else:
+            used_menu_new_chat = _invoke_new_chat_menu()
+            _trace_step("new_chat_menu_fallback", ok=used_menu_new_chat)
     else:
         composer_now, _ = _find_composer_and_send(els)
         has_task_toggle = any(
@@ -5828,7 +5825,7 @@ def cua_direct_executor(
         if not (has_task_toggle and composer_fresh):
             if _ensure_sidebar_expanded(pid, win_id, session):
                 ok_sb_retry, els_sb_retry, _ = _read_elements(
-                    pid, win_id, session, query=_composer_query(), max_elements=1000, max_depth=13
+                    pid, win_id, session, query=_composer_query(), max_elements=1000, max_depth=12
                 )
                 if ok_sb_retry and els_sb_retry:
                     els = els_sb_retry
@@ -5836,30 +5833,17 @@ def cua_direct_executor(
                         (e for e in els if _el_role(e) in ("button", "axbutton") and NEW_CHAT_RE.search(_el_label(e))),
                         None,
                     )
+            ok_nc2 = False
             if new_btn and new_btn.get("element_token"):
-                cua_call(
-                    "click",
-                    {
-                        "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                        "element_token": str(new_btn["element_token"]),
-                        "session": session,
-                    },
-                    timeout_s=10.0,
+                ok_nc2, _, err_nc2 = _click_or_press_cua(
+                    pid, win_id, str(new_btn["element_token"]), session, timeout_s=10.0
                 )
-                time.sleep(0.18)
-            else:
-                menu_new_chat = False
-                for menu_path in (["File", "New Chat"], ["文件", "新对话"]):
-                    ok_mc, _, _ = cua_call(
-                        "invoke_menu",
-                        {"pid": pid, "window_id": win_id, "path": menu_path, "session": session},
-                        timeout_s=5.0,
-                    )
-                    if ok_mc:
-                        menu_new_chat = True
-                        time.sleep(0.25)
-                        break
-                if not menu_new_chat:
+                _trace_step("new_chat_click_after_expand", ok=ok_nc2, err=err_nc2[:120])
+                if ok_nc2:
+                    time.sleep(0.18)
+            if not ok_nc2:
+                used_menu_new_chat = _invoke_new_chat_menu()
+                if not used_menu_new_chat:
                     return 1, json.dumps(
                         {
                             "status": "failed",
@@ -5881,6 +5865,10 @@ def cua_direct_executor(
             )
             if task_toggle or _find_folder_menu_button(els2)[0] is not None or _find_quota_banner(els2, md2):
                 break
+            if attempt_i == 0 and not used_menu_new_chat:
+                used_menu_new_chat = _invoke_new_chat_menu()
+                _trace_step("new_chat_menu_retry_when_composer_missing", ok=used_menu_new_chat)
+                continue
         if attempt_i < 5:
             time.sleep(0.18)
     if not ok_e2:
@@ -5891,15 +5879,10 @@ def cua_direct_executor(
         and task_toggle.get("element_token")
         and not _is_already_in_task_mode(task_toggle)
     ):
-        cua_call(
-            "click",
-            {
-                "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                "element_token": str(task_toggle["element_token"]),
-                "session": session,
-            },
-            timeout_s=10.0,
+        ok_tt, _, err_tt = _click_or_press_cua(
+            pid, win_id, str(task_toggle["element_token"]), session, timeout_s=10.0
         )
+        _trace_step("task_mode_toggle", ok=ok_tt, err=err_tt[:120])
         for attempt_j in range(5):
             time.sleep(0.18)
             ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=5000, max_depth=12)
@@ -5998,30 +5981,14 @@ def cua_direct_executor(
         return 1, json.dumps({"status": "failed", "detail": "send_button not enabled after set_value"}, ensure_ascii=False)
 
     # 5) Click Send & record submitted immediately (retry once on stale_element_token)
-    ok_send, _, err_send = cua_call(
-        "click",
-        {
-            "target": {"kind": "window", "pid": pid, "window_id": win_id},
-            "element_token": send_tok,
-            "session": session,
-        },
-        timeout_s=10.0,
-    )
+    ok_send, _, err_send = _click_or_press_cua(pid, win_id, send_tok, session, timeout_s=10.0)
     if not ok_send and "stale_element_token" in str(err_send or ""):
         _, els_retry_send, _ = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=5000, max_depth=12)
         _, retry_send_el = _find_composer_and_send(els_retry_send)
         retry_tok = str((retry_send_el or {}).get("element_token") or "")
         if retry_tok:
             send_tok = retry_tok
-            ok_send, _, err_send = cua_call(
-                "click",
-                {
-                    "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                    "element_token": send_tok,
-                    "session": session,
-                },
-                timeout_s=10.0,
-            )
+            ok_send, _, err_send = _click_or_press_cua(pid, win_id, send_tok, session, timeout_s=10.0)
     if not ok_send:
         return 1, json.dumps({"status": "failed", "detail": f"send click failed: {err_send}"}, ensure_ascii=False)
     write_phase_atomic(root, jid, "submitted")
@@ -8781,7 +8748,7 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
                     pre_res = parse_executor_output(out)
                     if (pre_res or {}).get("status") not in ("dispatched", "quota_exhausted"):
                         pre_err = extract_executor_error(out)
-                        pre_detail = str((pre_res or {}).get("detail") or (f"rc={rc}: {pre_err}" if pre_err else f"rc={rc}"))[:300]
+                        pre_detail = str((pre_res or {}).get("detail") or (f"rc={rc}: {pre_err}" if pre_err else f"rc={rc}"))[:1200]
                         if not QUOTA_BANNER_RE.search(pre_detail):
                             record_failure_bundle(
                                 job,

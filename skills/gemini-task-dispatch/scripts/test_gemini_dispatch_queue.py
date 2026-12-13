@@ -4750,6 +4750,23 @@ class NativeAXBackendTests(unittest.TestCase):
         self.assertIn((100, "e_row_pp"), clicked_tokens)
         self.assertNotIn((100, "e_add"), clicked_tokens)
 
+    def test_off_space_click_falls_back_to_perform_action_axpress(self) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        def fake_cua(tool, payload, timeout_s=10.0):
+            calls.append((tool, payload))
+            if tool == "click":
+                return False, {}, "off_space_or_ax_unresolved: window is on another Space"
+            if tool == "perform_action":
+                return True, {"effect": "applied"}, ""
+            return True, {}, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua):
+            ok, _, err = q._click_or_press_cua(42, 100, "e_new_chat", "s1")
+        self.assertTrue(ok, err)
+        self.assertEqual([c[0] for c in calls], ["click", "perform_action"])
+        self.assertEqual(calls[1][1]["action"], "AXPress")
+
 
 if __name__ == "__main__":
     unittest.main()
