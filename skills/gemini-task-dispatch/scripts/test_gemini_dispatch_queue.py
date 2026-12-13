@@ -4597,6 +4597,71 @@ class NativeAXBackendTests(unittest.TestCase):
             self.assertEqual(captured_cmds[0][:5], ["/usr/sbin/screencapture", "-x", "-o", "-l", "4101"])
             self.assertEqual(captured_cmds[1][:5], ["/usr/sbin/screencapture", "-x", "-o", "-l", "4102"])
 
+    def test_config_allow_cua_fallback_and_legacy_binary_auto_transition(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ,
+            {"GEMINI_DISPATCH_STATE_DIR": td, "GEMINI_QUEUE_ALLOW_CUA_FALLBACK": ""},
+            clear=False,
+        ):
+            q._GEMINI_ALLOW_CAP_CACHE.clear()
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            fake_bin = Path(td) / "gemini-allow"
+            # 1) Legacy binary without --window-ids in --help -> auto transitional fallback to cua
+            fake_bin.write_text("#!/bin/sh\necho 'Options: --list-sidebar --ax-dispatch'\n", encoding="utf-8")
+            fake_bin.chmod(0o755)
+
+            with mock.patch.object(q, "resolve_gemini_allow_bin", return_value=str(fake_bin)), \
+                 mock.patch.object(q, "resolve_cua_bin", return_value="/usr/local/bin/cua-driver"):
+                self.assertFalse(q.gemini_allow_supports_window_ids())
+                eff_fb, src_fb = q.resolve_effective_allow_cua_fallback()
+                self.assertTrue(eff_fb)
+                self.assertEqual(src_fb, "legacy_gemini_allow_binary")
+                self.assertTrue(q.should_fallback_native_ax_to_cua("auto", "menu_not_found"))
+
+                rc_add, res_add = q.cmd_add(add_args(dir=str(repo), title="[进行中][Demo]旧二进制自动过渡", prompt="run transitional"))
+                self.assertEqual(rc_add, 0)
+                job = q.read_json(q.job_file(root, "pending", res_add["id"]))
+                assert job is not None
+                with mock.patch.object(q, "_run_gemini_allow_json", return_value=(1, {"ok": False, "code": "menu_not_found", "error": "not in recent Folders"}, "not in recent Folders")), \
+                     mock.patch.object(q, "cua_direct_executor", return_value=(0, json.dumps({"status": "dispatched", "conversation_id": "c_legacy_fb", "title": job["title"]}))) as m_cua, \
+                     mock.patch.object(q, "register_in_tracker", return_value=None):
+                    out = q.run_job(root, job, q.Options(use_guard=False, use_agent_display=False, backend="auto"))
+                self.assertEqual(out["outcome"], "dispatched")
+                self.assertEqual(out["conversation_id"], "c_legacy_fb")
+                m_cua.assert_called_once()
+
+                # 2) Host rebuilds gemini-allow with --window-ids -> automatically restores 100% pure native-ax closed-loop!
+                q._GEMINI_ALLOW_CAP_CACHE.clear()
+                fake_bin.write_text("#!/bin/sh\necho 'Options: --window-ids --list-sidebar --ax-dispatch'\n", encoding="utf-8")
+                fake_bin.chmod(0o755)
+                os.utime(fake_bin, (time.time() + 5, time.time() + 5))
+                self.assertTrue(q.gemini_allow_supports_window_ids())
+                eff_fb2, src_fb2 = q.resolve_effective_allow_cua_fallback()
+                self.assertFalse(eff_fb2)
+                self.assertEqual(src_fb2, "default_pure_native_ax")
+                self.assertFalse(q.should_fallback_native_ax_to_cua("auto", "menu_not_found"))
+
+                # 3) Explicit queue-config.json allow_cua_fallback via cmd_config overrides & clears cleanly
+                parser = q.build_parser()
+                rc_c1, st_c1 = q.cmd_config(parser.parse_args(["config", "--allow-cua-fallback", "on"]))
+                self.assertEqual(rc_c1, 0)
+                self.assertIs(q.load_runtime_config().get("allow_cua_fallback"), True)
+                self.assertTrue(st_c1["effective_allow_cua_fallback"])
+                self.assertEqual(st_c1["allow_cua_fallback_source"], "queue_config")
+                self.assertTrue(q.should_fallback_native_ax_to_cua("auto", "menu_not_found"))
+
+                # Sanitization ignores non-bool allow_cua_fallback values
+                q.write_json_atomic(q.queue_config_path(), {"allow_cua_fallback": "invalid"})
+                self.assertNotIn("allow_cua_fallback", q.load_runtime_config())
+
+                rc_c2, st_c2 = q.cmd_config(parser.parse_args(["config", "--clear-allow-cua-fallback"]))
+                self.assertEqual(rc_c2, 0)
+                self.assertIsNone(st_c2["allow_cua_fallback"])
+                self.assertFalse(st_c2["effective_allow_cua_fallback"])
+
 
 if __name__ == "__main__":
     unittest.main()

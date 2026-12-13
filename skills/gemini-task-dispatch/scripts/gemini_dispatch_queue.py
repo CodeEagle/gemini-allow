@@ -343,7 +343,7 @@ def _capture_failure_screenshots(stem: str, fdir: Path) -> list[str]:
         _add_target("openpanel", _ACTIVE_LAST_UI.get("open_wid"))
 
     live_window_probe_ok = False
-    if ("win" not in seen_tags or "openpanel" not in seen_tags) and resolve_gemini_allow_bin():
+    if ("win" not in seen_tags or "openpanel" not in seen_tags) and resolve_gemini_allow_bin() and gemini_allow_supports_window_ids():
         with contextlib.suppress(Exception):
             rc_w, w_data, _ = _run_gemini_allow_json(["--window-ids"], timeout_s=3.0)
             if rc_w == 0 and isinstance(w_data, dict) and w_data.get("ok") is True:
@@ -485,6 +485,8 @@ def load_runtime_config() -> dict[str, Any]:
                     out.pop("max_open", None)
     if "ignore_quota" in out and not isinstance(out.get("ignore_quota"), bool):
         out.pop("ignore_quota", None)
+    if "allow_cua_fallback" in out and not isinstance(out.get("allow_cua_fallback"), bool):
+        out.pop("allow_cua_fallback", None)
     return out
 
 
@@ -3522,12 +3524,16 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     clear_max_open = bool(getattr(args, "clear_max_open", False))
     set_ignore_quota = getattr(args, "ignore_quota", None)
     clear_ignore_quota = bool(getattr(args, "clear_ignore_quota", False))
+    set_allow_cua_fb = getattr(args, "allow_cua_fallback", None)
+    clear_allow_cua_fb = bool(getattr(args, "clear_allow_cua_fallback", False))
     set_relay = getattr(args, "relay", None)
     show_flag = bool(getattr(args, "show", False))
     if set_max_open is not None and clear_max_open:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --max-open and --clear-max-open"}
     if set_ignore_quota is not None and clear_ignore_quota:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --ignore-quota and --clear-ignore-quota"}
+    if set_allow_cua_fb is not None and clear_allow_cua_fb:
+        return 2, {"ok": False, "action": "config", "error": "cannot combine --allow-cua-fallback and --clear-allow-cua-fallback"}
     if set_max_open is not None:
         if isinstance(set_max_open, bool) or int(set_max_open) < 1:
             return 2, {"ok": False, "action": "config", "error": "--max-open must be >= 1"}
@@ -3538,7 +3544,14 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     woke_pending = False
     pending_dir_str = str(root / "pending")
 
-    if set_max_open is not None or clear_max_open or set_ignore_quota is not None or clear_ignore_quota:
+    if (
+        set_max_open is not None
+        or clear_max_open
+        or set_ignore_quota is not None
+        or clear_ignore_quota
+        or set_allow_cua_fb is not None
+        or clear_allow_cua_fb
+    ):
         new_iq_bool: Optional[bool] = None
         with queue_lock(root):
             raw = read_json(cfg_path)
@@ -3558,6 +3571,15 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             elif clear_ignore_quota:
                 data.pop("ignore_quota", None)
                 new_iq_bool = None
+            if set_allow_cua_fb is not None:
+                fb_mode = str(set_allow_cua_fb).strip().lower()
+                if fb_mode == "toggle":
+                    cur_fb = bool(data.get("allow_cua_fallback") is True)
+                    data["allow_cua_fallback"] = not cur_fb
+                else:
+                    data["allow_cua_fallback"] = fb_mode in ("on", "1", "true", "yes")
+            elif clear_allow_cua_fb:
+                data.pop("allow_cua_fallback", None)
             if data:
                 cfg_path.parent.mkdir(parents=True, exist_ok=True)
                 write_json_atomic(cfg_path, data)
@@ -3584,6 +3606,7 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     cfg = load_runtime_config()
     eff_max_open, max_open_src, _ = resolve_effective_max_open(DEFAULT_MAX_OPEN, ignore_runtime_config=False)
     eff_ignore_quota, ignore_quota_src = resolve_effective_ignore_quota(ignore_runtime_config=False)
+    eff_allow_cua_fb, allow_cua_fb_src = resolve_effective_allow_cua_fallback(ignore_runtime_config=False)
     return 0, {
         "ok": True,
         "action": "config",
@@ -3601,6 +3624,10 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "ignore_quota": cfg.get("ignore_quota"),
         "effective_ignore_quota": eff_ignore_quota,
         "ignore_quota_source": ignore_quota_src,
+        "allow_cua_fallback": cfg.get("allow_cua_fallback"),
+        "effective_allow_cua_fallback": eff_allow_cua_fb,
+        "allow_cua_fallback_source": allow_cua_fb_src,
+        "gemini_allow_supports_window_ids": gemini_allow_supports_window_ids(),
         "relay": relay_state,
     }
 
@@ -5930,9 +5957,57 @@ OPT_IN_CUA_FALLBACK_CODES = {
     "native_ax_unavailable",
     "native_ax_timeout",
 }
-# Default `--backend auto` runs 100% closed-loop on `native-ax` without falling back to `cua-driver`.
-# Explicit on-demand downgrade is available via `--backend cua` or `GEMINI_QUEUE_ALLOW_CUA_FALLBACK=1`.
+# Default `--backend auto` runs 100% closed-loop on `native-ax` once `gemini-allow` supports `--window-ids`.
+# Transitional / opt-in downgrade is enabled when `queue-config.json` sets `allow_cua_fallback: true`,
+# `GEMINI_QUEUE_ALLOW_CUA_FALLBACK=1`, or the on-disk `gemini-allow` binary predates `--window-ids`.
 NATIVE_AX_FALLBACK_CODES: set[str] = set()
+_GEMINI_ALLOW_CAP_CACHE: dict[tuple[str, int], bool] = {}
+
+
+def gemini_allow_supports_window_ids() -> bool:
+    """Return True when the installed `gemini-allow` binary supports `--window-ids` (post-2723998 native-ax)."""
+    bin_path = resolve_gemini_allow_bin()
+    if not bin_path:
+        return False
+    try:
+        st = os.stat(bin_path)
+        mtime_ns = st.st_mtime_ns
+    except FileNotFoundError:
+        # Synthetic unit-test mock paths (e.g. '/usr/local/bin/gemini-allow') default to modern capabilities.
+        return True
+    except OSError:
+        mtime_ns = 0
+    cache_key = (bin_path, mtime_ns)
+    if mtime_ns and cache_key in _GEMINI_ALLOW_CAP_CACHE:
+        return _GEMINI_ALLOW_CAP_CACHE[cache_key]
+    supported = False
+    try:
+        proc = subprocess.run(
+            [bin_path, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        blob = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+        supported = "--window-ids" in blob
+    except Exception:
+        supported = False
+    if mtime_ns:
+        _GEMINI_ALLOW_CAP_CACHE[cache_key] = supported
+    return supported
+
+
+def resolve_effective_allow_cua_fallback(*, ignore_runtime_config: bool = False) -> tuple[bool, str]:
+    raw_env = (os.environ.get("GEMINI_QUEUE_ALLOW_CUA_FALLBACK") or "").strip().lower()
+    if raw_env in ("1", "true", "yes", "on"):
+        return True, "env"
+    if raw_env in ("0", "false", "no", "off"):
+        return False, "env"
+    if not ignore_runtime_config and load_runtime_config().get("allow_cua_fallback") is True:
+        return True, "queue_config"
+    if resolve_gemini_allow_bin() and not gemini_allow_supports_window_ids():
+        return True, "legacy_gemini_allow_binary"
+    return False, "default_pure_native_ax"
 
 
 def should_fallback_native_ax_to_cua(requested_backend: str, error_code: str) -> bool:
@@ -5940,8 +6015,8 @@ def should_fallback_native_ax_to_cua(requested_backend: str, error_code: str) ->
     code = (error_code or "").strip()
     if req != "auto" or not code:
         return False
-    allow_env = (os.environ.get("GEMINI_QUEUE_ALLOW_CUA_FALLBACK") or "").strip().lower() in ("1", "true", "yes", "on")
-    if allow_env:
+    allow_fb, _ = resolve_effective_allow_cua_fallback()
+    if allow_fb:
         return (code in OPT_IN_CUA_FALLBACK_CODES or code in NATIVE_AX_FALLBACK_CODES) and bool(resolve_cua_bin())
     return (code in NATIVE_AX_FALLBACK_CODES) and bool(resolve_cua_bin())
 
@@ -9114,6 +9189,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--clear-ignore-quota",
         action="store_true",
         help="Clear dynamic ignore_quota override from <state_dir>/queue-config.json.",
+    )
+    cfg_cua_grp = cfg_p.add_mutually_exclusive_group()
+    cfg_cua_grp.add_argument(
+        "--allow-cua-fallback",
+        choices=["on", "off", "toggle", "true", "false"],
+        help="Set or toggle dynamic allow_cua_fallback boolean in <state_dir>/queue-config.json.",
+    )
+    cfg_cua_grp.add_argument(
+        "--clear-allow-cua-fallback",
+        action="store_true",
+        help="Clear dynamic allow_cua_fallback override from <state_dir>/queue-config.json.",
     )
     cfg_p.add_argument(
         "--relay",
