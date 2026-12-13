@@ -211,17 +211,17 @@ else
 fi
 
 echo ""
-echo "7. cua-driver、SwiftBar 与 MCP 实时握手"
+echo "7. SwiftBar、MCP 实时握手与可选 cua 兼容层"
 CUA_BIN="$HOME/.local/bin/cua-driver"
 if [[ -x "$CUA_BIN" ]]; then
   CUA_VER="$("$CUA_BIN" --version 2>/dev/null | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 || true)"
   if [[ -n "$CUA_VER" ]]; then
-    ok "cua-driver 就绪: v${CUA_VER}"
+    ok "可选 cua-driver 已安装: v${CUA_VER}（仅显式 --backend cua 使用）"
   else
-    ok "cua-driver 可执行: ${CUA_BIN}"
+    ok "可选 cua-driver 可执行: ${CUA_BIN}（仅显式 --backend cua 使用）"
   fi
 else
-  warn "未检测到 ~/.local/bin/cua-driver（可选，仅 cua 派发后端需要）"
+  ok "默认纯 native-ax 闭环模式（未安装可选 cua-driver，常规链路零 cua 依赖）"
 fi
 
 SB_FOUND=0

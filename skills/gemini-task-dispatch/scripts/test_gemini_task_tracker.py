@@ -552,6 +552,27 @@ class GeminiTaskTrackerTests(unittest.TestCase):
         self.assertIn("c_nat_1", res["rows"])
         self.assertEqual(res["rows"]["c_nat_1"]["ui_state"], "in_progress")
 
+    def test_probe_sidebar_does_not_fallback_to_cua_on_not_running_or_no_window(self) -> None:
+        from unittest import mock
+
+        sys.path.insert(0, str(SCRIPT_DIR))
+        import gemini_task_tracker as tracker
+
+        for code, expected_state in (
+            ("gemini_not_running", "gemini_not_running"),
+            ("no_chat_window", "gemini_not_running"),
+            ("accessibility_not_trusted", "ax_unavailable"),
+        ):
+            fake_stdout = json.dumps({"ok": False, "code": code, "error": f"err-{code}"})
+            with mock.patch.dict(os.environ, self.env), \
+                 mock.patch.object(tracker, "_resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+                 mock.patch.object(tracker.subprocess, "run", return_value=mock.Mock(returncode=2, stdout=fake_stdout, stderr="")), \
+                 mock.patch.object(tracker, "run_cua_call", side_effect=AssertionError("cua-driver must not be called")):
+                res = tracker.probe_sidebar()
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["state"], expected_state)
+            self.assertEqual(res["reason"], code)
+
 
 if __name__ == "__main__":
     unittest.main()

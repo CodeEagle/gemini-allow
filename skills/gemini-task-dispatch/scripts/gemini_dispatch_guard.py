@@ -29,13 +29,25 @@ DEFAULT_WAIT_PAUSE_SEC = 8.0
 POLL_INTERVAL_SEC = 0.15
 
 
+def _real_user_home() -> Path:
+    raw = str(Path.home())
+    marker = "/.gemini/users/"
+    if marker in raw:
+        prefix = raw.split(marker, 1)[0]
+        if prefix:
+            return Path(prefix)
+    return Path.home()
+
+
 def get_paths() -> dict[str, Path]:
     """Resolve runtime state, lock, stop, and log paths from environment or defaults."""
-    home = Path.home()
-    state_dir = Path(os.environ.get("GEMINI_DISPATCH_STATE_DIR") or (home / ".gemini" / "state")).expanduser()
-    stop_file = Path(os.environ.get("GEMINI_ALLOW_STOP_FILE") or (home / ".gemini-allow.STOP")).expanduser()
+    real_home = _real_user_home()
+    local_state = real_home / ".local" / "state" / "gemini-dispatch"
+    default_state = local_state if local_state.exists() else (real_home / ".gemini" / "state")
+    state_dir = Path(os.environ.get("GEMINI_DISPATCH_STATE_DIR") or default_state).expanduser()
+    stop_file = Path(os.environ.get("GEMINI_ALLOW_STOP_FILE") or (real_home / ".gemini-allow.STOP")).expanduser()
     log_file = Path(
-        os.environ.get("GEMINI_ALLOW_LOG_FILE") or (home / "Library" / "Logs" / "gemini-allow.log")
+        os.environ.get("GEMINI_ALLOW_LOG_FILE") or (real_home / "Library" / "Logs" / "gemini-allow.log")
     ).expanduser()
     return {
         "state_dir": state_dir,

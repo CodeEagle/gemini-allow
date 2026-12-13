@@ -8,11 +8,13 @@ symlinks back from `~/.gemini/...`) lets Gemini Desktop run `gemini-dispatch-que
 `gemini-dispatch-guard`, and `gemini-task-tracker` directly without Seatbelt errors.
 
 Supported worker backends (`--backend`):
-  - `cua`  : Pure-Python direct `cua-driver` v0.73.7+ background UI driver (~3-5s, zero LLM tokens,
-             drives Gemini.app `New chat` -> `Task` -> `Folders` -> `set_value` -> `Submit` -> `Rename`
-             and restores `PARENT_CONV_ID` when Gemini Desktop is frontmost).
-  - `agy`  : Headless `agy -p` executor following `SKILL.md` + `inject-prompt`.
-  - `auto` : Uses `cua` by default (falls back to `agy` if requested or if `NSOpenPanel` recovery needs it).
+  - `native-ax`: macOS native Swift `AXUIElement` + `CGEvent` background engine (`gemini-allow --ax-dispatch`,
+                 `--ax-rename`, `--ax-delete`), zero LLM tokens, zero clipboard, natively handles cold launch,
+                 window spawn, `Folders` menu, `NSOpenPanel` path mount, and sidebar right-click rename/delete.
+  - `cua`      : Explicit pure-Python `cua-driver` v0.73.7+ compatibility backend (`--backend cua`, or opt-in
+                 downgrade via `GEMINI_QUEUE_ALLOW_CUA_FALLBACK=1`).
+  - `agy`      : Headless `agy -p` executor following `SKILL.md` + `inject-prompt`.
+  - `auto`     : Closed-loop `native-ax` by default with zero `cua-driver` runtime dependency.
 
 Queue layout (under <state_dir>/dispatch-queue/):
   pending/<id>.json   waiting jobs
@@ -295,56 +297,88 @@ def _trace_step(step: str, **fields: Any) -> None:
     del _ACTIVE_TRACE[:-80]
 
 
+def resolve_screencapture_bin() -> Optional[str]:
+    env_bin = (os.environ.get("GEMINI_SCREENCAPTURE_BIN") or "").strip()
+    if env_bin and os.access(env_bin, os.X_OK):
+        return env_bin
+    if os.access("/usr/sbin/screencapture", os.X_OK):
+        return "/usr/sbin/screencapture"
+    return shutil.which("screencapture")
+
+
 def _capture_failure_screenshots(stem: str, fdir: Path) -> list[str]:
+    """Capture Gemini.app / NSOpenPanel failure screenshots via macOS native screencapture (zero cua_call)."""
     saved: list[str] = []
-    if not _ACTIVE_LAST_UI.get("pid") or not resolve_cua_bin():
+    sc_bin = resolve_screencapture_bin()
+    if not sc_bin:
         return saved
-    session = str(_ACTIVE_LAST_UI.get("session") or f"qdiag-{secrets.token_hex(3)}")
-    targets: list[tuple[str, int, int]] = []
-    if _ACTIVE_LAST_UI.get("pid") and _ACTIVE_LAST_UI.get("window_id"):
-        targets.append(("win", int(_ACTIVE_LAST_UI["pid"]), int(_ACTIVE_LAST_UI["window_id"])))
-    if _ACTIVE_LAST_UI.get("open_pid") and _ACTIVE_LAST_UI.get("open_wid"):
-        targets.append(("openpanel", int(_ACTIVE_LAST_UI["open_pid"]), int(_ACTIVE_LAST_UI["open_wid"])))
-    for tag, t_pid, t_wid in targets:
+
+    targets: list[tuple[str, int]] = []
+    seen_wids: set[int] = set()
+    seen_tags: set[str] = set()
+
+    def _add_target(base_tag: str, raw_wid: Any) -> None:
+        try:
+            wid = int(raw_wid)
+        except (TypeError, ValueError):
+            return
+        if wid <= 0 or wid in seen_wids:
+            return
+        tag = base_tag
+        idx = 2
+        while tag in seen_tags:
+            tag = f"{base_tag}{idx}"
+            idx += 1
+        if base_tag == "win" and idx > 3:
+            return
+        if base_tag == "openpanel" and idx > 2:
+            return
+        seen_wids.add(wid)
+        seen_tags.add(tag)
+        targets.append((tag, wid))
+
+    if _ACTIVE_LAST_UI.get("window_id"):
+        _add_target("win", _ACTIVE_LAST_UI.get("window_id"))
+    if _ACTIVE_LAST_UI.get("open_wid"):
+        _add_target("openpanel", _ACTIVE_LAST_UI.get("open_wid"))
+
+    live_window_probe_ok = False
+    if ("win" not in seen_tags or "openpanel" not in seen_tags) and resolve_gemini_allow_bin():
         with contextlib.suppress(Exception):
-            ok_ss, ss_data, _ = cua_call(
-                "get_window_state",
-                {
-                    "pid": t_pid,
-                    "window_id": t_wid,
-                    "include_screenshot": True,
-                    "include_accessibility_tree": False,
-                    "session": session,
-                },
-                timeout_s=6.0,
+            rc_w, w_data, _ = _run_gemini_allow_json(["--window-ids"], timeout_s=3.0)
+            if rc_w == 0 and isinstance(w_data, dict) and w_data.get("ok") is True:
+                live_window_probe_ok = True
+                for w in w_data.get("windows") or []:
+                    if not isinstance(w, dict):
+                        continue
+                    kind = "openpanel" if str(w.get("kind") or "") == "openpanel" else "win"
+                    _add_target(kind, w.get("window_id"))
+
+    for tag, t_wid in targets:
+        dst = fdir / f"{stem}_{tag}.png"
+        with contextlib.suppress(Exception):
+            res = subprocess.run(
+                [sc_bin, "-x", "-o", "-l", str(t_wid), str(dst)],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
             )
-            if not ok_ss or not isinstance(ss_data, dict):
-                continue
-            ss_obj = ss_data.get("screenshot")
-            src_path = str(
-                ss_data.get("screenshot_path")
-                or ss_data.get("image_path")
-                or (ss_obj.get("path") if isinstance(ss_obj, dict) else "")
-                or (ss_obj if isinstance(ss_obj, str) and ss_obj.startswith("/") else "")
-                or ""
-            ).strip()
-            b64_str = str(
-                ss_data.get("screenshot_base64")
-                or ss_data.get("image_base64")
-                or (ss_obj.get("data") or ss_obj.get("base64") if isinstance(ss_obj, dict) else "")
-                or (ss_obj if isinstance(ss_obj, str) and not ss_obj.startswith("/") and len(ss_obj) > 128 else "")
-                or ""
-            ).strip()
-            if src_path and os.path.isfile(src_path):
-                dst = fdir / f"{stem}_{tag}.png"
-                shutil.copyfile(src_path, dst)
+            if res.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
                 saved.append(str(dst))
-            elif b64_str:
-                if "," in b64_str[:64] and "base64" in b64_str[:64]:
-                    b64_str = b64_str.split(",", 1)[1]
-                dst = fdir / f"{stem}_{tag}.png"
-                dst.write_bytes(base64.b64decode(b64_str))
+
+    fullscreen_opt = (os.environ.get("GEMINI_QUEUE_SCREENSHOT_FULLSCREEN") or "").strip().lower() in ("1", "true", "yes", "on")
+    if not saved and not targets and (fullscreen_opt or live_window_probe_ok):
+        dst = fdir / f"{stem}_screen.png"
+        with contextlib.suppress(Exception):
+            res = subprocess.run(
+                [sc_bin, "-x", str(dst)],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+            )
+            if res.returncode == 0 and dst.is_file() and dst.stat().st_size > 0:
                 saved.append(str(dst))
+
     return saved
 
 
@@ -5885,7 +5919,7 @@ def build_executor_prompt(job: dict[str, Any], prompt_path: Path, workspace_ctx:
     )
 
 
-NATIVE_AX_FALLBACK_CODES = {
+OPT_IN_CUA_FALLBACK_CODES = {
     "need_open_panel",
     "menu_not_found",
     "sidebar_row_not_found",
@@ -5896,6 +5930,20 @@ NATIVE_AX_FALLBACK_CODES = {
     "native_ax_unavailable",
     "native_ax_timeout",
 }
+# Default `--backend auto` runs 100% closed-loop on `native-ax` without falling back to `cua-driver`.
+# Explicit on-demand downgrade is available via `--backend cua` or `GEMINI_QUEUE_ALLOW_CUA_FALLBACK=1`.
+NATIVE_AX_FALLBACK_CODES: set[str] = set()
+
+
+def should_fallback_native_ax_to_cua(requested_backend: str, error_code: str) -> bool:
+    req = (requested_backend or "auto").strip().lower()
+    code = (error_code or "").strip()
+    if req != "auto" or not code:
+        return False
+    allow_env = (os.environ.get("GEMINI_QUEUE_ALLOW_CUA_FALLBACK") or "").strip().lower() in ("1", "true", "yes", "on")
+    if allow_env:
+        return (code in OPT_IN_CUA_FALLBACK_CODES or code in NATIVE_AX_FALLBACK_CODES) and bool(resolve_cua_bin())
+    return (code in NATIVE_AX_FALLBACK_CODES) and bool(resolve_cua_bin())
 
 
 def resolve_executor_backend(requested: str = "auto") -> str:
@@ -5913,12 +5961,18 @@ def _run_gemini_allow_json(args: list[str], timeout_s: float = 25.0) -> tuple[in
     bin_path = resolve_gemini_allow_bin()
     if not bin_path:
         return 1, {"ok": False, "code": "native_ax_unavailable", "error": "gemini-allow binary not found"}, "gemini-allow not found"
+    env = os.environ.copy()
+    cur_home = env.get("HOME", "")
+    if "/.gemini/users/" in cur_home:
+        env["HOME"] = str(_real_user_home())
+    env.setdefault("GEMINI_DISPATCH_STATE_DIR", str(state_dir_path()))
     try:
         proc = subprocess.run(
             [bin_path] + args,
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            env=env,
         )
     except subprocess.TimeoutExpired:
         return 124, {"ok": False, "code": "native_ax_timeout", "error": f"gemini-allow {' '.join(args[:2])} timed out"}, "timeout"
@@ -5949,7 +6003,7 @@ def native_ax_dispatch_executor(
     for ed in job.get("extra_dirs") or []:
         if str(ed).strip():
             args.extend(["--extra-dir", str(ed)])
-    rc, data, err = _run_gemini_allow_json(args, timeout_s=35.0)
+    rc, data, err = _run_gemini_allow_json(args, timeout_s=55.0)
     status = str(data.get("status") or "")
     if rc == 0 and status == "dispatched":
         return 0, json.dumps(
@@ -7376,12 +7430,7 @@ def run_rename_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
                 if backend == "native-ax":
                     rc, out = native_ax_rename_executor(job, opts)
                     parsed_rn = parse_executor_output(out) or {}
-                    if (
-                        (opts.backend or "auto").strip().lower() == "auto"
-                        and rc != 0
-                        and parsed_rn.get("code") in NATIVE_AX_FALLBACK_CODES
-                        and resolve_cua_bin()
-                    ):
+                    if rc != 0 and should_fallback_native_ax_to_cua(opts.backend, str(parsed_rn.get("code") or "")):
                         log(f"QUEUE rename-fallback {jid} native-ax -> cua (code={parsed_rn.get('code')})")
                         rc, out = cua_rename_executor(job, opts)
                 else:
@@ -8353,12 +8402,7 @@ def run_delete_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
             if backend == "native-ax":
                 rc, out = native_ax_delete_executor(job, opts)
                 parsed_del = parse_executor_output(out) or {}
-                if (
-                    (opts.backend or "auto").strip().lower() == "auto"
-                    and rc != 0
-                    and parsed_del.get("code") in NATIVE_AX_FALLBACK_CODES
-                    and resolve_cua_bin()
-                ):
+                if rc != 0 and should_fallback_native_ax_to_cua(opts.backend, str(parsed_del.get("code") or "")):
                     log(f"QUEUE delete-fallback {jid} native-ax -> cua (code={parsed_del.get('code')})")
                     rc, out = cua_delete_executor(job, opts)
             else:
@@ -8486,17 +8530,29 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
             nat_res = parse_executor_output(out) or {}
             if nat_res.get("status") == "deferred_user_draft":
                 deferred_for_draft = True
+                captured_wctx = {"backend": "native-ax", "draft_preview": str(nat_res.get("detail") or "")}
                 ran_native = True
             elif (
-                (opts.backend or "auto").strip().lower() == "auto"
-                and rc != 0
+                rc != 0
                 and nat_res.get("status") != "quota_exhausted"
-                and nat_res.get("code") in NATIVE_AX_FALLBACK_CODES
-                and resolve_cua_bin()
+                and should_fallback_native_ax_to_cua(opts.backend, str(nat_res.get("code") or ""))
             ):
                 log(f"QUEUE dispatch-fallback {jid} native-ax -> cua (code={nat_res.get('code')})")
             else:
                 ran_native = True
+                if nat_res.get("status") not in ("dispatched", "quota_exhausted"):
+                    pre_err = extract_executor_error(out)
+                    pre_detail = str(nat_res.get("detail") or (f"rc={rc}: {pre_err}" if pre_err else f"rc={rc}"))[:300]
+                    if not QUOTA_BANNER_RE.search(pre_detail):
+                        record_failure_bundle(
+                            job,
+                            event="attempt_failed",
+                            reason=pre_detail,
+                            phase=read_phase(root, jid),
+                            elapsed=round(time.time() - started, 1),
+                            workspace_ctx={"backend": "native-ax", "code": nat_res.get("code")},
+                            capture_screenshots=True,
+                        )
 
         if not ran_native:
             with offscreen_gemini_workspace(jid, enabled=opts.use_agent_display) as workspace_ctx:
@@ -8777,14 +8833,16 @@ def cmd_selftest_agy(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if backend == "native-ax":
         rc_a, data_a, err_a = _run_gemini_allow_json(["--authorized-folders"], timeout_s=5.0)
         rc_s, data_s, err_s = _run_gemini_allow_json(["--list-sidebar"], timeout_s=8.0)
-        ok = bool(rc_a == 0 and data_a.get("ok") and rc_s == 0 and data_s.get("ok"))
+        sidebar_ready = bool((rc_s == 0 and data_s.get("ok")) or data_s.get("code") in ("gemini_not_running", "no_chat_window"))
+        ok = bool(rc_a == 0 and data_a.get("ok") and sidebar_ready)
         return (0 if ok else 1), {
             "ok": ok,
             "action": "selftest-agy",
             "backend": "native-ax",
             "authorized_folders_count": len(data_a.get("authorized_folders") or []),
             "sidebar_rows_count": int(data_s.get("count") or 0),
-            "error": err_a or err_s,
+            "sidebar_state": str(data_s.get("code") or ("ok" if data_s.get("ok") else "error")),
+            "error": "" if ok else (err_a or err_s),
         }
     if backend == "cua":
         ok_p, pdata, err_p = cua_call("check_permissions", {}, timeout_s=10.0)
