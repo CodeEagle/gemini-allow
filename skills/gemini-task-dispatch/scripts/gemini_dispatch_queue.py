@@ -3598,7 +3598,7 @@ def _required_folders(job: dict[str, Any]) -> list[str]:
         dirs.append(target_str)
     for extra in job.get("extra_dirs") or []:
         nd = norm_dir(str(extra))
-        if nd and nd not in dirs:
+        if nd and nd not in dirs and not any(_is_under_root(nd, existing) for existing in dirs):
             dirs.append(nd)
     return dirs
 
@@ -3920,7 +3920,7 @@ def _attach_one_folder_cua(
     if pre_els:
         ok, els, md = True, list(pre_els), ""
     else:
-        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, max_depth=12)
+        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, max_depth=None)
     if not ok:
         return False, f"cannot read composer before folder attach: {md}"
 
@@ -3935,7 +3935,7 @@ def _attach_one_folder_cua(
     folder_btn, is_exact = _find_folder_menu_button(els)
     if folder_btn is None:
         # Unfiltered fallback read in case the attached folder chip label was excluded by comp_q
-        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=2000, max_depth=12)
+        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=2200, max_depth=None)
         if ok_u and els_u:
             banner_u = "" if _is_ignore_quota_enabled() else _find_quota_banner(els_u, md_u)
             if banner_u:
@@ -3962,7 +3962,7 @@ def _attach_one_folder_cua(
                 timeout_s=10.0,
             )
             time.sleep(0.25)
-            ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, max_depth=12)
+            ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=1000, max_depth=None)
             if ok2:
                 els, md = els2, md2
                 banner = "" if _is_ignore_quota_enabled() else _find_quota_banner(els, md)
@@ -4256,7 +4256,10 @@ def _attach_one_folder_cua(
             is_layer101 = cand_layer == 101 and float(b.get("width") or 0) >= 200 and float(b.get("height") or 0) >= 100
             if popup_win is None and is_layer101:
                 popup_win = w
-            ok_pw, pw_els, pw_md = _read_elements(pid, cand_wid, session, max_elements=160, timeout_ms=450, max_depth=9)
+            ok_pw, pw_els, pw_md = _read_elements(pid, cand_wid, session, max_elements=800, timeout_ms=2000, max_depth=None)
+            if not pw_els and is_layer101:
+                time.sleep(0.18)
+                ok_pw, pw_els, pw_md = _read_elements(pid, cand_wid, session, max_elements=800, timeout_ms=2000, max_depth=None)
             popup_debug.append(
                 {
                     "window_id": cand_wid,
@@ -4277,7 +4280,7 @@ def _attach_one_folder_cua(
 
     if not recent_item and not add_item:
         ok_m, menu_els, menu_md = _read_elements(
-            pid, win_id, session, query=menu_q, max_elements=800, timeout_ms=1400, max_depth=14
+            pid, win_id, session, query=menu_q, max_elements=800, timeout_ms=1600, max_depth=None
         )
         if not ok_m and popup_win is None:
             _trace_step("folders_menu_read_failed", win_id=win_id, err=menu_md[:160])
@@ -4288,7 +4291,7 @@ def _attach_one_folder_cua(
                 target_menu_wid = win_id
 
     if not recent_item and not add_item:
-        ok_app, app_els, app_md = _read_elements(pid, None, session, query=menu_q, max_elements=800, timeout_ms=1200)
+        ok_app, app_els, app_md = _read_elements(pid, None, session, query=menu_q, max_elements=800, timeout_ms=1600, max_depth=None)
         if ok_app and app_els:
             recent_item, add_item = _find_menu_targets(app_els, is_popup_win=True)
             if recent_item or add_item:
@@ -5211,22 +5214,12 @@ def _attach_one_folder_cua(
     used_goto = ""
     goto_diag: list[dict[str, Any]] = []
     op_els: list[dict[str, Any]] = []
-    is_live_cua = getattr(cua_call, "__name__", "") == "cua_call"
-    goto_attempts: list[tuple[str, bool, bool, str, dict[str, Any], float]] = (
-        [
-            ("fg_cmd_shift_g", True, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
-            ("fg_focus_cmd_shift_g", True, True, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
-            ("fg_slash", True, True, "press_key", {"key": "/", "session": session}, 0.25),
-            ("bg_cmd_shift_g", False, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.18),
-        ]
-        if is_live_cua
-        else [
-            ("bg_cmd_shift_g", False, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.18),
-            ("fg_cmd_shift_g", True, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
-            ("fg_focus_cmd_shift_g", True, True, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
-            ("fg_slash", True, True, "press_key", {"key": "/", "session": session}, 0.25),
-        ]
-    )
+    goto_attempts: list[tuple[str, bool, bool, str, dict[str, Any], float]] = [
+        ("bg_cmd_shift_g", False, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.18),
+        ("fg_cmd_shift_g", True, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
+        ("fg_focus_cmd_shift_g", True, True, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
+        ("fg_slash", True, True, "press_key", {"key": "/", "session": session}, 0.25),
+    ]
     for goto_tag, is_fg, click_hdr, tool_name, payload, wait_s in goto_attempts:
         if is_fg:
             _ensure_panel_front_for_fg()
@@ -5414,15 +5407,48 @@ def _attach_one_folder_cua(
             if fg_val:
                 pf_readback = fg_val
 
-    _panel_action(
-        "press_key",
-        {"key": "return", "session": session},
-        target_pid=path_pid,
-        target_wid=path_wid,
-        prefer_fg=bool(is_live_cua or used_fg_type or used_goto.startswith("fg_")),
-        timeout_s=8.0,
-    )
-    time.sleep(0.38 if is_live_cua else 0.25)
+    clicked_goto_suggestion = False
+    if is_live_cua and not used_fg_type and not used_goto.startswith("fg_"):
+        _, sugg_els, _ = _read_elements(path_pid, path_wid, session, max_elements=350, timeout_ms=1100, max_depth=None)
+        pf_tok_cur = str(path_field.get("element_token") or "")
+        norm_target_p = folder_path.rstrip("/")
+        sugg_item = next(
+            (
+                e
+                for e in sugg_els
+                if str(e.get("element_token") or "") not in ("", pf_tok_cur)
+                and _el_role(e) in ("row", "axrow", "cell", "axcell", "button", "axbutton", "statictext", "axstatictext")
+                and (
+                    _el_label(e).strip().rstrip("/") == norm_target_p
+                    or str(e.get("value") or "").strip().rstrip("/") == norm_target_p
+                    or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in ("Go", "前往"))
+                )
+            ),
+            None,
+        )
+        if sugg_item is not None:
+            ok_sg, _, _ = cua_call(
+                "click",
+                {"target": {"kind": "window", "pid": path_pid, "window_id": path_wid}, "element_token": str(sugg_item["element_token"]), "session": session},
+                timeout_s=6.0,
+            )
+            clicked_goto_suggestion = bool(ok_sg)
+            if clicked_goto_suggestion:
+                time.sleep(0.28)
+    if not clicked_goto_suggestion:
+        _panel_action(
+            "press_key",
+            {"key": "return", "session": session},
+            target_pid=path_pid,
+            target_wid=path_wid,
+            prefer_fg=bool(used_fg_type or used_goto.startswith("fg_")),
+            timeout_s=8.0,
+        )
+        if not used_fg_type and not used_goto.startswith("fg_") and panel_svc_wins:
+            for svc_p, svc_w in panel_svc_wins[:2]:
+                if (svc_p, svc_w) != (path_pid, path_wid):
+                    _panel_action("press_key", {"key": "return", "session": session}, target_pid=svc_p, target_wid=svc_w, prefer_fg=False, timeout_s=4.0)
+    time.sleep(0.35 if is_live_cua else 0.25)
     _, _, path_pid2, path_wid2, pf_still = _read_open_panel_elements(after_shortcut=False)
     if pf_still is not None:
         still_val = str(pf_still.get("value") or "").strip()
@@ -5719,7 +5745,7 @@ def cua_direct_executor(
             timeout_s=5.0,
         )
         time.sleep(0.08)
-        ok_e, els, err_e = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, max_depth=12)
+        ok_e, els, err_e = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, max_depth=None)
     if not ok_e or not els:
         return 1, json.dumps(
             {"status": "failed", "detail": f"initial AX tree empty or unreadable (els={len(els)}, err={err_e})"},
@@ -5747,7 +5773,7 @@ def cua_direct_executor(
         if not (has_task_toggle and composer_fresh):
             if _ensure_sidebar_expanded(pid, win_id, session):
                 ok_sb_retry, els_sb_retry, _ = _read_elements(
-                    pid, win_id, session, query=_composer_query(), max_elements=800, max_depth=12
+                    pid, win_id, session, query=_composer_query(), max_elements=1000, max_depth=None
                 )
                 if ok_sb_retry and els_sb_retry:
                     els = els_sb_retry
@@ -5792,7 +5818,7 @@ def cua_direct_executor(
     ok_e2, els2, md2 = False, [], ""
     task_toggle = None
     for attempt_i in range(6):
-        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=1600, max_depth=12)
+        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=1800, max_depth=None)
         if ok_e2:
             task_toggle = next(
                 (e for e in els2 if _el_ident(e) == "chat-input-mode-assign" or TASK_MODE_RE.match(_el_label(e))),
@@ -5821,7 +5847,7 @@ def cua_direct_executor(
         )
         for attempt_j in range(5):
             time.sleep(0.18)
-            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=800, timeout_ms=1600, max_depth=12)
+            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=1800, max_depth=None)
             if ok_e2 and (_find_folder_menu_button(els2)[0] is not None or _find_quota_banner(els2, md2)):
                 break
 
