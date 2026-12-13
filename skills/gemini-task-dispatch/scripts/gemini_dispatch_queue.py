@@ -8351,6 +8351,21 @@ def cua_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
                 return y_lo_v <= xy[1] <= y_hi_v
 
             while len(deleted_items) < max_delete:
+                if deleted_items or failed_idents or scroll_steps > 0:
+                    early_yield = _should_yield_delete_batch(root_dir, opts, batch_started_at)
+                    if early_yield:
+                        _trace_step("batch_delete_yielded", reason=early_yield, deleted_so_far=len(deleted_items))
+                        if not is_secondary_win and parent_conv_ident and parent_conv_ident not in deleted_idents:
+                            _restore_selected_conversation(pid, win_id, parent_conv_ident, session)
+                        return 0, json.dumps(
+                            {
+                                "status": "yielded",
+                                "deleted_count": len(deleted_items),
+                                "deleted": deleted_items,
+                                "detail": early_yield,
+                            },
+                            ensure_ascii=False,
+                        )
                 ok_sb, sb_els, sb_md = _read_elements(pid, win_id, session, query="sidebar.conversation.", max_elements=500)
                 if not ok_sb:
                     return 1, json.dumps(
