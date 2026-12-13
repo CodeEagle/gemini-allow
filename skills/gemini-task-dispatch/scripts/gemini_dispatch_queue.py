@@ -4034,22 +4034,16 @@ def _attach_one_folder_cua(
         )
         if host_hit:
             return host_hit
-        title_hit = next(
-            (
-                w
-                for w in all_wins
-                if str(w.get("title") or "") in ("Open", "打开") or w.get("identifier") == "open-panel"
-            ),
-            None,
-        )
-        if title_hit:
-            return title_hit
+        # Never match another unrelated app's Open dialog (e.g. Finder/Xcode/Chrome); only accept XPC OpenAndSavePanelService
         return next(
             (
                 w
                 for w in all_wins
-                if "openandsavepanel" in re.sub(r"\s+", "", str(w.get("app_name") or "").lower())
-                or "面板服务" in str(w.get("app_name") or "")
+                if (
+                    "openandsavepanel" in re.sub(r"\s+", "", f"{w.get('app_name') or ''} {w.get('bundle_id') or ''} {w.get('owner_name') or ''}".lower())
+                    or "面板服务" in f"{w.get('app_name') or ''} {w.get('owner_name') or ''}"
+                )
+                and w.get("is_on_screen") is not False
             ),
             None,
         )
@@ -4150,24 +4144,28 @@ def _attach_one_folder_cua(
         },
         timeout_s=10.0,
     )
-    if not ok_ck and "attached sheet" in (ck_err or "").lower():
-        if _click_allow_sheet_early():
+    ck_err_low = (ck_err or "").lower()
+    if not ok_ck and ("attached sheet" in ck_err_low or "stale_element_token" in ck_err_low):
+        if "attached sheet" in ck_err_low:
+            _click_allow_sheet_early()
+        ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1800, max_depth=None)
+        if not ok_rf_s or not els_rf_s:
             ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=1800, max_depth=None)
-            if ok_rf_s and els_rf_s:
-                if _folder_chip_attached(els_rf_s, folder_path):
-                    return True, ""
-                fb_retry, _ = _find_folder_menu_button(els_rf_s)
-                if fb_retry and fb_retry.get("element_token"):
-                    folder_btn = fb_retry
-                    ok_ck, _, ck_err = cua_call(
-                        "click",
-                        {
-                            "target": {"kind": "window", "pid": pid, "window_id": win_id},
-                            "element_token": str(folder_btn["element_token"]),
-                            "session": session,
-                        },
-                        timeout_s=10.0,
-                    )
+        if ok_rf_s and els_rf_s:
+            if _folder_chip_attached(els_rf_s, folder_path):
+                return True, ""
+            fb_retry, _ = _find_folder_menu_button(els_rf_s)
+            if fb_retry and fb_retry.get("element_token"):
+                folder_btn = fb_retry
+                ok_ck, _, ck_err = cua_call(
+                    "click",
+                    {
+                        "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                        "element_token": str(folder_btn["element_token"]),
+                        "session": session,
+                    },
+                    timeout_s=10.0,
+                )
     time.sleep(0.2)
     home_norm = norm_dir(str(Path.home()))
     target_norm = norm_dir(folder_path)
@@ -4356,14 +4354,14 @@ def _attach_one_folder_cua(
         return bool(cnt >= 2 and cnt > before_chip_count)
 
     def _inspect_chip_state() -> tuple[bool, int]:
-        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1600, max_depth=12)
+        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1600, max_depth=None)
         if ok_v and v_els:
             cnt = _attached_folder_chip_count(v_els)
             if _chip_matches_or_collapsed(v_els, cnt):
                 return True, cnt
-            if cnt > 0 or any(FOLDERS_BTN_RE.match(_el_label(e)) for e in v_els if not _is_sidebar_el(e)):
-                return False, cnt
-        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=1800, max_depth=None)
+            if any(FOLDERS_BTN_RE.match(_el_label(e)) for e in v_els if not _is_sidebar_el(e)):
+                return False, 0
+        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=1800, max_depth=None)
         if ok_v2 and v_els2:
             cnt2 = _attached_folder_chip_count(v_els2)
             if _chip_matches_or_collapsed(v_els2, cnt2):
