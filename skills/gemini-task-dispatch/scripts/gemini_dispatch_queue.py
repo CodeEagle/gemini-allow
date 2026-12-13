@@ -5364,7 +5364,7 @@ def _attach_one_folder_cua(
             timeout_s=6.0,
         )
     is_live_cua = getattr(cua_call, "__name__", "") == "cua_call"
-    typed_dir_path = folder_path if folder_path.endswith("/") else f"{folder_path}/"
+    typed_dir_path = (folder_path.rstrip("/") or "/") if folder_path else folder_path
     pf_readback = ""
     ok_sv_pf, sv_pf_res = False, {}
     if not is_live_cua:
