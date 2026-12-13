@@ -3303,6 +3303,110 @@ class NSOpenPanelTruncationAndSecondaryWindowTests(unittest.TestCase):
         self.assertEqual(st["home_shortcuts"], 0)
         self.assertTrue(st["clicked_xpc"])
 
+    def test_upgrades_empty_xpc_open_panel_to_host_open_window(self) -> None:
+        """When XPC OpenAndSavePanelService (els=0) is initially picked, upgrade to host Open window (els>0)."""
+        home_dir = str(Path.home())
+        home_name = Path(home_dir).name
+        st = {
+            "open_panel": False,
+            "host_open_ready": False,
+            "list_calls": 0,
+            "goto_open": False,
+            "typed_path": "",
+            "chip": "Folders",
+            "cmd_shift_g_wids": [],
+        }
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 20.0):
+            if tool == "list_windows":
+                st["list_calls"] += 1
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if st["open_panel"]:
+                    if st["list_calls"] >= 6:
+                        st["host_open_ready"] = True
+                    if payload.get("pid") in (None, 999):
+                        wins.append({"window_id": 45601, "pid": 999, "layer": 0, "app_name": "Open and Save Panel Service", "title": "Open", "is_on_screen": True})
+                    if st["host_open_ready"] and payload.get("pid") in (None, 123):
+                        wins.append({"window_id": 45600, "pid": 123, "layer": 0, "app_name": "Gemini", "title": "Open", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "tok_add":
+                    st["open_panel"] = True
+                elif tok == "tok_ok":
+                    st["open_panel"] = False
+                    st["chip"] = home_name
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                tgt = payload.get("target") or {}
+                st["cmd_shift_g_wids"].append(tgt.get("window_id"))
+                if tgt.get("window_id") == 45600:
+                    st["goto_open"] = True
+                    return True, {"effect": "applied"}, ""
+                return False, {"code": "off_space_or_ax_unresolved"}, "off_space_or_ax_unresolved"
+            if tool == "set_value" and st["goto_open"]:
+                st["typed_path"] = str(payload.get("value") or "")
+                return True, {"effect": "applied"}, ""
+            if tool == "press_key" and payload.get("key") == "return" and st["goto_open"]:
+                st["goto_open"] = False
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 45601:
+                return True, [], "xpc_empty"
+            if wid == 45600:
+                if st["goto_open"]:
+                    return True, [{"role": "AXTextField", "identifier": "PathTextField", "value": st["typed_path"], "element_token": "tok_pf"}], "goto"
+                if st["typed_path"] == home_dir:
+                    return True, [{"role": "AXButton", "identifier": "OKButton", "label": "Open", "enabled": True, "element_token": "tok_ok"}], "ok_ready"
+                return True, [{"role": "AXOutline", "label": "Files", "element_token": "tok_tree"}], "host_open_tree"
+            if "Add new folder" in query:
+                return True, [{"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add"}], "menu"
+            return True, [{"role": "AXButton", "label": st["chip"], "enabled": True, "element_token": "tok_folders"}], st["chip"]
+
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(q, "cua_call", new=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            os.environ.pop("GEMINI_DISPATCH_FAST_PRE_GOTO", None)
+            ok_res, reason_res = q._attach_one_folder_cua(123, 1, home_dir, "s-upgrade-xpc-to-host")
+        self.assertTrue(ok_res, reason_res)
+        self.assertIn(45600, st["cmd_shift_g_wids"])
+        self.assertEqual(st["typed_path"], home_dir)
+
+    def test_deep_chip_verification_and_blocking_allow_sheet_self_heal(self) -> None:
+        """Verify chip at depth>12 (max_depth=None fallback) and self-heal when attached Allow sheet blocks Folders button."""
+        home_dir = str(Path.home())
+        home_name = Path(home_dir).name
+        st = {"sheet_blocking": True, "chip": "Folders"}
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 20.0):
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "tok_folders" and st["sheet_blocking"]:
+                    return False, {}, "stale_element_token: An attached sheet blocks this element"
+                if tok == "tok_allow":
+                    st["sheet_blocking"] = False
+                    st["chip"] = home_name
+                    return True, {"effect": "applied"}, ""
+            return True, {"windows": [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if "Allow" in query and st["sheet_blocking"]:
+                return True, [{"role": "AXButton", "label": "Allow", "enabled": True, "element_token": "tok_allow"}], "allow_sheet"
+            if st["chip"] == home_name and max_depth is not None and max_depth <= 12:
+                # Simulate deep SwiftUI hierarchy where composer chip is deeper than max_depth=12
+                return True, [], "shallow_truncated"
+            return True, [{"role": "AXButton", "label": st["chip"], "enabled": True, "element_token": "tok_folders"}], st["chip"]
+
+        with mock.patch.object(q, "cua_call", new=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            ok_res, reason_res = q._attach_one_folder_cua(123, 1, home_dir, "s-deep-chip-allow-heal")
+        self.assertTrue(ok_res, reason_res)
+        self.assertFalse(st["sheet_blocking"])
+
     def test_rc2_popup_win_coord_click_reopens_nsopenpanel_after_close_or_window_not_found(self) -> None:
         """Root Cause 2: layer-101 popup_win coordinate click reopens NSOpenPanel & refreshes open_wid when panel closes or hits window_not_found."""
         home_dir = str(Path.home())

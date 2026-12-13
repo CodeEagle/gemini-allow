@@ -4013,24 +4013,43 @@ def _attach_one_folder_cua(
             (
                 w
                 for w in (lw_data.get("windows") or [])
-                if isinstance(w, dict) and (str(w.get("title") or "") in ("Open", "打开") or w.get("identifier") == "open-panel")
+                if isinstance(w, dict)
+                and int(w.get("pid") or pid) == pid
+                and (str(w.get("title") or "") in ("Open", "打开") or w.get("identifier") == "open-panel")
             ),
             None,
         )
         if hit:
             return hit
         ok_lwa, lwa_data, _ = cua_call("list_windows", {"session": session}, timeout_s=6.0)
+        all_wins = [w for w in (lwa_data.get("windows") or []) if isinstance(w, dict)]
+        host_hit = next(
+            (
+                w
+                for w in all_wins
+                if int(w.get("pid") or 0) == pid
+                and (str(w.get("title") or "") in ("Open", "打开") or w.get("identifier") == "open-panel")
+            ),
+            None,
+        )
+        if host_hit:
+            return host_hit
+        title_hit = next(
+            (
+                w
+                for w in all_wins
+                if str(w.get("title") or "") in ("Open", "打开") or w.get("identifier") == "open-panel"
+            ),
+            None,
+        )
+        if title_hit:
+            return title_hit
         return next(
             (
                 w
-                for w in (lwa_data.get("windows") or [])
-                if isinstance(w, dict)
-                and (
-                    str(w.get("title") or "") in ("Open", "打开")
-                    or w.get("identifier") == "open-panel"
-                    or "openandsavepanel" in re.sub(r"\s+", "", str(w.get("app_name") or "").lower())
-                    or "面板服务" in str(w.get("app_name") or "")
-                )
+                for w in all_wins
+                if "openandsavepanel" in re.sub(r"\s+", "", str(w.get("app_name") or "").lower())
+                or "面板服务" in str(w.get("app_name") or "")
             ),
             None,
         )
@@ -4090,6 +4109,38 @@ def _attach_one_folder_cua(
         folder_btn=_el_label(folder_btn),
         buttons_before=_format_observed_buttons(els),
     )
+    def _click_allow_sheet_early() -> bool:
+        allow_labels = ("Allow", "允许", "Connect", "连接", "Trust", "信任")
+        allow_q = "action-button-1|Allow|允许|Connect|连接|Trust|信任"
+        _, a_els, _ = _read_elements(pid, win_id, session, query=allow_q, max_elements=150, timeout_ms=1100, max_depth=None)
+        a_btn = next(
+            (
+                e
+                for e in a_els
+                if (
+                    _el_ident(e) == "action-button-1"
+                    or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in allow_labels)
+                )
+                and e.get("enabled") is not False
+                and e.get("element_token")
+            ),
+            None,
+        )
+        if a_btn is None:
+            return False
+        cua_call(
+            "click",
+            {
+                "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                "element_token": str(a_btn["element_token"]),
+                "session": session,
+            },
+            timeout_s=8.0,
+        )
+        _trace_step("clicked_blocking_allow_sheet", win_id=win_id, label=_el_label(a_btn).strip())
+        time.sleep(0.25)
+        return True
+
     ok_ck, _, ck_err = cua_call(
         "click",
         {
@@ -4099,6 +4150,24 @@ def _attach_one_folder_cua(
         },
         timeout_s=10.0,
     )
+    if not ok_ck and "attached sheet" in (ck_err or "").lower():
+        if _click_allow_sheet_early():
+            ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=1800, max_depth=None)
+            if ok_rf_s and els_rf_s:
+                if _folder_chip_attached(els_rf_s, folder_path):
+                    return True, ""
+                fb_retry, _ = _find_folder_menu_button(els_rf_s)
+                if fb_retry and fb_retry.get("element_token"):
+                    folder_btn = fb_retry
+                    ok_ck, _, ck_err = cua_call(
+                        "click",
+                        {
+                            "target": {"kind": "window", "pid": pid, "window_id": win_id},
+                            "element_token": str(folder_btn["element_token"]),
+                            "session": session,
+                        },
+                        timeout_s=10.0,
+                    )
     time.sleep(0.2)
     home_norm = norm_dir(str(Path.home()))
     target_norm = norm_dir(folder_path)
@@ -4294,7 +4363,7 @@ def _attach_one_folder_cua(
                 return True, cnt
             if cnt > 0 or any(FOLDERS_BTN_RE.match(_el_label(e)) for e in v_els if not _is_sidebar_el(e)):
                 return False, cnt
-        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=1800, max_depth=12)
+        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=1800, max_depth=None)
         if ok_v2 and v_els2:
             cnt2 = _attached_folder_chip_count(v_els2)
             if _chip_matches_or_collapsed(v_els2, cnt2):
@@ -5116,6 +5185,27 @@ def _attach_one_folder_cua(
                 _ACTIVE_LAST_UI.pop("open_wid", None)
                 return False, "NSOpenPanel closed after Home shortcut and reopen failed"
 
+    def _maybe_upgrade_empty_open_panel(stage_reason: str) -> bool:
+        if pre_total_els > 0 and open_pid == pid:
+            return False
+        cand = _find_open_panel()
+        if (
+            cand is not None
+            and cand.get("window_id") is not None
+            and (int(cand.get("pid") or pid), int(cand["window_id"])) != (open_pid, open_wid)
+        ):
+            c_pid = int(cand.get("pid") or pid)
+            c_wid = int(cand["window_id"])
+            if c_pid == pid or pre_total_els == 0:
+                _, c_chk, _ = _read_elements(c_pid, c_wid, session, max_elements=50, timeout_ms=800, max_depth=None)
+                if c_chk:
+                    _refresh_open_panel_target(cand, stage_reason=stage_reason)
+                    return True
+        return False
+
+    if pre_total_els == 0 or open_pid != pid:
+        _maybe_upgrade_empty_open_panel("pre_goto_empty_panel")
+
     path_field: Optional[dict[str, Any]] = None
     path_pid = open_pid
     path_wid = open_wid
@@ -5165,6 +5255,25 @@ def _attach_one_folder_cua(
         time.sleep(wait_s)
         op_els, _, path_pid, path_wid, path_field = _read_open_panel_elements(after_shortcut=True)
         goto_diag.append({"tag": goto_tag, "ok": ok_gt, "err": err_gt[:100], "els": len(op_els), "extra_wins": list(last_extra_wins)})
+        if not path_field and not op_els and _maybe_upgrade_empty_open_panel(f"goto_empty:{goto_tag}"):
+            if is_fg:
+                _ensure_panel_front_for_fg()
+            if click_hdr:
+                _focus_open_panel_header()
+            ok_gt2, _, err_gt2 = _panel_action(
+                tool_name, payload, target_pid=open_pid, target_wid=open_wid, prefer_fg=is_fg, timeout_s=6.0
+            )
+            time.sleep(wait_s)
+            op_els, _, path_pid, path_wid, path_field = _read_open_panel_elements(after_shortcut=True)
+            goto_diag.append(
+                {
+                    "tag": f"{goto_tag}_upgraded",
+                    "ok": ok_gt2,
+                    "err": err_gt2[:100],
+                    "els": len(op_els),
+                    "extra_wins": list(last_extra_wins),
+                }
+            )
         if path_field:
             used_goto = goto_tag
             break
@@ -5431,8 +5540,8 @@ def _attach_one_folder_cua(
             )
         _trace_step("nsopenpanel_submit_fg_fallback", fg_clicked=fg_clicked)
 
-    for poll_idx in range(5):
-        time.sleep(0.22)
+    for poll_idx in range(10):
+        time.sleep(0.26)
         _click_allow_if_present()
         attached_ns, cnt_ns = _inspect_chip_state()
         if attached_ns:
@@ -5442,7 +5551,15 @@ def _attach_one_folder_cua(
             _trace_step("nsopenpanel_attached", poll_idx=poll_idx, after_cnt=cnt_ns)
             return True, ""
 
-    ok_end, end_els, _ = _read_elements(pid, win_id, session, max_elements=300, timeout_ms=1500)
+    ok_end, end_els, _ = _read_elements(pid, win_id, session, max_elements=400, timeout_ms=1500)
+    if ok_end and end_els:
+        cnt_end = _attached_folder_chip_count(end_els)
+        if _chip_matches_or_collapsed(end_els, cnt_end):
+            _restore_prev_front_app()
+            _ACTIVE_LAST_UI.pop("open_pid", None)
+            _ACTIVE_LAST_UI.pop("open_wid", None)
+            _trace_step("nsopenpanel_attached_end_fallback", after_cnt=cnt_end)
+            return True, ""
     still_open_end = _find_open_panel()
     _trace_step(
         "nsopenpanel_verify_failed",
