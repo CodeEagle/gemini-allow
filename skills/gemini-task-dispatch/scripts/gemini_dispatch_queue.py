@@ -1404,9 +1404,9 @@ def _read_elements(
     session: str,
     query: str = "",
     max_elements: int = 400,
-    timeout_ms: int = 5500,
+    timeout_ms: int = 9000,
     since: str = "",
-    max_depth: Optional[int] = 12,
+    max_depth: Optional[int] = 13,
 ) -> tuple[bool, list[dict[str, Any]], str]:
     args: dict[str, Any] = {
         "pid": pid,
@@ -1663,9 +1663,9 @@ def _inspect_window_draft_and_selected_conv(
             window_id,
             session,
             query=f"{_composer_query()}|sidebar.conversation.",
-            max_elements=800,
-            timeout_ms=5000,
-            max_depth=12,
+            max_elements=900,
+            timeout_ms=9000,
+            max_depth=13,
         )
     if not ok_comb:
         return False, "", set()
@@ -3982,7 +3982,7 @@ def _attach_one_folder_cua(
     if pre_els:
         ok, els, md = True, list(pre_els), ""
     else:
-        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=900, timeout_ms=5500, max_depth=12)
+        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=900, timeout_ms=9000, max_depth=13)
     if not ok:
         return False, f"cannot read composer before folder attach: {md}"
 
@@ -3996,8 +3996,8 @@ def _attach_one_folder_cua(
 
     folder_btn, is_exact = _find_folder_menu_button(els)
     if folder_btn is None and pre_els:
-        # pre_els may have been truncated; re-read composer directly with a generous 5.5s timeout
-        ok_f, els_f, md_f = _read_elements(pid, win_id, session, query=comp_q, max_elements=900, timeout_ms=5500, max_depth=12)
+        # pre_els may have been truncated; re-read composer directly with a generous 9s timeout
+        ok_f, els_f, md_f = _read_elements(pid, win_id, session, query=comp_q, max_elements=900, timeout_ms=9000, max_depth=13)
         if ok_f and els_f:
             if _folder_chip_attached(els_f, folder_path):
                 return True, ""
@@ -4006,7 +4006,7 @@ def _attach_one_folder_cua(
 
     if folder_btn is None:
         # Unfiltered fallback read in case the attached folder chip label was excluded by comp_q
-        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=5500, max_depth=12)
+        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=9000, max_depth=13)
         if ok_u and els_u:
             banner_u = "" if _is_ignore_quota_enabled() else _find_quota_banner(els_u, md_u)
             if banner_u:
@@ -4026,7 +4026,7 @@ def _attach_one_folder_cua(
         if task_toggle and task_toggle.get("element_token") and not _is_already_in_task_mode(task_toggle):
             _click_or_press_cua(pid, win_id, str(task_toggle["element_token"]), session, timeout_s=10.0)
             time.sleep(0.25)
-            ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=1000, timeout_ms=5500, max_depth=12)
+            ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=1000, timeout_ms=9000, max_depth=13)
             if ok2 and els2:
                 els, md = els2, md2
                 banner = "" if _is_ignore_quota_enabled() else _find_quota_banner(els, md)
@@ -4198,9 +4198,9 @@ def _attach_one_folder_cua(
     if not ok_ck and ("attached sheet" in ck_err_low or "stale_element_token" in ck_err_low):
         if "attached sheet" in ck_err_low:
             _click_allow_sheet_early()
-        ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=5000, max_depth=12)
+        ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=8000, max_depth=13)
         if not ok_rf_s or not els_rf_s:
-            ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=5000, max_depth=12)
+            ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=8000, max_depth=14)
         if ok_rf_s and els_rf_s:
             if _folder_chip_attached(els_rf_s, folder_path):
                 return True, ""
@@ -4323,7 +4323,7 @@ def _attach_one_folder_cua(
 
     if not recent_item and not add_item:
         ok_m, menu_els, menu_md = _read_elements(
-            pid, win_id, session, query=menu_q, max_elements=600, timeout_ms=1800, max_depth=22
+            pid, win_id, session, query=menu_q, max_elements=600, timeout_ms=8000, max_depth=15
         )
         if not ok_m and popup_win is None:
             _trace_step("folders_menu_read_failed", win_id=win_id, err=menu_md[:160])
@@ -4337,7 +4337,7 @@ def _attach_one_folder_cua(
                 target_menu_wid = win_id
 
     if not recent_item and not add_item:
-        ok_app, app_els, app_md = _read_elements(pid, None, session, query=menu_q, max_elements=600, timeout_ms=1800, max_depth=22)
+        ok_app, app_els, app_md = _read_elements(pid, None, session, query=menu_q, max_elements=600, timeout_ms=8000, max_depth=15)
         if ok_app and app_els:
             recent_item, add_item = _find_menu_targets(app_els, is_popup_win=True)
             if recent_item or add_item:
@@ -4396,14 +4396,14 @@ def _attach_one_folder_cua(
         return bool(cnt >= 2 and cnt > before_chip_count)
 
     def _inspect_chip_state() -> tuple[bool, int]:
-        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=5000, max_depth=12)
+        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=8500, max_depth=13)
         if ok_v and v_els:
             cnt = _attached_folder_chip_count(v_els)
             if _chip_matches_or_collapsed(v_els, cnt):
                 return True, cnt
             if any(FOLDERS_BTN_RE.match(_el_label(e)) for e in v_els if not _is_sidebar_el(e)):
                 return False, 0
-        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=5500, max_depth=12)
+        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=9000, max_depth=14)
         if ok_v2 and v_els2:
             cnt2 = _attached_folder_chip_count(v_els2)
             if _chip_matches_or_collapsed(v_els2, cnt2):
@@ -4425,7 +4425,7 @@ def _attach_one_folder_cua(
                 and str(w.get("title") or "").strip() not in ("Open", "打开")
             ):
                 return w
-        ok_r, r_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=5000, max_depth=12)
+        ok_r, r_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=8500, max_depth=13)
         if not ok_r:
             return None
         fb, _ = _find_folder_menu_button(r_els)
@@ -4495,22 +4495,14 @@ def _attach_one_folder_cua(
                     r_tog = _find_menu_targets(rt_els, is_popup_win=True)[0]
             if r_tog is None:
                 tog_wid = win_id
-                ok_rt, rt_els, _ = _read_elements(pid, win_id, session, query=menu_q, max_elements=400, timeout_ms=1500, max_depth=22)
+                ok_rt, rt_els, _ = _read_elements(pid, win_id, session, query=menu_q, max_elements=400, timeout_ms=8000, max_depth=15)
                 if ok_rt and rt_els:
                     has_open_tog = (reopened_tog is not None) or any(
                         _el_ident(e) == "performAction" or ADD_FOLDER_RE.search(_el_label(e)) for e in rt_els
                     )
                     r_tog = _find_menu_targets(rt_els, is_popup_win=has_open_tog)[0]
             if r_tog and r_tog.get("element_token"):
-                cua_call(
-                    "click",
-                    {
-                        "target": {"kind": "window", "pid": pid, "window_id": tog_wid},
-                        "element_token": str(r_tog["element_token"]),
-                        "session": session,
-                    },
-                    timeout_s=10.0,
-                )
+                _click_or_press_cua(pid, tog_wid, str(r_tog["element_token"]), session, timeout_s=10.0)
                 time.sleep(0.2)
                 _click_allow_if_present()
                 cua_call(
@@ -4541,11 +4533,11 @@ def _attach_one_folder_cua(
             if reopened_pop_local is not None:
                 popup_win = reopened_pop_local
                 target_menu_wid = int(reopened_pop_local["window_id"])
-                ok_rp, rp_els, _ = _read_elements(pid, target_menu_wid, session, max_elements=250, timeout_ms=900, max_depth=18)
+                ok_rp, rp_els, _ = _read_elements(pid, target_menu_wid, session, max_elements=250, timeout_ms=1200, max_depth=18)
                 if ok_rp and rp_els:
                     _, add_item = _find_menu_targets(rp_els, is_popup_win=True)
             if add_item is None:
-                ok_rm, rm_els, _ = _read_elements(pid, win_id, session, query=menu_q, max_elements=400, timeout_ms=1500, max_depth=22)
+                ok_rm, rm_els, _ = _read_elements(pid, win_id, session, query=menu_q, max_elements=400, timeout_ms=8000, max_depth=15)
                 if ok_rm and rm_els:
                     has_open_rm = (reopened_pop_local is not None) or any(
                         _el_ident(e) == "performAction" or ADD_FOLDER_RE.search(_el_label(e)) for e in rm_els
@@ -4554,20 +4546,14 @@ def _attach_one_folder_cua(
                     if add_item is not None:
                         target_menu_wid = win_id
             if add_item is None and reopened_pop_local is None:
-                ok_ra, ra_els, _ = _read_elements(pid, None, session, query=menu_q, max_elements=400, timeout_ms=1500, max_depth=22)
+                ok_ra, ra_els, _ = _read_elements(pid, None, session, query=menu_q, max_elements=400, timeout_ms=8000, max_depth=15)
                 if ok_ra and ra_els:
                     _, add_item = _find_menu_targets(ra_els, is_popup_win=True)
 
         found_open: Optional[dict[str, Any]] = None
         if add_item and add_item.get("element_token"):
-            pop_click_ok, _, pop_click_err = cua_call(
-                "click",
-                {
-                    "target": {"kind": "window", "pid": pid, "window_id": target_menu_wid},
-                    "element_token": str(add_item["element_token"]),
-                    "session": session,
-                },
-                timeout_s=10.0,
+            pop_click_ok, _, pop_click_err = _click_or_press_cua(
+                pid, target_menu_wid, str(add_item["element_token"]), session, timeout_s=10.0
             )
             for wait_p in (0.25, 0.25):
                 time.sleep(wait_p)
@@ -4580,8 +4566,11 @@ def _attach_one_folder_cua(
             # (`popup_bg` on layer-101 is always refused with off_space_or_ax_unresolved; `main_bg` succeeds directly.)
             strategies = (
                 ("main_bg", 95.0),
+                ("main_bg", 52.0),
+                ("main_bg", 26.0),
                 ("main_fg", 95.0),
                 ("main_fg", 52.0),
+                ("main_fg", 26.0),
             )
             if main_win_cached is None:
                 ok_lwm3, lwm3, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=6.0)
@@ -5857,7 +5846,7 @@ def cua_direct_executor(
     ok_e2, els2, md2 = False, [], ""
     task_toggle = None
     for attempt_i in range(6):
-        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=5000, max_depth=12)
+        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=9000, max_depth=13)
         if ok_e2:
             task_toggle = next(
                 (e for e in els2 if _el_ident(e) == "chat-input-mode-assign" or TASK_MODE_RE.match(_el_label(e))),
@@ -5885,21 +5874,14 @@ def cua_direct_executor(
         _trace_step("task_mode_toggle", ok=ok_tt, err=err_tt[:120])
         for attempt_j in range(5):
             time.sleep(0.18)
-            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=5000, max_depth=12)
+            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=9000, max_depth=13)
             if ok_e2 and (_find_folder_menu_button(els2)[0] is not None or _find_quota_banner(els2, md2)):
                 break
 
     detected_banner = _find_quota_banner(els2, md2)
-    if _is_ignore_quota_enabled():
-        has_non_hydrogen_picker = any(
-            not _is_sidebar_el(e)
-            and ("choose model" in _el_label(e).lower() or "选择模型" in _el_label(e))
-            and "hydrogen" not in _el_label(e).lower()
-            for e in els2
-        )
-        if detected_banner or has_non_hydrogen_picker:
-            ok_hyd, els2, hyd_note = _ensure_hydrogen_model_cua(pid, win_id, session, els2)
-            _trace_step("ignore_quota_hydrogen_fallback", banner=detected_banner, ok_hyd=ok_hyd, note=hyd_note)
+    if _is_ignore_quota_enabled() and detected_banner:
+        ok_hyd, els2, hyd_note = _ensure_hydrogen_model_cua(pid, win_id, session, els2)
+        _trace_step("ignore_quota_hydrogen_fallback", banner=detected_banner, ok_hyd=ok_hyd, note=hyd_note)
     else:
         if detected_banner:
             return 0, json.dumps(

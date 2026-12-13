@@ -4713,7 +4713,7 @@ class NativeAXBackendTests(unittest.TestCase):
                     return True, {"elements": []}, ""
                 q_str = str(payload.get("query") or "")
                 if "Add new folder" in q_str:
-                    self.assertEqual(payload.get("max_depth"), 22)
+                    self.assertEqual(payload.get("max_depth"), 15)
                     return True, {
                         "elements": [
                             {"role": "AXRow", "label": "pocket-platform — /Volumes/ORICO/Development/Github/pocket-platform", "element_token": "e_row_pp"},
