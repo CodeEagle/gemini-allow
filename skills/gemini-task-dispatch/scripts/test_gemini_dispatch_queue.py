@@ -4619,7 +4619,7 @@ class NativeAXBackendTests(unittest.TestCase):
             self.assertEqual(out["conversation_id"], "c_fb_1")
             m_cua.assert_called_once()
 
-    def test_native_ax_prunes_covered_home_and_extra_dirs(self) -> None:
+    def test_native_ax_prunes_redundant_child_extra_dirs_but_keeps_required_mounts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             base = Path(td).resolve()
             repo = base / "repo"
@@ -4629,10 +4629,9 @@ class NativeAXBackendTests(unittest.TestCase):
                 d.mkdir(parents=True, exist_ok=True)
             prompt_file = base / "p.txt"
             prompt_file.write_text("do work", encoding="utf-8")
-            home_norm = q.norm_dir(str(q._real_user_home()))
             job = {
                 "id": "q_cov_1",
-                "title": "[进行中][Demo]裁剪已授权辅助目录",
+                "title": "[进行中][Demo]保留会话级挂载并裁剪冗余子目录",
                 "dir": str(repo),
                 "needs_home": True,
                 "extra_dirs": [str(ext), str(ext_sub)],
@@ -4643,17 +4642,14 @@ class NativeAXBackendTests(unittest.TestCase):
                 captured_args.extend(args)
                 return 0, {"ok": True, "status": "dispatched", "conversation_id": "c_cov1", "title": job["title"]}, ""
 
-            cov_payload = {
-                "checked": True,
-                "covered": {home_norm: home_norm, q.norm_dir(str(ext)): q.norm_dir(str(ext))},
-                "uncovered_dirs": [q.norm_dir(str(repo))],
-            }
-            with mock.patch.object(q, "check_dirs_mount_coverage", return_value=cov_payload), \
-                 mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_run):
+            with mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_run):
                 rc, raw = q.native_ax_dispatch_executor(job, prompt_file, q.Options(use_guard=False))
             self.assertEqual(rc, 0)
-            self.assertIn("--no-home", captured_args)
-            self.assertNotIn("--extra-dir", captured_args)
+            self.assertNotIn("--no-home", captured_args)
+            self.assertEqual(
+                [captured_args[i + 1] for i, a in enumerate(captured_args) if a == "--extra-dir"],
+                [q.norm_dir(str(ext))],
+            )
             self.assertEqual(json.loads(raw)["conversation_id"], "c_cov1")
 
     def test_hydrogen_badge_not_mistaken_for_attached_folder_chip(self) -> None:
@@ -4693,37 +4689,66 @@ class NativeAXBackendTests(unittest.TestCase):
             self.assertEqual([j["id"] for j in ready1], ["q_future_wt"])
             self.assertNotIn("q_future_wt", skipped1)
 
-    def test_attach_one_folder_skips_openpanel_when_covered_and_not_in_recent(self) -> None:
-        pressed_keys: list[str] = []
+    def test_attach_one_folder_clicks_popover_row_in_main_window_without_openpanel(self) -> None:
+        state = {"attached": False}
+        clicked_tokens: list[tuple[int, str]] = []
 
         def fake_cua(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                return True, {
+                    "windows": [
+                        {"window_id": 100, "pid": 42, "layer": 0, "is_on_screen": True},
+                        {
+                            "window_id": 104432,
+                            "pid": 42,
+                            "layer": 101,
+                            "is_on_screen": True,
+                            "bounds": {"x": 200, "y": 400, "width": 320, "height": 260},
+                        },
+                    ]
+                }, ""
             if tool == "get_window_state":
+                wid = payload.get("window_id")
+                if wid == 104432:
+                    return True, {"elements": []}, ""
+                q_str = str(payload.get("query") or "")
+                if "Add new folder" in q_str:
+                    self.assertEqual(payload.get("max_depth"), 22)
+                    return True, {
+                        "elements": [
+                            {"role": "AXRow", "label": "pocket-platform — /Volumes/ORICO/Development/Github/pocket-platform", "element_token": "e_row_pp"},
+                            {"role": "AXButton", "label": "Add new folder…", "identifier": "performAction", "element_token": "e_add"},
+                        ]
+                    }, ""
+                chip_lbl = "pocket-platform" if state["attached"] else "Folders"
                 return True, {
                     "elements": [
                         {"role": "AXButton", "label": "Attach", "element_token": "e1"},
-                        {"role": "AXButton", "label": "Folders", "element_token": "e2"},
+                        {"role": "AXButton", "label": chip_lbl, "element_token": "e2"},
                         {"role": "AXButton", "label": "Hydrogen", "element_token": "e3"},
                         {"role": "AXButton", "label": "Choose model", "element_token": "e4"},
                     ]
                 }, ""
-            if tool == "list_windows":
-                return True, {"windows": [{"window_id": 100, "pid": 42, "layer": 0}]}, ""
-            if tool == "press_key":
-                pressed_keys.append(str(payload.get("key") or ""))
+            if tool == "click":
+                tgt_wid = int((payload.get("target") or {}).get("window_id") or 0)
+                tok = str(payload.get("element_token") or "")
+                clicked_tokens.append((tgt_wid, tok))
+                if tok == "e_row_pp":
+                    state["attached"] = True
                 return True, {}, ""
             return True, {}, ""
 
-        with mock.patch.object(q, "cua_call", side_effect=fake_cua):
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), mock.patch.object(q.time, "sleep"):
             ok, reason = q._attach_one_folder_cua(
                 42,
                 100,
                 "/Volumes/ORICO/Development/Github/pocket-platform",
                 "sess1",
-                allow_covered_openpanel_skip=True,
             )
-        self.assertTrue(ok)
+        self.assertTrue(ok, reason)
         self.assertEqual(reason, "")
-        self.assertIn("escape", pressed_keys)
+        self.assertIn((100, "e_row_pp"), clicked_tokens)
+        self.assertNotIn((100, "e_add"), clicked_tokens)
 
 
 if __name__ == "__main__":
