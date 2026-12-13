@@ -4042,6 +4042,7 @@ def _attach_one_folder_cua(
                 if (
                     "openandsavepanel" in re.sub(r"\s+", "", f"{w.get('app_name') or ''} {w.get('bundle_id') or ''} {w.get('owner_name') or ''}".lower())
                     or "面板服务" in f"{w.get('app_name') or ''} {w.get('owner_name') or ''}"
+                    or (w.get("identifier") == "open-panel" and not (w.get("app_name") or w.get("bundle_id") or w.get("owner_name")))
                 )
                 and w.get("is_on_screen") is not False
             ),
@@ -5210,12 +5211,22 @@ def _attach_one_folder_cua(
     used_goto = ""
     goto_diag: list[dict[str, Any]] = []
     op_els: list[dict[str, Any]] = []
-    goto_attempts: list[tuple[str, bool, bool, str, dict[str, Any], float]] = [
-        ("bg_cmd_shift_g", False, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.18),
-        ("fg_cmd_shift_g", True, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
-        ("fg_focus_cmd_shift_g", True, True, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
-        ("fg_slash", True, True, "press_key", {"key": "/", "session": session}, 0.25),
-    ]
+    is_live_cua = getattr(cua_call, "__name__", "") == "cua_call"
+    goto_attempts: list[tuple[str, bool, bool, str, dict[str, Any], float]] = (
+        [
+            ("fg_cmd_shift_g", True, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
+            ("fg_focus_cmd_shift_g", True, True, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
+            ("fg_slash", True, True, "press_key", {"key": "/", "session": session}, 0.25),
+            ("bg_cmd_shift_g", False, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.18),
+        ]
+        if is_live_cua
+        else [
+            ("bg_cmd_shift_g", False, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.18),
+            ("fg_cmd_shift_g", True, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
+            ("fg_focus_cmd_shift_g", True, True, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
+            ("fg_slash", True, True, "press_key", {"key": "/", "session": session}, 0.25),
+        ]
+    )
     for goto_tag, is_fg, click_hdr, tool_name, payload, wait_s in goto_attempts:
         if is_fg:
             _ensure_panel_front_for_fg()
@@ -5408,10 +5419,10 @@ def _attach_one_folder_cua(
         {"key": "return", "session": session},
         target_pid=path_pid,
         target_wid=path_wid,
-        prefer_fg=bool(used_fg_type or used_goto.startswith("fg_")),
+        prefer_fg=bool(is_live_cua or used_fg_type or used_goto.startswith("fg_")),
         timeout_s=8.0,
     )
-    time.sleep(0.25)
+    time.sleep(0.38 if is_live_cua else 0.25)
     _, _, path_pid2, path_wid2, pf_still = _read_open_panel_elements(after_shortcut=False)
     if pf_still is not None:
         still_val = str(pf_still.get("value") or "").strip()
