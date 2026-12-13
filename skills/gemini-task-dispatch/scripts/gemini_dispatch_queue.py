@@ -5014,10 +5014,10 @@ def _attach_one_folder_cua(
                         prev_front_pid = int(app["pid"])
                     break
         if is_live_cua:
-            # Activate Gemini.app persistently WITHOUT raising win_id over its NSRemoteOpenPanel focus-proxy sheet.
-            ok_btf, _, _ = cua_call("bring_to_front", {"pid": pid, "session": session}, timeout_s=5.0)
+            # Persistently activate Gemini.app + focus-proxy win_id (with its attached NSRemoteOpenPanel sheet).
+            ok_btf, _, _ = cua_call("bring_to_front", {"pid": pid, "window_id": win_id, "session": session}, timeout_s=5.0)
             if not ok_btf:
-                cua_call("bring_to_front", {"pid": pid, "window_id": win_id, "session": session}, timeout_s=5.0)
+                cua_call("bring_to_front", {"pid": pid, "session": session}, timeout_s=5.0)
         else:
             ok_btf, _, _ = cua_call("bring_to_front", {"pid": open_pid, "window_id": open_wid, "session": session}, timeout_s=5.0)
             if not ok_btf:
@@ -5079,10 +5079,12 @@ def _attach_one_folder_cua(
         # On live macOS XPC NSRemoteOpenPanel, window-targeted delivery_mode='foreground' raises win_id
         # and restores the prior app after EVERY call, immediately dismissing transient GoToFolder popovers.
         # Route keyboard input via primary desktop HID while Gemini.app remains persistently frontmost.
-        if is_live_cua and prefer_fg and "element_token" not in base_payload and tool_name in ("hotkey", "type_text", "press_key"):
+        force_win_fg = bool(base_payload.get("_force_win_fg"))
+        base_payload = {k: v for k, v in base_payload.items() if k != "_force_win_fg"}
+        if is_live_cua and prefer_fg and not force_win_fg and "element_token" not in base_payload and tool_name in ("hotkey", "type_text", "press_key"):
             _ensure_panel_front_for_fg()
-            dt_payload = {k: v for k, v in base_payload.items() if k != "delivery_mode"}
-            dt_payload["target"] = {"kind": "desktop", "display_id": "primary"}
+            dt_payload = {k: v for k, v in base_payload.items() if k not in ("delivery_mode", "target", "pid", "window_id")}
+            dt_payload["scope"] = "desktop"
             ok_dt, d_dt, e_dt = cua_call(tool_name, dt_payload, timeout_s=timeout_s)
             if ok_dt:
                 return ok_dt, d_dt, e_dt
@@ -5267,6 +5269,7 @@ def _attach_one_folder_cua(
     op_els: list[dict[str, Any]] = []
     goto_attempts: list[tuple[str, bool, bool, str, dict[str, Any], float]] = (
         [
+            ("fg_win_cmd_shift_g", True, False, "hotkey", {"keys": ["cmd", "shift", "g"], "_force_win_fg": True, "session": session}, 0.32),
             ("fg_cmd_shift_g", True, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.30),
             ("fg_focus_cmd_shift_g", True, True, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.30),
             ("fg_slash", True, True, "press_key", {"key": "/", "session": session}, 0.25),
@@ -5432,11 +5435,12 @@ def _attach_one_folder_cua(
         else:
             used_fg_type = True
             _ensure_panel_front_for_fg()
-            cua_call(
-                "set_value",
-                {"pid": path_pid, "element_token": str(path_field["element_token"]), "value": "", "session": session},
-                timeout_s=4.0,
-            )
+            if not is_live_cua:
+                cua_call(
+                    "set_value",
+                    {"pid": path_pid, "element_token": str(path_field["element_token"]), "value": "", "session": session},
+                    timeout_s=4.0,
+                )
             _panel_action(
                 "hotkey",
                 {"keys": ["cmd", "a"], "session": session},
@@ -5445,18 +5449,19 @@ def _attach_one_folder_cua(
                 prefer_fg=True,
                 timeout_s=6.0,
             )
-            _panel_action(
-                "press_key",
-                {"key": "delete", "session": session},
-                target_pid=path_pid,
-                target_wid=path_wid,
-                prefer_fg=True,
-                timeout_s=4.0,
-            )
+            if not is_live_cua:
+                _panel_action(
+                    "press_key",
+                    {"key": "delete", "session": session},
+                    target_pid=path_pid,
+                    target_wid=path_wid,
+                    prefer_fg=True,
+                    timeout_s=4.0,
+                )
             _panel_action(
                 "type_text",
                 (
-                    {"text": typed_dir_path, "delay_ms": 4, "session": session}
+                    {"text": typed_dir_path, "delay_ms": 6, "literal": True, "session": session}
                     if is_live_cua
                     else {"text": folder_path, "session": session}
                 ),
@@ -5465,9 +5470,18 @@ def _attach_one_folder_cua(
                 prefer_fg=True,
                 timeout_s=8.0,
             )
-            time.sleep(0.15)
+            time.sleep(0.18)
             _, _, _, _, pf_after_fg = _read_open_panel_elements(after_shortcut=False)
             fg_val = str((pf_after_fg or {}).get("value") or "").strip()
+            if is_live_cua and pf_after_fg is not None and fg_val.rstrip("/") != typed_dir_path.rstrip("/"):
+                cua_call(
+                    "set_value",
+                    {"pid": path_pid, "element_token": str(pf_after_fg["element_token"]), "value": typed_dir_path, "session": session},
+                    timeout_s=6.0,
+                )
+                time.sleep(0.15)
+                _, _, _, _, pf_after_fg = _read_open_panel_elements(after_shortcut=False)
+                fg_val = str((pf_after_fg or {}).get("value") or "").strip()
             if fg_val:
                 pf_readback = fg_val
 
@@ -5620,15 +5634,7 @@ def _attach_one_folder_cua(
         ok_target=(ok_pid, ok_wid) if ok_btn else None,
     )
     if ok_btn:
-        cua_call(
-            "click",
-            {
-                "target": {"kind": "window", "pid": ok_pid, "window_id": ok_wid},
-                "element_token": str(ok_btn["element_token"]),
-                "session": session,
-            },
-            timeout_s=8.0,
-        )
+        _click_or_press_cua(ok_pid, ok_wid, str(ok_btn["element_token"]), session, timeout_s=8.0)
     time.sleep(0.25)
     _click_allow_if_present()
     attached_ns, cnt_ns = _inspect_chip_state()
