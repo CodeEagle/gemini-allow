@@ -683,8 +683,10 @@ def resolve_authorized_folders(timeout_s: float = 1.5) -> Optional[dict[str, Any
     if not bin_path:
         return None
     try:
+        auth_env = dict(os.environ, HOME=str(_real_user_home()))
         res = subprocess.run(
             [bin_path, "--authorized-folders"],
+            env=auth_env,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -1434,17 +1436,21 @@ def _read_elements(
 
 
 def _composer_query(*extra: str) -> str:
-    """Strict composer/toolbar AX query (avoids broad words like Task/Send/Gemini that match sidebar titles)."""
+    """Strict composer/toolbar AX query (paired with max_depth=12/13 so WebView/Notebook subtrees never starve composer buttons)."""
     parts = [
         "sidebar.conversation.",
         "chat_input_text_field",
         "chat-input-mode-assign",
         "Folders",
+        "folders",
         "folder",
         "文件夹",
+        "个文件夹",
         "Home",
         "~",
         "Attach",
+        "Remove",
+        "移除",
         "send_button",
         "Assign a task",
         "分配任务",
@@ -1462,6 +1468,9 @@ def _composer_query(*extra: str) -> str:
         "上限",
         "恢复",
     ]
+    home_base = Path(_real_user_home()).name.strip()
+    if home_base:
+        parts.append(re.escape(home_base))
     for item in extra:
         s = (item or "").strip()
         if s:
@@ -1516,7 +1525,7 @@ def _pick_verified_gemini_window(
         except (TypeError, ValueError):
             pass
         wid = int(w["window_id"])
-        ok, els, md = _read_elements(pid, wid, session, query=_composer_query(), max_elements=800, max_depth=12)
+        ok, els, md = _read_elements(pid, wid, session, query=f"{_composer_query()}|sidebar.conversation.", max_elements=800, max_depth=12)
         if not ok or not els:
             ok, els, md = _read_elements(pid, wid, session, query="sidebar.conversation.", max_elements=500)
         if not ok or not els:
@@ -2201,7 +2210,11 @@ def eligible_jobs(
             if not allow_dispatch:
                 skipped[jid] = "dispatch_gated"
                 continue
-            if norm_dir(str(job.get("dir") or "")) in busy:
+            target_dir = norm_dir(str(job.get("dir") or ""))
+            if (opts.executor is None or job.get("wait_for_dir")) and target_dir and not Path(target_dir).is_dir():
+                skipped[jid] = "dir_not_ready"
+                continue
+            if target_dir in busy:
                 skipped[jid] = "worktree_busy"
                 continue
         ready.append(job)
@@ -3862,6 +3875,10 @@ def _find_folder_menu_button(els: list[dict[str, Any]]) -> tuple[Optional[dict[s
                 or "共享屏幕" in lbl_low
                 or "choose model" in lbl_low
                 or "选择模型" in lbl_low
+                or "hydrogen" in lbl_low
+                or "carbon" in lbl_low
+                or "oxygen" in lbl_low
+                or lbl_low in ("pro", "flash", "2.5 pro", "2.5 flash")
                 or "microphone" in lbl_low
                 or "麦克风" in lbl_low
                 or ident in ("send_button", "chat-input-mode-assign")
@@ -3914,13 +3931,14 @@ def _attach_one_folder_cua(
     session: str,
     *,
     pre_els: Optional[list[dict[str, Any]]] = None,
+    allow_covered_openpanel_skip: bool = False,
 ) -> tuple[bool, str]:
     basename = Path(folder_path).name
     comp_q = _composer_query(basename)
     if pre_els:
         ok, els, md = True, list(pre_els), ""
     else:
-        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, max_depth=None)
+        ok, els, md = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, max_depth=13)
     if not ok:
         return False, f"cannot read composer before folder attach: {md}"
 
@@ -3935,7 +3953,7 @@ def _attach_one_folder_cua(
     folder_btn, is_exact = _find_folder_menu_button(els)
     if folder_btn is None:
         # Unfiltered fallback read in case the attached folder chip label was excluded by comp_q
-        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=2200, max_depth=None)
+        ok_u, els_u, md_u = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=2000, max_depth=12)
         if ok_u and els_u:
             banner_u = "" if _is_ignore_quota_enabled() else _find_quota_banner(els_u, md_u)
             if banner_u:
@@ -3962,7 +3980,7 @@ def _attach_one_folder_cua(
                 timeout_s=10.0,
             )
             time.sleep(0.25)
-            ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=1000, max_depth=None)
+            ok2, els2, md2 = _read_elements(pid, win_id, session, query=comp_q, max_elements=1000, max_depth=13)
             if ok2:
                 els, md = els2, md2
                 banner = "" if _is_ignore_quota_enabled() else _find_quota_banner(els, md)
@@ -4107,7 +4125,7 @@ def _attach_one_folder_cua(
     def _click_allow_sheet_early() -> bool:
         allow_labels = ("Allow", "允许", "Connect", "连接", "Trust", "信任")
         allow_q = "action-button-1|Allow|允许|Connect|连接|Trust|信任"
-        _, a_els, _ = _read_elements(pid, win_id, session, query=allow_q, max_elements=150, timeout_ms=1100, max_depth=None)
+        _, a_els, _ = _read_elements(pid, win_id, session, query=allow_q, max_elements=150, timeout_ms=1100, max_depth=14)
         a_btn = next(
             (
                 e
@@ -4149,9 +4167,9 @@ def _attach_one_folder_cua(
     if not ok_ck and ("attached sheet" in ck_err_low or "stale_element_token" in ck_err_low):
         if "attached sheet" in ck_err_low:
             _click_allow_sheet_early()
-        ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1800, max_depth=None)
+        ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1600, max_depth=13)
         if not ok_rf_s or not els_rf_s:
-            ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, max_elements=800, timeout_ms=1800, max_depth=None)
+            ok_rf_s, els_rf_s, _ = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=1800, max_depth=12)
         if ok_rf_s and els_rf_s:
             if _folder_chip_attached(els_rf_s, folder_path):
                 return True, ""
@@ -4256,10 +4274,10 @@ def _attach_one_folder_cua(
             is_layer101 = cand_layer == 101 and float(b.get("width") or 0) >= 200 and float(b.get("height") or 0) >= 100
             if popup_win is None and is_layer101:
                 popup_win = w
-            ok_pw, pw_els, pw_md = _read_elements(pid, cand_wid, session, max_elements=800, timeout_ms=2000, max_depth=None)
+            ok_pw, pw_els, pw_md = _read_elements(pid, cand_wid, session, max_elements=600, timeout_ms=1100, max_depth=14)
             if not pw_els and is_layer101:
-                time.sleep(0.18)
-                ok_pw, pw_els, pw_md = _read_elements(pid, cand_wid, session, max_elements=800, timeout_ms=2000, max_depth=None)
+                time.sleep(0.15)
+                ok_pw, pw_els, pw_md = _read_elements(pid, cand_wid, session, max_elements=600, timeout_ms=1200, max_depth=18)
             popup_debug.append(
                 {
                     "window_id": cand_wid,
@@ -4280,7 +4298,7 @@ def _attach_one_folder_cua(
 
     if not recent_item and not add_item:
         ok_m, menu_els, menu_md = _read_elements(
-            pid, win_id, session, query=menu_q, max_elements=800, timeout_ms=1600, max_depth=None
+            pid, win_id, session, query=menu_q, max_elements=600, timeout_ms=1400, max_depth=15
         )
         if not ok_m and popup_win is None:
             _trace_step("folders_menu_read_failed", win_id=win_id, err=menu_md[:160])
@@ -4291,7 +4309,7 @@ def _attach_one_folder_cua(
                 target_menu_wid = win_id
 
     if not recent_item and not add_item:
-        ok_app, app_els, app_md = _read_elements(pid, None, session, query=menu_q, max_elements=800, timeout_ms=1600, max_depth=None)
+        ok_app, app_els, app_md = _read_elements(pid, None, session, query=menu_q, max_elements=600, timeout_ms=1400, max_depth=15)
         if ok_app and app_els:
             recent_item, add_item = _find_menu_targets(app_els, is_popup_win=True)
             if recent_item or add_item:
@@ -4327,16 +4345,16 @@ def _attach_one_folder_cua(
                 None,
             )
 
-        _, allow_els, _ = _read_elements(pid, win_id, session, query=allow_q, max_elements=150, timeout_ms=1100, max_depth=None)
+        _, allow_els, _ = _read_elements(pid, win_id, session, query=allow_q, max_elements=150, timeout_ms=1100, max_depth=14)
         allow_btn = _pick_allow(allow_els)
         if allow_btn is None:
-            _, allow_els_all, _ = _read_elements(pid, win_id, session, max_elements=300, timeout_ms=1200, max_depth=None)
+            _, allow_els_all, _ = _read_elements(pid, win_id, session, max_elements=300, timeout_ms=1200, max_depth=12)
             allow_btn = _pick_allow(allow_els_all)
         if allow_btn:
             btn_lbl = _el_label(allow_btn).strip()
             alert_texts: list[str] = []
             if btn_lbl in ("OK", "好", "确定"):
-                _, al_els, _ = _read_elements(pid, win_id, session, max_elements=120, timeout_ms=600, max_depth=None)
+                _, al_els, _ = _read_elements(pid, win_id, session, max_elements=120, timeout_ms=600, max_depth=12)
                 alert_texts = [_el_label(x)[:120] for x in al_els if "statictext" in _el_role(x) and _el_label(x)][:5]
             cua_call(
                 "click",
@@ -4358,14 +4376,14 @@ def _attach_one_folder_cua(
         return bool(cnt >= 2 and cnt > before_chip_count)
 
     def _inspect_chip_state() -> tuple[bool, int]:
-        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1600, max_depth=None)
+        ok_v, v_els, _ = _read_elements(pid, win_id, session, query=comp_q, max_elements=800, timeout_ms=1600, max_depth=13)
         if ok_v and v_els:
             cnt = _attached_folder_chip_count(v_els)
             if _chip_matches_or_collapsed(v_els, cnt):
                 return True, cnt
             if any(FOLDERS_BTN_RE.match(_el_label(e)) for e in v_els if not _is_sidebar_el(e)):
                 return False, 0
-        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=1800, max_depth=None)
+        ok_v2, v_els2, _ = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=1800, max_depth=12)
         if ok_v2 and v_els2:
             cnt2 = _attached_folder_chip_count(v_els2)
             if _chip_matches_or_collapsed(v_els2, cnt2):
@@ -4488,6 +4506,16 @@ def _attach_one_folder_cua(
         need_reopen_folders_menu = True
     else:
         need_reopen_folders_menu = False
+
+    if allow_covered_openpanel_skip:
+        cua_call(
+            "press_key",
+            {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session},
+            timeout_s=5.0,
+        )
+        time.sleep(0.1)
+        _trace_step("folder_covered_skip_openpanel", folder_path=folder_path)
+        return True, ""
 
     pop_click_ok, pop_click_err = True, ""
     debug_trace: dict[str, Any] = {}
@@ -5618,7 +5646,7 @@ def _attach_one_folder_cua(
             _trace_step("nsopenpanel_attached", poll_idx=poll_idx, after_cnt=cnt_ns)
             return True, ""
 
-    ok_end, end_els, _ = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=1500, max_depth=None)
+    ok_end, end_els, _ = _read_elements(pid, win_id, session, max_elements=1400, timeout_ms=1500, max_depth=12)
     if ok_end and end_els:
         cnt_end = _attached_folder_chip_count(end_els)
         if _chip_matches_or_collapsed(end_els, cnt_end):
@@ -5745,7 +5773,7 @@ def cua_direct_executor(
             timeout_s=5.0,
         )
         time.sleep(0.08)
-        ok_e, els, err_e = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, max_depth=None)
+        ok_e, els, err_e = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, max_depth=13)
     if not ok_e or not els:
         return 1, json.dumps(
             {"status": "failed", "detail": f"initial AX tree empty or unreadable (els={len(els)}, err={err_e})"},
@@ -5773,7 +5801,7 @@ def cua_direct_executor(
         if not (has_task_toggle and composer_fresh):
             if _ensure_sidebar_expanded(pid, win_id, session):
                 ok_sb_retry, els_sb_retry, _ = _read_elements(
-                    pid, win_id, session, query=_composer_query(), max_elements=1000, max_depth=None
+                    pid, win_id, session, query=_composer_query(), max_elements=1000, max_depth=13
                 )
                 if ok_sb_retry and els_sb_retry:
                     els = els_sb_retry
@@ -5818,7 +5846,7 @@ def cua_direct_executor(
     ok_e2, els2, md2 = False, [], ""
     task_toggle = None
     for attempt_i in range(6):
-        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=1800, max_depth=None)
+        ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=1600, max_depth=13)
         if ok_e2:
             task_toggle = next(
                 (e for e in els2 if _el_ident(e) == "chat-input-mode-assign" or TASK_MODE_RE.match(_el_label(e))),
@@ -5847,7 +5875,7 @@ def cua_direct_executor(
         )
         for attempt_j in range(5):
             time.sleep(0.18)
-            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=1800, max_depth=None)
+            ok_e2, els2, md2 = _read_elements(pid, win_id, session, query=_composer_query(), max_elements=1000, timeout_ms=1600, max_depth=13)
             if ok_e2 and (_find_folder_menu_button(els2)[0] is not None or _find_quota_banner(els2, md2)):
                 break
 
@@ -5894,12 +5922,31 @@ def cua_direct_executor(
             _trace_step("cleared_stale_single_chip", buttons_before=_format_observed_buttons(els2))
             time.sleep(0.15)
 
-    for idx_f, folder in enumerate(req_folders):
-        pre_for_folder = els2 if (idx_f == 0 and not cleared_stale_chip) else None
+    is_live_cua = getattr(cua_call, "__name__", "") == "cua_call"
+    skip_covered_openpanel = is_live_cua and os.environ.get("GEMINI_DISPATCH_SKIP_COVERED_OPENPANEL", "1") != "0"
+    covered_map: dict[str, str] = (
+        (check_dirs_mount_coverage(req_folders).get("covered") or {}) if skip_covered_openpanel else {}
+    )
+    primary_dir_norm = norm_dir(str(job["dir"]))
+    used_pre_els = False
+    for folder in req_folders:
+        folder_norm = norm_dir(folder)
+        if skip_covered_openpanel and folder_norm != primary_dir_norm and folder_norm in covered_map:
+            _trace_step(
+                "secondary_folder_already_authorized",
+                folder_path=folder,
+                covered_by=covered_map[folder_norm],
+            )
+            continue
+        pre_for_folder = els2 if (not used_pre_els and not cleared_stale_chip) else None
+        used_pre_els = True
+        allow_skip_op = bool(skip_covered_openpanel and folder_norm in covered_map)
+        attach_kw: dict[str, Any] = {}
         if pre_for_folder is not None:
-            ok_f, reason_f = _attach_one_folder_cua(pid, win_id, folder, session, pre_els=pre_for_folder)
-        else:
-            ok_f, reason_f = _attach_one_folder_cua(pid, win_id, folder, session)
+            attach_kw["pre_els"] = pre_for_folder
+        if allow_skip_op:
+            attach_kw["allow_covered_openpanel_skip"] = True
+        ok_f, reason_f = _attach_one_folder_cua(pid, win_id, folder, session, **attach_kw)
         if not ok_f:
             if reason_f == "quota_or_folders_disabled" or reason_f.startswith("quota_exhausted:"):
                 hint = reason_f.split(":", 1)[1].strip() if ":" in reason_f else "Folders disabled in Task mode"
@@ -6137,6 +6184,11 @@ def native_ax_dispatch_executor(
     opts: Options,
 ) -> tuple[int, str]:
     _ = opts
+    req_folders = _required_folders(job)
+    primary_norm = norm_dir(str(job["dir"]))
+    home_norm = norm_dir(str(_real_user_home()))
+    skip_covered = os.environ.get("GEMINI_DISPATCH_SKIP_COVERED_OPENPANEL", "1") != "0"
+    covered_map = (check_dirs_mount_coverage(req_folders).get("covered") or {}) if skip_covered else {}
     args = [
         "--ax-dispatch",
         "--dir",
@@ -6146,11 +6198,16 @@ def native_ax_dispatch_executor(
         "--prompt-file",
         str(prompt_path),
     ]
-    if not job.get("needs_home", True):
+    needs_home = bool(job.get("needs_home", True))
+    if not needs_home or (skip_covered and primary_norm != home_norm and home_norm in covered_map):
         args.append("--no-home")
-    for ed in job.get("extra_dirs") or []:
-        if str(ed).strip():
-            args.extend(["--extra-dir", str(ed)])
+    for rf in req_folders:
+        rf_norm = norm_dir(rf)
+        if rf_norm in (primary_norm, home_norm):
+            continue
+        if skip_covered and rf_norm in covered_map:
+            continue
+        args.extend(["--extra-dir", rf_norm])
     rc, data, err = _run_gemini_allow_json(args, timeout_s=35.0)
     status = str(data.get("status") or "")
     if rc == 0 and status == "dispatched":

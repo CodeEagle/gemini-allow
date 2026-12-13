@@ -4619,6 +4619,113 @@ class NativeAXBackendTests(unittest.TestCase):
             self.assertEqual(out["conversation_id"], "c_fb_1")
             m_cua.assert_called_once()
 
+    def test_native_ax_prunes_covered_home_and_extra_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            repo = base / "repo"
+            ext = base / "ext"
+            ext_sub = ext / "bin"
+            for d in (repo, ext, ext_sub):
+                d.mkdir(parents=True, exist_ok=True)
+            prompt_file = base / "p.txt"
+            prompt_file.write_text("do work", encoding="utf-8")
+            home_norm = q.norm_dir(str(q._real_user_home()))
+            job = {
+                "id": "q_cov_1",
+                "title": "[进行中][Demo]裁剪已授权辅助目录",
+                "dir": str(repo),
+                "needs_home": True,
+                "extra_dirs": [str(ext), str(ext_sub)],
+            }
+            captured_args: list[str] = []
+
+            def fake_run(args, timeout_s=25.0):
+                captured_args.extend(args)
+                return 0, {"ok": True, "status": "dispatched", "conversation_id": "c_cov1", "title": job["title"]}, ""
+
+            cov_payload = {
+                "checked": True,
+                "covered": {home_norm: home_norm, q.norm_dir(str(ext)): q.norm_dir(str(ext))},
+                "uncovered_dirs": [q.norm_dir(str(repo))],
+            }
+            with mock.patch.object(q, "check_dirs_mount_coverage", return_value=cov_payload), \
+                 mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_run):
+                rc, raw = q.native_ax_dispatch_executor(job, prompt_file, q.Options(use_guard=False))
+            self.assertEqual(rc, 0)
+            self.assertIn("--no-home", captured_args)
+            self.assertNotIn("--extra-dir", captured_args)
+            self.assertEqual(json.loads(raw)["conversation_id"], "c_cov1")
+
+    def test_hydrogen_badge_not_mistaken_for_attached_folder_chip(self) -> None:
+        els = [
+            {"role": "AXButton", "label": "Attach", "element_token": "e1"},
+            {"role": "AXButton", "label": "Hydrogen", "element_token": "e2"},
+            {"role": "AXButton", "label": "Choose model", "element_token": "e3"},
+        ]
+        btn, is_exact = q._find_folder_menu_button(els)
+        self.assertIsNone(btn)
+        self.assertFalse(is_exact)
+        self.assertEqual(q._attached_folder_chip_count(els), 0)
+
+    def test_eligible_jobs_skips_missing_target_dir_until_created(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": td}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            future_wt = Path(td) / "worktrees" / "mobile-responsive"
+            job = {
+                "version": 1,
+                "kind": "dispatch",
+                "id": "q_future_wt",
+                "created_at": time.time(),
+                "priority": 14,
+                "urgent": True,
+                "title": "[进行中][Demo]等待工作树创建",
+                "dir": str(future_wt),
+                "depends_on": [],
+                "not_before": 0,
+            }
+            q.write_json_atomic(q.job_file(root, "pending", job["id"]), job)
+            ready0, skipped0 = q.eligible_jobs(root, q.Options(use_guard=False), set())
+            self.assertEqual(ready0, [])
+            self.assertEqual(skipped0.get("q_future_wt"), "dir_not_ready")
+            future_wt.mkdir(parents=True)
+            ready1, skipped1 = q.eligible_jobs(root, q.Options(use_guard=False), set())
+            self.assertEqual([j["id"] for j in ready1], ["q_future_wt"])
+            self.assertNotIn("q_future_wt", skipped1)
+
+    def test_attach_one_folder_skips_openpanel_when_covered_and_not_in_recent(self) -> None:
+        pressed_keys: list[str] = []
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            if tool == "get_window_state":
+                return True, {
+                    "elements": [
+                        {"role": "AXButton", "label": "Attach", "element_token": "e1"},
+                        {"role": "AXButton", "label": "Folders", "element_token": "e2"},
+                        {"role": "AXButton", "label": "Hydrogen", "element_token": "e3"},
+                        {"role": "AXButton", "label": "Choose model", "element_token": "e4"},
+                    ]
+                }, ""
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 100, "pid": 42, "layer": 0}]}, ""
+            if tool == "press_key":
+                pressed_keys.append(str(payload.get("key") or ""))
+                return True, {}, ""
+            return True, {}, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua):
+            ok, reason = q._attach_one_folder_cua(
+                42,
+                100,
+                "/Volumes/ORICO/Development/Github/pocket-platform",
+                "sess1",
+                allow_covered_openpanel_skip=True,
+            )
+        self.assertTrue(ok)
+        self.assertEqual(reason, "")
+        self.assertIn("escape", pressed_keys)
+
 
 if __name__ == "__main__":
     unittest.main()
+
