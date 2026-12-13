@@ -5440,53 +5440,52 @@ def _attach_one_folder_cua(
 
     clicked_goto_suggestion = False
     if is_live_cua and not used_fg_type and not used_goto.startswith("fg_"):
-        _, sugg_els, _ = _read_elements(path_pid, path_wid, session, max_elements=350, timeout_ms=1100, max_depth=None)
+        _, sugg_els, _ = _read_elements(path_pid, path_wid, session, max_elements=250, timeout_ms=1100, max_depth=8)
         pf_tok_cur = str(path_field.get("element_token") or "")
-        norm_target_p = folder_path.rstrip("/")
-        sugg_item = next(
+        sugg_go_btn = next(
             (
                 e
                 for e in sugg_els
                 if str(e.get("element_token") or "") not in ("", pf_tok_cur)
-                and _el_role(e) in ("row", "axrow", "cell", "axcell", "button", "axbutton", "statictext", "axstatictext")
-                and (
-                    _el_label(e).strip().rstrip("/") == norm_target_p
-                    or str(e.get("value") or "").strip().rstrip("/") == norm_target_p
-                    or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in ("Go", "前往"))
-                )
+                and _el_role(e) in ("button", "axbutton")
+                and _el_label(e).strip() in ("Go", "前往")
             ),
             None,
         )
-        if sugg_item is not None:
+        if sugg_go_btn is not None:
             ok_sg, _, _ = cua_call(
                 "click",
-                {"target": {"kind": "window", "pid": path_pid, "window_id": path_wid}, "element_token": str(sugg_item["element_token"]), "session": session},
+                {"target": {"kind": "window", "pid": path_pid, "window_id": path_wid}, "element_token": str(sugg_go_btn["element_token"]), "session": session},
                 timeout_s=6.0,
             )
             clicked_goto_suggestion = bool(ok_sg)
             if clicked_goto_suggestion:
                 time.sleep(0.28)
     if not clicked_goto_suggestion:
+        if is_live_cua:
+            _ensure_panel_front_for_fg()
         _panel_action(
             "press_key",
             {"key": "return", "session": session},
             target_pid=path_pid,
             target_wid=path_wid,
-            prefer_fg=bool(used_fg_type or used_goto.startswith("fg_")),
+            prefer_fg=bool(is_live_cua or used_fg_type or used_goto.startswith("fg_")),
             timeout_s=8.0,
         )
-        if not used_fg_type and not used_goto.startswith("fg_") and panel_svc_wins:
+        if not is_live_cua and not used_fg_type and not used_goto.startswith("fg_") and panel_svc_wins:
             for svc_p, svc_w in panel_svc_wins[:2]:
                 if (svc_p, svc_w) != (path_pid, path_wid):
                     _panel_action("press_key", {"key": "return", "session": session}, target_pid=svc_p, target_wid=svc_w, prefer_fg=False, timeout_s=4.0)
-    time.sleep(0.35 if is_live_cua else 0.25)
+    time.sleep(0.45 if is_live_cua else 0.25)
     _, _, path_pid2, path_wid2, pf_still = _read_open_panel_elements(after_shortcut=False)
     if pf_still is not None:
         still_val = str(pf_still.get("value") or "").strip()
         if folder_path in still_val:
+            if is_live_cua:
+                _ensure_panel_front_for_fg()
             # Second Return confirms Sonoma/Sequoia/Tahoe GoToFolder autocomplete selection
-            _panel_action("press_key", {"key": "return", "session": session}, target_pid=path_pid2, target_wid=path_wid2, prefer_fg=bool(used_fg_type or used_goto.startswith("fg_")), timeout_s=6.0)
-            time.sleep(0.25)
+            _panel_action("press_key", {"key": "return", "session": session}, target_pid=path_pid2, target_wid=path_wid2, prefer_fg=bool(is_live_cua or used_fg_type or used_goto.startswith("fg_")), timeout_s=6.0)
+            time.sleep(0.3)
         elif not used_fg_type:
             used_fg_type = True
             _ensure_panel_front_for_fg()
