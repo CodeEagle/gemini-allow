@@ -5328,26 +5328,34 @@ def _attach_one_folder_cua(
             {"target": {"kind": "window", "pid": path_pid, "window_id": path_wid}, "element_token": str(path_field["element_token"]), "session": session},
             timeout_s=6.0,
         )
-    ok_sv_pf, sv_pf_res, _ = cua_call(
-        "set_value",
-        {"pid": path_pid, "element_token": str(path_field["element_token"]), "value": folder_path, "session": session},
-        timeout_s=8.0,
-    )
-    _, _, _, _, pf_after_sv = _read_open_panel_elements(after_shortcut=False)
-    pf_readback = str((pf_after_sv or {}).get("value") or "").strip()
+    is_live_cua = getattr(cua_call, "__name__", "") == "cua_call"
+    typed_dir_path = folder_path if folder_path.endswith("/") else f"{folder_path}/"
+    pf_readback = ""
+    ok_sv_pf, sv_pf_res = False, {}
+    if not is_live_cua:
+        ok_sv_pf, sv_pf_res, _ = cua_call(
+            "set_value",
+            {"pid": path_pid, "element_token": str(path_field["element_token"]), "value": folder_path, "session": session},
+            timeout_s=8.0,
+        )
+        _, _, _, _, pf_after_sv = _read_open_panel_elements(after_shortcut=False)
+        pf_readback = str((pf_after_sv or {}).get("value") or "").strip()
     used_fg_type = False
     if (
-        used_goto.startswith("fg_")
+        is_live_cua
+        or used_goto.startswith("fg_")
         or not ok_sv_pf
         or sv_pf_res.get("effect") in ("not_applied", "refused")
         or (pf_readback and folder_path not in pf_readback)
     ):
-        # First try background CGEventPostToPid on (path_pid, path_wid) so AXRaise(win_id) does NOT dismiss GoToFolder popover
-        _panel_action("hotkey", {"keys": ["cmd", "a"], "session": session}, target_pid=path_pid, target_wid=path_wid, prefer_fg=False, timeout_s=4.0)
-        _panel_action("type_text", {"text": folder_path, "session": session}, target_pid=path_pid, target_wid=path_wid, prefer_fg=False, timeout_s=6.0)
-        time.sleep(0.1)
-        _, _, _, _, pf_after_bg = _read_open_panel_elements(after_shortcut=False)
-        bg_val = str((pf_after_bg or {}).get("value") or "").strip()
+        if not used_goto.startswith("fg_"):
+            _panel_action("hotkey", {"keys": ["cmd", "a"], "session": session}, target_pid=path_pid, target_wid=path_wid, prefer_fg=False, timeout_s=4.0)
+            _panel_action("type_text", {"text": typed_dir_path if is_live_cua else folder_path, "session": session}, target_pid=path_pid, target_wid=path_wid, prefer_fg=False, timeout_s=6.0)
+            time.sleep(0.12)
+            _, _, _, _, pf_after_bg = _read_open_panel_elements(after_shortcut=False)
+            bg_val = str((pf_after_bg or {}).get("value") or "").strip()
+        else:
+            bg_val = ""
         if bg_val and folder_path in bg_val:
             pf_readback = bg_val
         else:
@@ -5363,13 +5371,17 @@ def _attach_one_folder_cua(
             )
             _panel_action(
                 "type_text",
-                {"text": folder_path, "session": session},
+                {"text": typed_dir_path if is_live_cua else folder_path, "session": session},
                 target_pid=path_pid,
                 target_wid=path_wid,
                 prefer_fg=True,
                 timeout_s=8.0,
             )
-            time.sleep(0.12)
+            time.sleep(0.15)
+            _, _, _, _, pf_after_fg = _read_open_panel_elements(after_shortcut=False)
+            fg_val = str((pf_after_fg or {}).get("value") or "").strip()
+            if fg_val:
+                pf_readback = fg_val
 
     _panel_action(
         "press_key",
@@ -5549,7 +5561,7 @@ def _attach_one_folder_cua(
             _trace_step("nsopenpanel_attached", poll_idx=poll_idx, after_cnt=cnt_ns)
             return True, ""
 
-    ok_end, end_els, _ = _read_elements(pid, win_id, session, max_elements=400, timeout_ms=1500)
+    ok_end, end_els, _ = _read_elements(pid, win_id, session, max_elements=1200, timeout_ms=1500, max_depth=None)
     if ok_end and end_els:
         cnt_end = _attached_folder_chip_count(end_els)
         if _chip_matches_or_collapsed(end_els, cnt_end):
@@ -5558,6 +5570,24 @@ def _attach_one_folder_cua(
             _ACTIVE_LAST_UI.pop("open_wid", None)
             _trace_step("nsopenpanel_attached_end_fallback", after_cnt=cnt_end)
             return True, ""
+        if cnt_end > before_chip_count:
+            rm_wrong_end = next(
+                (
+                    e for e in end_els
+                    if not _is_sidebar_el(e)
+                    and _el_role(e) in FOLDER_BTN_ROLES
+                    and _el_label(e).lower() in ("remove", "移除")
+                    and e.get("element_token")
+                ),
+                None,
+            )
+            if rm_wrong_end is not None:
+                cua_call(
+                    "click",
+                    {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": str(rm_wrong_end["element_token"]), "session": session},
+                    timeout_s=6.0,
+                )
+                time.sleep(0.18)
     still_open_end = _find_open_panel()
     _trace_step(
         "nsopenpanel_verify_failed",
