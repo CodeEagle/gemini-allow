@@ -4998,6 +4998,8 @@ def _attach_one_folder_cua(
             reason=stage_reason,
         )
 
+    is_live_cua = getattr(cua_call, "__name__", "") == "cua_call"
+
     def _ensure_panel_front_for_fg() -> None:
         nonlocal prev_front_pid, brought_panel_front
         if brought_panel_front:
@@ -5009,11 +5011,17 @@ def _attach_one_folder_cua(
                     if app.get("bundle_id") != GEMINI_BUNDLE_ID and isinstance(app.get("pid"), int):
                         prev_front_pid = int(app["pid"])
                     break
-        ok_btf, _, _ = cua_call("bring_to_front", {"pid": open_pid, "window_id": open_wid, "session": session}, timeout_s=5.0)
-        if not ok_btf:
-            cua_call("bring_to_front", {"pid": pid, "window_id": win_id, "session": session}, timeout_s=5.0)
+        if is_live_cua:
+            # Activate Gemini.app persistently WITHOUT raising win_id over its NSRemoteOpenPanel focus-proxy sheet.
+            ok_btf, _, _ = cua_call("bring_to_front", {"pid": pid, "session": session}, timeout_s=5.0)
+            if not ok_btf:
+                cua_call("bring_to_front", {"pid": pid, "window_id": win_id, "session": session}, timeout_s=5.0)
+        else:
+            ok_btf, _, _ = cua_call("bring_to_front", {"pid": open_pid, "window_id": open_wid, "session": session}, timeout_s=5.0)
+            if not ok_btf:
+                cua_call("bring_to_front", {"pid": pid, "window_id": win_id, "session": session}, timeout_s=5.0)
         brought_panel_front = True
-        time.sleep(0.12)
+        time.sleep(0.15 if is_live_cua else 0.12)
 
     def _focus_open_panel_header() -> None:
         """Click empty top header of NSOpenPanel via main AXWindow so OpenAndSavePanelService receives key focus."""
@@ -5066,6 +5074,16 @@ def _attach_one_folder_cua(
         prefer_fg: bool,
         timeout_s: float = 6.0,
     ) -> tuple[bool, dict[str, Any], str]:
+        # On live macOS XPC NSRemoteOpenPanel, window-targeted delivery_mode='foreground' raises win_id
+        # and restores the prior app after EVERY call, immediately dismissing transient GoToFolder popovers.
+        # Route keyboard input via primary desktop HID while Gemini.app remains persistently frontmost.
+        if is_live_cua and prefer_fg and "element_token" not in base_payload and tool_name in ("hotkey", "type_text", "press_key"):
+            _ensure_panel_front_for_fg()
+            dt_payload = {k: v for k, v in base_payload.items() if k != "delivery_mode"}
+            dt_payload["target"] = {"kind": "desktop", "display_id": "primary"}
+            ok_dt, d_dt, e_dt = cua_call(tool_name, dt_payload, timeout_s=timeout_s)
+            if ok_dt:
+                return ok_dt, d_dt, e_dt
         p1 = dict(base_payload, target={"kind": "window", "pid": target_pid, "window_id": target_wid})
         ok1, d1, e1 = _cua_call_with_optional_fg(tool_name, p1, prefer_fg=prefer_fg, timeout_s=timeout_s)
         if ok1:
@@ -5245,12 +5263,21 @@ def _attach_one_folder_cua(
     used_goto = ""
     goto_diag: list[dict[str, Any]] = []
     op_els: list[dict[str, Any]] = []
-    goto_attempts: list[tuple[str, bool, bool, str, dict[str, Any], float]] = [
-        ("bg_cmd_shift_g", False, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.18),
-        ("fg_cmd_shift_g", True, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
-        ("fg_focus_cmd_shift_g", True, True, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
-        ("fg_slash", True, True, "press_key", {"key": "/", "session": session}, 0.25),
-    ]
+    goto_attempts: list[tuple[str, bool, bool, str, dict[str, Any], float]] = (
+        [
+            ("fg_cmd_shift_g", True, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.30),
+            ("fg_focus_cmd_shift_g", True, True, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.30),
+            ("fg_slash", True, True, "press_key", {"key": "/", "session": session}, 0.25),
+            ("bg_cmd_shift_g", False, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.18),
+        ]
+        if is_live_cua
+        else [
+            ("bg_cmd_shift_g", False, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.18),
+            ("fg_cmd_shift_g", True, False, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
+            ("fg_focus_cmd_shift_g", True, True, "hotkey", {"keys": ["cmd", "shift", "g"], "session": session}, 0.25),
+            ("fg_slash", True, True, "press_key", {"key": "/", "session": session}, 0.25),
+        ]
+    )
     for goto_tag, is_fg, click_hdr, tool_name, payload, wait_s in goto_attempts:
         if is_fg:
             _ensure_panel_front_for_fg()
@@ -5426,7 +5453,11 @@ def _attach_one_folder_cua(
             )
             _panel_action(
                 "type_text",
-                {"text": typed_dir_path if is_live_cua else folder_path, "session": session},
+                (
+                    {"text": typed_dir_path, "delay_ms": 4, "session": session}
+                    if is_live_cua
+                    else {"text": folder_path, "session": session}
+                ),
                 target_pid=path_pid,
                 target_wid=path_wid,
                 prefer_fg=True,
