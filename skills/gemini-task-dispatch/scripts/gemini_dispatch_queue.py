@@ -5346,9 +5346,16 @@ def _attach_one_folder_cua(
         or used_goto.startswith("fg_")
         or not ok_sv_pf
         or sv_pf_res.get("effect") in ("not_applied", "refused")
-        or (pf_readback and folder_path not in pf_readback)
+        or (pf_readback and pf_readback.rstrip("/") != folder_path.rstrip("/"))
     ):
         if not used_goto.startswith("fg_"):
+            # Clear existing PathTextField text via set_value("") first so background type_text never appends
+            # onto pre-filled text (bg Cmd+A via CGEventPostToPid does not select-all in SwiftUI GoToFolder).
+            cua_call(
+                "set_value",
+                {"pid": path_pid, "element_token": str(path_field["element_token"]), "value": "", "session": session},
+                timeout_s=4.0,
+            )
             _panel_action("hotkey", {"keys": ["cmd", "a"], "session": session}, target_pid=path_pid, target_wid=path_wid, prefer_fg=False, timeout_s=4.0)
             _panel_action("type_text", {"text": typed_dir_path if is_live_cua else folder_path, "session": session}, target_pid=path_pid, target_wid=path_wid, prefer_fg=False, timeout_s=6.0)
             time.sleep(0.12)
@@ -5356,11 +5363,16 @@ def _attach_one_folder_cua(
             bg_val = str((pf_after_bg or {}).get("value") or "").strip()
         else:
             bg_val = ""
-        if bg_val and folder_path in bg_val:
+        if bg_val and bg_val.rstrip("/") == folder_path.rstrip("/"):
             pf_readback = bg_val
         else:
             used_fg_type = True
             _ensure_panel_front_for_fg()
+            cua_call(
+                "set_value",
+                {"pid": path_pid, "element_token": str(path_field["element_token"]), "value": "", "session": session},
+                timeout_s=4.0,
+            )
             _panel_action(
                 "hotkey",
                 {"keys": ["cmd", "a"], "session": session},
@@ -5368,6 +5380,14 @@ def _attach_one_folder_cua(
                 target_wid=path_wid,
                 prefer_fg=True,
                 timeout_s=6.0,
+            )
+            _panel_action(
+                "press_key",
+                {"key": "delete", "session": session},
+                target_pid=path_pid,
+                target_wid=path_wid,
+                prefer_fg=True,
+                timeout_s=4.0,
             )
             _panel_action(
                 "type_text",
