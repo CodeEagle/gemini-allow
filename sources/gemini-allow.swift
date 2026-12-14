@@ -324,8 +324,8 @@ func isQuotaDenyText(_ text: String) -> Bool {
 
 // 这些词一律不点，优先级高于 allowNeedles。
 let denyWords = [
-    "拒绝", "不允许", "取消", "删除", "安装", "以后再说",
-    "Don't Allow", "Don’t Allow", "Deny", "Cancel", "Delete", "Install", "Not now",
+    "拒绝", "拒絕", "不允许", "不允許", "取消", "删除", "安装", "以后再说", "以後再說", "暫時不要", "暂时不要",
+    "Don't Allow", "Don’t Allow", "Don't allow", "Don’t allow", "Deny", "Cancel", "Delete", "Install", "Not now",
     "密码", "Password", "Keychain", "钥匙串", "设置", "Settings"
 ]
 
@@ -538,6 +538,445 @@ func isRetryButton(_ trimmed: String, ident: String) -> Bool {
     if ident == retryButtonId { return true }
     if trimmed.contains("上传") || trimmed.contains("upload") { return false }
     return trimmed == "重试" || trimmed == "Try again" || trimmed == "Retry"
+}
+
+// ---- Gemini 1.156.8.1774+ & 旧版双兼容结构化确认按钮识别（零误触） ----
+
+let knownDirectAllowButtonIds: Set<String> = [
+    "agentBrowser.allow",
+    "SensitiveSiteConfirmationCardAllowButton",
+    "drive.approvals.approve"
+]
+
+let knownDenyButtonIds: Set<String> = [
+    "agentBrowser.deny",
+    "agentBrowser.card.cancel",
+    "SensitiveSiteConfirmationCardDenyButton",
+    "action-button-2",
+    "CancelButton",
+    "drive.approvals.cancel"
+]
+
+let tombstoneConsentStatusLower: Set<String> = [
+    "declined", "已拒绝", "已拒絕", "canceled", "cancelled", "已取消"
+]
+
+let exactDenyConfirmationLabelsLower: Set<String> = [
+    "不允许", "不允許", "don't allow",
+    "拒绝", "拒絕", "deny",
+    "取消", "cancel",
+    "以后再说", "以後再說", "暫時不要", "暂时不要", "稍后再说", "not now"
+]
+
+let primaryAllowConfirmationLabelsLower: Set<String> = [
+    "允许", "允許", "allow",
+    "允许一次", "允許一次", "allow once",
+    "始终允许", "一律允許", "always allow",
+    "在此对话中允许", "在這個對話中允許", "允許此對話使用", "allow for this chat"
+]
+
+let conditionalContinueAllowLabelsLower: Set<String> = [
+    "继续", "繼續", "continue"
+]
+
+let folderSheetExtraAllowLabelsLower: Set<String> = [
+    "connect", "连接", "連接", "trust", "信任"
+]
+
+private let denyShortcutSuffixRegex = try! NSRegularExpression(
+    pattern: #"(?:[，,\s]+(?:键盘快捷键为|鍵盤快捷鍵為|keyboard\s+shortcut(?:\s+is)?)\s*(?:esc|escape|⎋)|[\s,，\(\（\[]+(?:esc|escape)|[\s,，\(\（\[]*⎋)[\s\)\）\]]*$"#,
+    options: [.caseInsensitive]
+)
+
+private let allowShortcutSuffixRegex = try! NSRegularExpression(
+    pattern: #"(?:[，,\s]+(?:键盘快捷键为|鍵盤快捷鍵為|keyboard\s+shortcut(?:\s+is)?)\s*(?:(?:command|cmd|⌘)[\s+\-]*)?(?:return|enter|↩|↵|⏎)|[\s,，\(\（\[]*(?:⌘[\s,，+]*(?:↩|↵|⏎|return|enter)|(?:command|cmd)[\s+\-]+(?:return|enter|↩|↵|⏎))|[\s,，\(\（\[]*(?:↩|↵|⏎)|[\s,，\(\（\[]+(?:return|enter))[\s\)\）\]]*$"#,
+    options: [.caseInsensitive]
+)
+
+private let pureAllowShortcutBadgeTokensLower: Set<String> = [
+    "⌘↩", "⌘↵", "⌘⏎", "⌘ ↩", "⌘ ↵", "⌘ ⏎",
+    "⌘return", "⌘ return", "⌘enter", "⌘ enter",
+    "command return", "command+return", "command-return",
+    "cmd return", "cmd+return", "cmd enter", "cmd+enter",
+    "⏎", "↩", "↵", "return", "enter",
+    "键盘快捷键为 command return", "鍵盤快捷鍵為 command return", "keyboard shortcut command return"
+]
+
+private let pureDenyShortcutBadgeTokensLower: Set<String> = [
+    "esc", "escape", "⎋",
+    "键盘快捷键为 escape", "鍵盤快捷鍵為 escape", "keyboard shortcut escape",
+    "键盘快捷键为 esc", "keyboard shortcut esc"
+]
+
+private let pureModifierBadgeTokensLower: Set<String> = [
+    "⌘", "cmd", "command"
+]
+
+struct ButtonEvalInput {
+    var role: String = "AXButton"
+    var ident: String = ""
+    var enabled: Bool = true
+    var title: String = ""
+    var desc: String = ""
+    var childTexts: [String] = []
+    var inMessagesContext: Bool = true
+    var inSheetContext: Bool = false
+    var insideUserMessage: Bool = false
+    var isSettingsWindow: Bool = false
+    var hasPairedDenySibling: Bool = false
+}
+
+struct AllowMatchResult {
+    let matched: Bool
+    let displayLabel: String
+    let priority: Int
+}
+
+func normalizeButtonInlineSpaces(_ raw: String) -> String {
+    var s = raw
+        .replacingOccurrences(of: "’", with: "'")
+        .replacingOccurrences(of: "‘", with: "'")
+        .replacingOccurrences(of: "\u{00A0}", with: " ")
+        .replacingOccurrences(of: "\u{202F}", with: " ")
+        .replacingOccurrences(of: "\u{2009}", with: " ")
+    while s.contains("  ") {
+        s = s.replacingOccurrences(of: "  ", with: " ")
+    }
+    return s.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+func unwrapBadgeBrackets(_ raw: String) -> String {
+    var s = normalizeButtonInlineSpaces(raw)
+    while s.count >= 2 {
+        if (s.hasPrefix("(") && s.hasSuffix(")")) ||
+           (s.hasPrefix("（") && s.hasSuffix("）")) ||
+           (s.hasPrefix("[") && s.hasSuffix("]")) {
+            s = String(s.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        } else {
+            break
+        }
+    }
+    return s.trimmingCharacters(in: CharacterSet(charactersIn: ",， "))
+}
+
+func stripPermissionShortcutBadge(_ raw: String) -> (base: String, hasAllowBadge: Bool, hasDenyBadge: Bool) {
+    let norm = normalizeButtonInlineSpaces(raw)
+    guard !norm.isEmpty, norm.count <= 140 else { return (norm, false, false) }
+
+    let ns = norm as NSString
+    let fullRange = NSRange(location: 0, length: ns.length)
+    if let dm = denyShortcutSuffixRegex.firstMatch(in: norm, options: [], range: fullRange),
+       dm.range.location > 0 {
+        let prefix = ns.substring(to: dm.range.location)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ",，"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let flatBase = normalizeButtonInlineSpaces(prefix.replacingOccurrences(of: "\n", with: " "))
+        if !flatBase.isEmpty {
+            return (flatBase, false, true)
+        }
+    }
+    if let am = allowShortcutSuffixRegex.firstMatch(in: norm, options: [], range: fullRange),
+       am.range.location > 0 {
+        let prefix = ns.substring(to: am.range.location)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ",，"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let flatBase = normalizeButtonInlineSpaces(prefix.replacingOccurrences(of: "\n", with: " "))
+        if !flatBase.isEmpty {
+            return (flatBase, true, false)
+        }
+    }
+    let flat = normalizeButtonInlineSpaces(norm.replacingOccurrences(of: "\n", with: " "))
+    return (flat, false, false)
+}
+
+private struct ParsedButtonCandidate {
+    let display: String
+    let base: String
+    let baseLower: String
+    let hasAllowBadge: Bool
+    let hasDenyBadge: Bool
+}
+
+private func buildParsedButtonCandidates(_ input: ButtonEvalInput) -> (candidates: [ParsedButtonCandidate], childHasAllowBadge: Bool, childHasDenyBadge: Bool) {
+    var childSemanticParts: [String] = []
+    var childDisplayParts: [String] = []
+    var childAllowBadge = false
+    var childDenyBadge = false
+
+    for ct in input.childTexts {
+        let flat = normalizeButtonInlineSpaces(ct.replacingOccurrences(of: "\n", with: " "))
+        guard !flat.isEmpty else { continue }
+        childDisplayParts.append(flat)
+        let tok = unwrapBadgeBrackets(flat).lowercased()
+        if pureDenyShortcutBadgeTokensLower.contains(tok) {
+            childDenyBadge = true
+            continue
+        }
+        if pureAllowShortcutBadgeTokensLower.contains(tok) {
+            childAllowBadge = true
+            continue
+        }
+        if pureModifierBadgeTokensLower.contains(tok) {
+            continue
+        }
+        childSemanticParts.append(flat)
+    }
+
+    var out: [ParsedButtonCandidate] = []
+    func appendRaw(_ raw: String, extraAllowBadge: Bool, extraDenyBadge: Bool, overrideDisplay: String? = nil) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let (base, aBadge, dBadge) = stripPermissionShortcutBadge(trimmed)
+        guard !base.isEmpty else { return }
+        let disp = overrideDisplay ?? normalizeButtonInlineSpaces(trimmed.replacingOccurrences(of: "\n", with: " "))
+        let lower = base.lowercased()
+        if !out.contains(where: { $0.baseLower == lower && $0.hasAllowBadge == (aBadge || extraAllowBadge) && $0.hasDenyBadge == (dBadge || extraDenyBadge) }) {
+            out.append(ParsedButtonCandidate(
+                display: disp,
+                base: base,
+                baseLower: lower,
+                hasAllowBadge: aBadge || extraAllowBadge,
+                hasDenyBadge: dBadge || extraDenyBadge
+            ))
+        }
+    }
+
+    appendRaw(input.title, extraAllowBadge: childAllowBadge, extraDenyBadge: childDenyBadge)
+    if input.desc != input.title {
+        appendRaw(input.desc, extraAllowBadge: childAllowBadge, extraDenyBadge: childDenyBadge)
+    }
+    if !childSemanticParts.isEmpty {
+        let joinedSemantic = childSemanticParts.joined(separator: " ")
+        let joinedDisplay = childDisplayParts.joined(separator: " ")
+        appendRaw(joinedSemantic, extraAllowBadge: childAllowBadge, extraDenyBadge: childDenyBadge, overrideDisplay: joinedDisplay)
+    }
+    return (out, childAllowBadge, childDenyBadge)
+}
+
+func isExcludedNonConfirmationButton(_ input: ButtonEvalInput) -> Bool {
+    if !input.enabled || input.role != "AXButton" || input.isSettingsWindow || input.insideUserMessage {
+        return true
+    }
+    let id = input.ident
+    if !id.isEmpty {
+        if id.hasPrefix("sidebar.")
+            || id.localizedCaseInsensitiveContains("userMessage")
+            || id == composerInputId
+            || id == sendButtonId
+            || id == micButtonId
+            || id == stopButtonId
+            || id == retryButtonId
+            || id == settingsSearchFieldId
+            || id == "chatInput.queuedPrompt.sendButton"
+            || id == "chat.scrollToBottomButton"
+            || id == "copy-button"
+            || id.hasPrefix("copy-button-")
+            || id == "thumb-up-unselected"
+            || id == "thumb-down-unselected"
+            || id == "thumb-up-selected"
+            || id == "thumb-down-selected"
+            || id == "report-legal-issue"
+            || id.hasPrefix("chatInput.")
+            || id.hasPrefix("composer.")
+            || id.hasPrefix("toolbar.")
+            || id.contains("expand_button") {
+            return true
+        }
+    }
+    let primary = (input.title.isEmpty ? input.desc : input.title).trimmingCharacters(in: .whitespacesAndNewlines)
+    if !primary.isEmpty {
+        if isStopButton(primary, ident: id) || isSendButton(primary, ident: id) || isRetryButton(primary, ident: id) {
+            return true
+        }
+    }
+    return false
+}
+
+func isDenyConfirmationButton(_ input: ButtonEvalInput) -> Bool {
+    guard input.enabled, input.role == "AXButton", !input.isSettingsWindow, !input.insideUserMessage else { return false }
+    let id = input.ident
+    if !id.isEmpty {
+        if id.hasPrefix("sidebar.") || id.localizedCaseInsensitiveContains("userMessage") {
+            return false
+        }
+        if knownDenyButtonIds.contains(id) || knownDenyButtonIds.contains(where: { $0.caseInsensitiveCompare(id) == .orderedSame }) {
+            return true
+        }
+    }
+    let (cands, _, childHasDenyBadge) = buildParsedButtonCandidates(input)
+    if childHasDenyBadge {
+        return true
+    }
+    for c in cands {
+        if tombstoneConsentStatusLower.contains(c.baseLower) {
+            return false
+        }
+        if c.hasDenyBadge || exactDenyConfirmationLabelsLower.contains(c.baseLower) {
+            return true
+        }
+    }
+    return false
+}
+
+func evaluateAllowConfirmationButton(
+    _ input: ButtonEvalInput,
+    customAllowNeedles: [String] = allowNeedles,
+    allowFolderVerbs: Bool = false
+) -> AllowMatchResult {
+    if isExcludedNonConfirmationButton(input) {
+        return AllowMatchResult(matched: false, displayLabel: "", priority: 0)
+    }
+    if isDenyConfirmationButton(input) {
+        return AllowMatchResult(matched: false, displayLabel: "", priority: 0)
+    }
+
+    let (cands, childHasAllowBadge, childHasDenyBadge) = buildParsedButtonCandidates(input)
+    if childHasDenyBadge {
+        return AllowMatchResult(matched: false, displayLabel: "", priority: 0)
+    }
+
+    for c in cands {
+        if tombstoneConsentStatusLower.contains(c.baseLower) {
+            return AllowMatchResult(matched: false, displayLabel: "", priority: 0)
+        }
+        if c.display.count <= 140 && denyWords.contains(where: { c.display.localizedCaseInsensitiveContains($0) || c.base.localizedCaseInsensitiveContains($0) }) {
+            return AllowMatchResult(matched: false, displayLabel: "", priority: 0)
+        }
+    }
+
+    let id = input.ident
+    if !id.isEmpty && knownDirectAllowButtonIds.contains(id) {
+        let disp = cands.first?.display ?? id
+        return AllowMatchResult(matched: true, displayLabel: disp, priority: 190)
+    }
+
+    if input.inSheetContext && id == "action-button-1" {
+        if let c = cands.first(where: {
+            primaryAllowConfirmationLabelsLower.contains($0.baseLower)
+                || conditionalContinueAllowLabelsLower.contains($0.baseLower)
+                || (allowFolderVerbs && folderSheetExtraAllowLabelsLower.contains($0.baseLower))
+        }) {
+            return AllowMatchResult(matched: true, displayLabel: c.display, priority: 185)
+        }
+    }
+
+    for c in cands where c.display.count <= 140 {
+        let badgeBonus = (c.hasAllowBadge || childHasAllowBadge) ? 100 : 0
+        if primaryAllowConfirmationLabelsLower.contains(c.baseLower) {
+            let tier: Int
+            if c.baseLower == "允许一次" || c.baseLower == "允許一次" || c.baseLower == "allow once" {
+                tier = 45
+            } else {
+                tier = 55
+            }
+            return AllowMatchResult(matched: true, displayLabel: c.display, priority: tier + badgeBonus)
+        }
+        if allowFolderVerbs && input.inSheetContext && folderSheetExtraAllowLabelsLower.contains(c.baseLower) {
+            return AllowMatchResult(matched: true, displayLabel: c.display, priority: 50 + badgeBonus)
+        }
+        if conditionalContinueAllowLabelsLower.contains(c.baseLower) {
+            if c.hasAllowBadge || childHasAllowBadge || input.hasPairedDenySibling {
+                return AllowMatchResult(matched: true, displayLabel: c.display, priority: 30 + badgeBonus)
+            }
+        }
+    }
+
+    // 向下兼容旧版 Command Return 长后缀及用户自定义 ALLOW_NEEDLE
+    for rawNeedle in customAllowNeedles {
+        let needle = normalizeButtonInlineSpaces(rawNeedle)
+        guard !needle.isEmpty else { continue }
+        let needleLower = needle.lowercased()
+        let hasExplicitShortcutCue = needleLower.contains("command return")
+            || needleLower.contains("keyboard shortcut")
+            || needle.contains("键盘快捷键")
+            || needle.contains("鍵盤快捷鍵")
+            || needle.contains("⌘")
+
+        for c in cands where c.display.count <= 140 {
+            if hasExplicitShortcutCue {
+                if c.display.contains(needle) {
+                    return AllowMatchResult(matched: true, displayLabel: c.display, priority: 140)
+                }
+            } else if conditionalContinueAllowLabelsLower.contains(needleLower) {
+                if (c.hasAllowBadge || childHasAllowBadge || input.hasPairedDenySibling) && c.baseLower == needleLower {
+                    return AllowMatchResult(matched: true, displayLabel: c.display, priority: 35)
+                }
+            } else if c.display == needle || c.base == needle {
+                return AllowMatchResult(matched: true, displayLabel: c.display, priority: 60)
+            }
+        }
+    }
+
+    return AllowMatchResult(matched: false, displayLabel: "", priority: 0)
+}
+
+func isAllowConfirmationButton(
+    _ input: ButtonEvalInput,
+    customAllowNeedles: [String] = allowNeedles,
+    allowFolderVerbs: Bool = false
+) -> Bool {
+    return evaluateAllowConfirmationButton(input, customAllowNeedles: customAllowNeedles, allowFolderVerbs: allowFolderVerbs).matched
+}
+
+func copyButtonChildStaticTexts(_ el: AXUIElement, maxNodes: Int = 8, maxDepth: Int = 2) -> [String] {
+    var texts: [String] = []
+    var visited = 0
+    func walk(_ node: AXUIElement, _ depth: Int) {
+        if depth > maxDepth || visited >= maxNodes { return }
+        guard let kids = attr(node, "AXChildren") as? [AXUIElement], !kids.isEmpty else { return }
+        for k in kids.prefix(maxNodes) {
+            if visited >= maxNodes { break }
+            visited += 1
+            let (role, _, err) = copyRoleAndId(k)
+            if err != .success { continue }
+            if role == "AXStaticText" {
+                let t = copyStaticText(k).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !t.isEmpty { texts.append(t) }
+            } else if depth < maxDepth && (role == "AXGroup" || role == "AXLayoutArea") {
+                walk(k, depth + 1)
+            }
+        }
+    }
+    walk(el, 1)
+    return texts
+}
+
+func makeAXButtonEvalInput(
+    _ el: AXUIElement,
+    role: String = "AXButton",
+    ident: String,
+    title: String,
+    desc: String,
+    inMessagesContext: Bool,
+    inSheetContext: Bool = false,
+    insideUserMessage: Bool = false,
+    isSettingsWindow: Bool = false,
+    hasPairedDenySibling: Bool = false
+) -> ButtonEvalInput {
+    let enabled = isElementEnabled(el)
+    let tLen = title.trimmingCharacters(in: .whitespacesAndNewlines).count
+    let dLen = desc.trimmingCharacters(in: .whitespacesAndNewlines).count
+    let childTexts: [String]
+    if enabled && max(tLen, dLen) <= 64 && !ident.hasPrefix("sidebar.") && !ident.localizedCaseInsensitiveContains("userMessage") && !ident.hasPrefix("copy-button") {
+        childTexts = copyButtonChildStaticTexts(el)
+    } else {
+        childTexts = []
+    }
+    return ButtonEvalInput(
+        role: role,
+        ident: ident,
+        enabled: enabled,
+        title: title,
+        desc: desc,
+        childTexts: childTexts,
+        inMessagesContext: inMessagesContext,
+        inSheetContext: inSheetContext,
+        insideUserMessage: insideUserMessage,
+        isSettingsWindow: isSettingsWindow,
+        hasPairedDenySibling: hasPairedDenySibling
+    )
 }
 
 func normalizeSessionKey(_ raw: String) -> String {
@@ -1774,22 +2213,41 @@ func scanWindow(
         }
     }
 
-    func checkButton(_ el: AXUIElement, ident: String, inMessageRow: Bool, checkAllow: Bool = true) {
+    func checkButton(
+        _ el: AXUIElement,
+        ident: String,
+        inMessageRow: Bool,
+        inSheet: Bool = false,
+        hasPairedDenySibling: Bool = false,
+        checkAllow: Bool = true
+    ) {
         let (title, desc) = copyTitleAndDesc(el)
         let name = title.isEmpty ? desc : title
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || ident == retryButtonId || ident == stopButtonId || ident == sendButtonId else { return }
 
-        if checkAllow,
-           !trimmed.isEmpty,
-           allowNeedles.contains(where: { trimmed.contains($0) }),
-           !denyWords.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
-            result.allowButtons.append((el, trimmed))
-            if stopOnFirstAllow {
-                foundAllow = true
+        if checkAllow && !result.isSettingsWindow {
+            let btnInput = makeAXButtonEvalInput(
+                el,
+                ident: ident,
+                title: title,
+                desc: desc,
+                inMessagesContext: inMessageRow,
+                inSheetContext: inSheet,
+                insideUserMessage: false,
+                isSettingsWindow: result.isSettingsWindow,
+                hasPairedDenySibling: hasPairedDenySibling
+            )
+            let allowMatch = evaluateAllowConfirmationButton(btnInput)
+            if allowMatch.matched {
+                result.allowButtons.append((el, allowMatch.displayLabel))
+                if stopOnFirstAllow {
+                    foundAllow = true
+                }
+                return
             }
-            return
         }
+
+        guard !trimmed.isEmpty || ident == retryButtonId || ident == stopButtonId || ident == sendButtonId else { return }
 
         if contentScanEnabled {
             if isStopButton(trimmed, ident: ident) {
@@ -1873,6 +2331,8 @@ func scanWindow(
             var sawAssistantMarker = false
             var rowTexts: [String] = []
             var rowButtons: [(AXUIElement, String, Int)] = []
+            var rowEvalCandidates: [(AXUIElement, ButtonEvalInput)] = []
+            var rowHasDenyButton = false
 
             func walkRow(_ el: AXUIElement, _ d: Int, _ insideUserNode: Bool) {
                 if foundAllow || baseDepth + d > 50 || visited >= maxNodes || rowNodes >= 300 || consecutiveTimeouts >= 3 { return }
@@ -1892,7 +2352,7 @@ func scanWindow(
                 consecutiveTimeouts = 0
                 if (d > 0 && role == "AXApplication") || role == "AXScrollBar" || role == "AXColumn" { return }
 
-                let isUserIdent = ident.hasPrefix("userMessage.")
+                let isUserIdent = ident.hasPrefix("userMessage.") || ident.localizedCaseInsensitiveContains("userMessage")
                 let inUser = insideUserNode || isUserIdent
                 if isUserIdent {
                     sawUserMarker = true
@@ -1915,13 +2375,22 @@ func scanWindow(
                     let (t, desc) = copyTitleAndDesc(el)
                     let name = t.isEmpty ? desc : t
                     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty,
-                       allowNeedles.contains(where: { trimmed.contains($0) }),
-                       !denyWords.contains(where: { trimmed.localizedCaseInsensitiveContains($0) }) {
-                        result.allowButtons.append((el, trimmed))
-                        if stopOnFirstAllow {
-                            foundAllow = true
-                            return
+                    if !inUser && !result.isSettingsWindow {
+                        let evalIn = makeAXButtonEvalInput(
+                            el,
+                            ident: ident,
+                            title: t,
+                            desc: desc,
+                            inMessagesContext: true,
+                            inSheetContext: false,
+                            insideUserMessage: inUser,
+                            isSettingsWindow: result.isSettingsWindow,
+                            hasPairedDenySibling: false
+                        )
+                        if isDenyConfirmationButton(evalIn) {
+                            rowHasDenyButton = true
+                        } else {
+                            rowEvalCandidates.append((el, evalIn))
                         }
                     }
                     if isUserIdent {
@@ -1985,7 +2454,6 @@ func scanWindow(
             walkRow(rowEl, 1, false)
             rowsChecked += 1
             result.rowsChecked += 1
-            if foundAllow { break }
 
             let isThinkingHeading = headingText.contains("正在深入思考") || headingText.localizedCaseInsensitiveContains("Thinking")
             if isThinkingHeading && (headingText.contains("失败") || headingText.localizedCaseInsensitiveContains("Failed")) &&
@@ -1995,6 +2463,27 @@ func scanWindow(
             let isEmptySpacer = !sawHeading && !sawUserMarker && !sawAssistantMarker && rowTexts.isEmpty && rowButtons.isEmpty
             let isUserRow = sawUserMarker || (sawHeading && !sawAssistantMarker && rowTexts.isEmpty && rowButtons.isEmpty && !isThinkingHeading)
             let isFooterInfoRow = rowTexts.contains(where: { $0.contains("此任务的关联文件夹已备份") || $0.contains("Gemini 是一款 AI 工具") }) && rowButtons.isEmpty
+
+            if !isUserRow && !sawUserMarker && !result.isSettingsWindow && !rowEvalCandidates.isEmpty {
+                var bestRowAllow: (el: AXUIElement, label: String, priority: Int)? = nil
+                for (candEl, var candIn) in rowEvalCandidates.reversed() {
+                    candIn.hasPairedDenySibling = rowHasDenyButton
+                    let match = evaluateAllowConfirmationButton(candIn)
+                    if match.matched {
+                        if bestRowAllow == nil || match.priority > bestRowAllow!.priority {
+                            bestRowAllow = (candEl, match.displayLabel, match.priority)
+                        }
+                    }
+                }
+                if let chosen = bestRowAllow {
+                    result.allowButtons.append((chosen.el, chosen.label))
+                    if stopOnFirstAllow {
+                        foundAllow = true
+                        break
+                    }
+                }
+            }
+            if foundAllow { break }
 
             if isUserRow {
                 if result.latestUserText.isEmpty {
@@ -2043,7 +2532,13 @@ func scanWindow(
         }
     }
 
-    func visitAllow(_ el: AXUIElement, _ depth: Int, inMessagesScroll: Bool) {
+    func visitAllow(
+        _ el: AXUIElement,
+        _ depth: Int,
+        inMessagesScroll: Bool,
+        inSheet: Bool = false,
+        siblingHasDeny: Bool = false
+    ) {
         if foundAllow || result.isSettingsWindow || depth > 50 || visited >= maxNodes { return }
         if consecutiveTimeouts >= 3 || (visited % 16 == 0 && Date() >= deadline) {
             result.timedOut = true
@@ -2060,6 +2555,7 @@ func scanWindow(
         consecutiveTimeouts = 0
 
         if depth > 0 && role == "AXApplication" { return }
+        if ident.hasPrefix("sidebar.") || ident.localizedCaseInsensitiveContains("userMessage") { return }
 
         if role == "AXTextField" || role == "AXTextArea" {
             let desc = str(el, "AXDescription")
@@ -2098,11 +2594,12 @@ func scanWindow(
             outlines.append(el)
             return
         }
+        let nextInSheet = inSheet || role == "AXSheet" || role == "AXDialog"
         if role == "AXButton" {
             if ident == "chat.scrollToBottomButton" && result.scrollToBottomButton == nil {
                 result.scrollToBottomButton = el
             }
-            checkButton(el, ident: ident, inMessageRow: inMessagesScroll)
+            checkButton(el, ident: ident, inMessageRow: inMessagesScroll, inSheet: nextInSheet, hasPairedDenySibling: siblingHasDeny)
             return
         }
         if role == "AXStaticText" || leafRoles.contains(role) {
@@ -2128,13 +2625,37 @@ func scanWindow(
         consecutiveTimeouts = 0
         guard let kids = kidsVal as? [AXUIElement] else { return }
 
+        var nextSiblingHasDeny = siblingHasDeny
+        if !nextInMessagesScroll && !nextSiblingHasDeny && kids.count >= 2 && kids.count <= 16 {
+            for candKid in kids {
+                let (kRole, kId, kErr) = copyRoleAndId(candKid)
+                guard kErr == .success, kRole == "AXButton" else { continue }
+                let (kt, kd) = copyTitleAndDesc(candKid)
+                let kIn = makeAXButtonEvalInput(
+                    candKid,
+                    ident: kId,
+                    title: kt,
+                    desc: kd,
+                    inMessagesContext: false,
+                    inSheetContext: nextInSheet,
+                    insideUserMessage: false,
+                    isSettingsWindow: result.isSettingsWindow,
+                    hasPairedDenySibling: false
+                )
+                if isDenyConfirmationButton(kIn) {
+                    nextSiblingHasDeny = true
+                    break
+                }
+            }
+        }
+
         for k in kids.prefix(2500) {
             if foundAllow || result.isSettingsWindow || visited >= maxNodes || consecutiveTimeouts >= 3 { break }
             if visited % 16 == 0 && Date() >= deadline {
                 result.timedOut = true
                 break
             }
-            visitAllow(k, depth + 1, inMessagesScroll: nextInMessagesScroll)
+            visitAllow(k, depth + 1, inMessagesScroll: nextInMessagesScroll, inSheet: nextInSheet, siblingHasDeny: nextSiblingHasDeny)
         }
     }
 
@@ -4363,21 +4884,49 @@ func handleFolderAllowSheetAX(window: AXUIElement, expectedBasename: String) -> 
     var rejectError: String? = nil
     let attached = axWaitUntil(timeoutSec: 3.0, intervalMs: 60) {
         if let sh = axFindFirst(window, maxDepth: 6, maxNodes: 200, skipLargeMessageScroll: true, pred: { _, role, _ in role == "AXSheet" }) {
-            if let allowBtn = axFindFirst(sh, maxDepth: 7, maxNodes: 120, pred: { el, role, ident in
-                guard role == "AXButton" && isElementEnabled(el) else { return false }
-                let (t, d) = copyTitleAndDesc(el)
-                let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
-                return (ident == "action-button-1" && (lbl == "允许" || lbl == "Allow"))
-                    || lbl == "允许" || lbl == "Allow"
-            }) {
-                _ = AXUIElementPerformAction(allowBtn, "AXPress" as CFString)
-            } else {
+            let sheetButtons = axFindAllMatching(sh, maxDepth: 7, maxNodes: 140, pred: { el, role, _ in
+                role == "AXButton" && isElementEnabled(el)
+            })
+            var sheetEvals: [(el: AXUIElement, input: ButtonEvalInput)] = []
+            var sheetHasDeny = false
+            for btn in sheetButtons {
+                let (_, ident, _) = copyRoleAndId(btn)
+                let (t, d) = copyTitleAndDesc(btn)
+                let bIn = makeAXButtonEvalInput(
+                    btn,
+                    ident: ident,
+                    title: t,
+                    desc: d,
+                    inMessagesContext: false,
+                    inSheetContext: true,
+                    insideUserMessage: false,
+                    isSettingsWindow: false,
+                    hasPairedDenySibling: false
+                )
+                if isDenyConfirmationButton(bIn) {
+                    sheetHasDeny = true
+                }
+                sheetEvals.append((btn, bIn))
+            }
+            var bestSheetAllow: (el: AXUIElement, priority: Int)? = nil
+            for (btn, var bIn) in sheetEvals {
+                bIn.hasPairedDenySibling = sheetHasDeny
+                let m = evaluateAllowConfirmationButton(bIn, allowFolderVerbs: true)
+                if m.matched {
+                    if bestSheetAllow == nil || m.priority > bestSheetAllow!.priority {
+                        bestSheetAllow = (btn, m.priority)
+                    }
+                }
+            }
+            if let chosen = bestSheetAllow {
+                _ = AXUIElementPerformAction(chosen.el, "AXPress" as CFString)
+            } else if !sheetHasDeny {
                 let texts = axFindAllMatching(sh, maxDepth: 6, maxNodes: 100, pred: { _, role, _ in role == "AXStaticText" })
                     .map { copyStaticText($0) }
                     .filter { !$0.isEmpty }
                     .joined(separator: " ")
                 if !texts.isEmpty,
-                   let dismissBtn = axFindFirst(sh, maxDepth: 6, maxNodes: 80, pred: { _, role, _ in role == "AXButton" }),
+                   let dismissBtn = sheetButtons.first,
                    axFindFirst(sh, maxDepth: 6, maxNodes: 80, pred: { _, role, _ in role == "AXTextField" }) == nil {
                     _ = AXUIElementPerformAction(dismissBtn, "AXPress" as CFString)
                     rejectError = "Gemini rejected folder mount: \(texts)"
@@ -6287,6 +6836,124 @@ func runQuotaSelfTest() -> Bool {
         check(isRestartInGlobalCooldown(state: loaded, nowEpoch: baseEpoch + 10, cooldownSec: 60), "J18 60s 全局冷却期内拦截")
         check(!isRestartInGlobalCooldown(state: loaded, nowEpoch: baseEpoch + 65, cooldownSec: 60), "J19 超过 60s 全局冷却后放行")
         check(loaded.pendingReply?.sessionKey == "[管理] 总控" && loaded.pendingReply?.sidebarId == "sidebar.conversation.abc", "J20 pendingReply 持久化读写正确")
+    }
+
+    // ---- K) Gemini 1.156.8.1774+ 与旧版双兼容确认按钮识别 & 零误触单测 ----
+    do {
+        // 模拟旧版 ~/.gemini-allow.conf 写死 Command Return ALLOW_NEEDLE 的场景，确保新版 1.156.8+ 依然原生生效
+        let legacyOnlyNeedles = [
+            "允许，键盘快捷键为 Command Return",
+            "Allow, keyboard shortcut Command Return",
+            "允许一次，键盘快捷键为 Command Return",
+            "Allow once, keyboard shortcut Command Return",
+            "继续，键盘快捷键为 Command Return",
+            "Continue, keyboard shortcut Command Return"
+        ]
+
+        // K1: 新版 1.156.8+ 允许文案（简繁英 + 快捷键角标变体）
+        let newAllowTitles = [
+            "允许", "允許", "Allow",
+            "允许 ⌘↩", "允许 ⌘↵", "允许 ⌘⏎", "允许 ⌘Return", "允许 ⏎", "允许\n⌘↩", "允许, ⌘↩",
+            "Allow ⌘↩", "Allow ⌘↵", "Allow ⏎", "Allow\n⌘↩",
+            "允许一次", "允許一次", "Allow once", "允许一次 ⌘↩", "Allow once ⌘↵",
+            "始终允许", "一律允許", "Always allow", "始终允许 ⌘↩", "Always allow ⌘↩",
+            "在此对话中允许", "在這個對話中允許", "允許此對話使用", "Allow for this chat", "Allow for this chat ⌘↩"
+        ]
+        for t in newAllowTitles {
+            let inp = ButtonEvalInput(title: t)
+            check(isAllowConfirmationButton(inp, customAllowNeedles: legacyOnlyNeedles), "K1 新版允许按钮命中: \(t.replacingOccurrences(of: "\n", with: "\\n"))")
+            check(!isDenyConfirmationButton(inp), "K1b 新版允许按钮不被误判为拒绝: \(t.replacingOccurrences(of: "\n", with: "\\n"))")
+        }
+
+        // K2: 配对拒绝按钮的 '继续'/'繼續'/'Continue' 命中，无配对无角标孤立 '继续'/'Continue' 不误触
+        for cont in ["继续", "繼續", "Continue"] {
+            let paired = ButtonEvalInput(title: cont, hasPairedDenySibling: true)
+            check(isAllowConfirmationButton(paired, customAllowNeedles: legacyOnlyNeedles), "K2 配对拒绝按钮时命中: \(cont)")
+            let badged = ButtonEvalInput(title: "\(cont) ⌘↩", hasPairedDenySibling: false)
+            check(isAllowConfirmationButton(badged, customAllowNeedles: legacyOnlyNeedles), "K2b 带快捷键角标时命中: \(cont) ⌘↩")
+            let standalone = ButtonEvalInput(title: cont, hasPairedDenySibling: false)
+            check(!isAllowConfirmationButton(standalone, customAllowNeedles: legacyOnlyNeedles), "K2c 无角标无配对孤立按钮防误触: \(cont)")
+        }
+
+        // K3: 子级 AXStaticText 组合（按钮 AXTitle 为空，标题与快捷键徽章拆分在 AXChildren 中）
+        let childAllow1 = ButtonEvalInput(title: "", desc: "", childTexts: ["允许", "⌘↩"])
+        let resChild1 = evaluateAllowConfirmationButton(childAllow1, customAllowNeedles: legacyOnlyNeedles)
+        check(resChild1.matched && resChild1.displayLabel == "允许 ⌘↩", "K3a 子级 AXStaticText ['允许', '⌘↩'] 组合命中")
+        let childAllow2 = ButtonEvalInput(title: "", desc: "", childTexts: ["Allow once", "⌘", "↩"])
+        check(isAllowConfirmationButton(childAllow2, customAllowNeedles: legacyOnlyNeedles), "K3b 子级 AXStaticText ['Allow once', '⌘', '↩'] 拆分键帽命中")
+        let childContBadged = ButtonEvalInput(title: "", desc: "", childTexts: ["Continue", "⌘↩"])
+        check(isAllowConfirmationButton(childContBadged, customAllowNeedles: legacyOnlyNeedles), "K3c 子级 AXStaticText ['Continue', '⌘↩'] 命中")
+        let childDeny = ButtonEvalInput(title: "", desc: "", childTexts: ["不允许", "Esc"])
+        check(isDenyConfirmationButton(childDeny) && !isAllowConfirmationButton(childDeny, customAllowNeedles: legacyOnlyNeedles), "K3d 子级 AXStaticText ['不允许', 'Esc'] 拒绝拦截")
+
+        // K4: 明确确认允许 AXIdentifier 直接放行 + AXSheet action-button-1
+        for aid in ["agentBrowser.allow", "SensitiveSiteConfirmationCardAllowButton", "drive.approvals.approve"] {
+            let idOnly = ButtonEvalInput(ident: aid, title: "")
+            check(isAllowConfirmationButton(idOnly, customAllowNeedles: legacyOnlyNeedles), "K4a 明确允许 AXIdentifier 命中: \(aid)")
+        }
+        let sheetBtn = ButtonEvalInput(ident: "action-button-1", title: "Allow", inMessagesContext: false, inSheetContext: true)
+        check(isAllowConfirmationButton(sheetBtn, customAllowNeedles: legacyOnlyNeedles), "K4b AXSheet action-button-1 命中")
+        let sheetConnect = ButtonEvalInput(ident: "action-button-1", title: "Connect", inMessagesContext: false, inSheetContext: true)
+        check(isAllowConfirmationButton(sheetConnect, customAllowNeedles: legacyOnlyNeedles, allowFolderVerbs: true), "K4c 文件夹弹窗 Connect 命中")
+
+        // K5: 旧版 Gemini Command Return 后缀 100% 向下兼容
+        let legacyAllowTitles = [
+            "允许，键盘快捷键为 Command Return",
+            "允许, keyboard shortcut Command Return",
+            "允许一次，键盘快捷键为 Command Return",
+            "继续，键盘快捷键为 Command Return",
+            "Allow, keyboard shortcut Command Return",
+            "Allow，键盘快捷键为 Command Return",
+            "Allow once, keyboard shortcut Command Return",
+            "Continue, keyboard shortcut Command Return"
+        ]
+        for lt in legacyAllowTitles {
+            check(isAllowConfirmationButton(ButtonEvalInput(title: lt), customAllowNeedles: legacyOnlyNeedles), "K5 旧版 Command Return 100% 兼容命中: \(lt)")
+        }
+
+        // K6: 新旧版拒绝/取消文案、Esc 角标与拒绝 AXIdentifier 100% 拒绝拦截
+        let denyTitles = [
+            "不允许", "不允許", "不允许 Esc", "不允許 Esc",
+            "拒绝", "拒絕", "拒绝 Esc", "拒絕 Esc",
+            "Don’t allow", "Don't allow", "Don’t Allow", "Don't Allow", "Don’t allow Esc", "Don't allow Esc",
+            "Deny", "Deny Esc",
+            "取消", "Cancel", "取消 Esc", "Cancel Esc",
+            "以后再说", "暫時不要", "Not now", "Not now Esc",
+            "取消，键盘快捷键为 Escape", "Cancel, keyboard shortcut Escape"
+        ]
+        for dt in denyTitles {
+            let din = ButtonEvalInput(title: dt)
+            check(isDenyConfirmationButton(din), "K6a 拒绝按钮识别命中: \(dt)")
+            check(!isAllowConfirmationButton(din, customAllowNeedles: legacyOnlyNeedles), "K6b 拒绝按钮绝不误点: \(dt)")
+        }
+        for did in ["agentBrowser.deny", "agentBrowser.card.cancel", "SensitiveSiteConfirmationCardDenyButton", "action-button-2", "CancelButton", "drive.approvals.cancel"] {
+            let din = ButtonEvalInput(ident: did, title: "Allow")
+            check(isDenyConfirmationButton(din) && !isAllowConfirmationButton(din, customAllowNeedles: legacyOnlyNeedles), "K6c 拒绝 AXIdentifier 优先拦截: \(did)")
+        }
+
+        // K7: 已拒绝墓碑状态 (MCP_INLINE_CONSENT_DECLINED) 绝不误触且不误作配对拒绝按钮
+        for tomb in ["Declined", "已拒绝", "已拒絕"] {
+            let tin = ButtonEvalInput(title: tomb)
+            check(!isAllowConfirmationButton(tin, customAllowNeedles: legacyOnlyNeedles) && !isDenyConfirmationButton(tin), "K7 墓碑状态零误触: \(tomb)")
+        }
+
+        // K8: 侧边栏会话行、用户消息气泡、设置窗口、工具栏/输入框与正文段落 100% 零误触
+        let sidebarRow = ButtonEvalInput(ident: "sidebar.conversation.c_12345", title: "允许")
+        check(!isAllowConfirmationButton(sidebarRow, customAllowNeedles: legacyOnlyNeedles), "K8a 侧边栏会话行含'允许'零误触")
+        let userMsg1 = ButtonEvalInput(ident: "userMessage.bubble.1", title: "允许")
+        check(!isAllowConfirmationButton(userMsg1, customAllowNeedles: legacyOnlyNeedles), "K8b userMessage ident 文本为'允许'零误触")
+        let userMsg2 = ButtonEvalInput(title: "Allow", insideUserMessage: true)
+        check(!isAllowConfirmationButton(userMsg2, customAllowNeedles: legacyOnlyNeedles), "K8c 用户消息子节点文本为'Allow'零误触")
+        let settingsBtn1 = ButtonEvalInput(title: "Allow all apps", isSettingsWindow: true)
+        let settingsBtn2 = ButtonEvalInput(title: "Allow", isSettingsWindow: true)
+        let nonSettingsSubstr = ButtonEvalInput(title: "Allow all apps", isSettingsWindow: false)
+        check(!isAllowConfirmationButton(settingsBtn1, customAllowNeedles: legacyOnlyNeedles) && !isAllowConfirmationButton(settingsBtn2, customAllowNeedles: legacyOnlyNeedles) && !isAllowConfirmationButton(nonSettingsSubstr, customAllowNeedles: legacyOnlyNeedles), "K8d 设置窗口及 'Allow all apps' 零误触")
+        let proseParagraph = ButtonEvalInput(title: "此方案允许你在本地安全运行自动化测试，无需每次重复修改配置。")
+        check(!isAllowConfirmationButton(proseParagraph, customAllowNeedles: ["允许"]), "K8e 即使 ALLOW_NEEDLE 含短词'允许'也绝不误点正文段落")
+        let codeCopyBtn = ButtonEvalInput(ident: "copy-button-code-widget-0", title: "允许")
+        let sendWithReturn = ButtonEvalInput(ident: "send_button", title: "Send (Return)")
+        let disabledAllow = ButtonEvalInput(enabled: false, title: "允许 ⌘↩")
+        check(!isAllowConfirmationButton(codeCopyBtn, customAllowNeedles: legacyOnlyNeedles) && !isAllowConfirmationButton(sendWithReturn, customAllowNeedles: legacyOnlyNeedles) && !isAllowConfirmationButton(disabledAllow, customAllowNeedles: legacyOnlyNeedles), "K8f 工具栏/复制/发送/禁用按钮零误触")
     }
 
     if failures.isEmpty {

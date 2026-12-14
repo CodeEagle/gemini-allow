@@ -1145,6 +1145,416 @@ def _normalize_element(el: dict[str, Any], snapshot_id: str = "") -> dict[str, A
     return out
 
 
+# ---- Gemini 1.156.8.1774+ & Legacy Dual-Compatible Permission Button Helpers ----
+
+ALLOW_SHEET_QUERY = (
+    "action-button-1|agentBrowser.allow|SensitiveSiteConfirmationCardAllowButton|drive.approvals.approve|"
+    "Allow|允许|允許|继续|繼續|Continue|Connect|连接|連接|Trust|信任"
+)
+
+DIRECT_ALLOW_BUTTON_IDS = {
+    "agentBrowser.allow",
+    "SensitiveSiteConfirmationCardAllowButton",
+    "drive.approvals.approve",
+}
+
+DENY_PERMISSION_BUTTON_IDS_LOWER = {
+    "agentbrowser.deny",
+    "agentbrowser.card.cancel",
+    "sensitivesiteconfirmationcarddenybutton",
+    "action-button-2",
+    "cancelbutton",
+    "drive.approvals.cancel",
+}
+
+TOMBSTONE_CONSENT_LABELS_LOWER = {
+    "declined",
+    "已拒绝",
+    "已拒絕",
+    "canceled",
+    "cancelled",
+    "已取消",
+}
+
+EXACT_DENY_PERMISSION_LABELS_LOWER = {
+    "不允许",
+    "不允許",
+    "don't allow",
+    "拒绝",
+    "拒絕",
+    "deny",
+    "取消",
+    "cancel",
+    "以后再说",
+    "以後再說",
+    "暫時不要",
+    "暂时不要",
+    "稍后再说",
+    "not now",
+}
+
+HIGH_RISK_DENY_SUBSTRINGS_LOWER = (
+    "拒绝",
+    "拒絕",
+    "不允许",
+    "不允許",
+    "取消",
+    "删除",
+    "安装",
+    "以后再说",
+    "以後再說",
+    "暫時不要",
+    "暂时不要",
+    "don't allow",
+    "deny",
+    "cancel",
+    "delete",
+    "install",
+    "not now",
+    "密码",
+    "password",
+    "keychain",
+    "钥匙串",
+    "settings",
+)
+
+PRIMARY_ALLOW_PERMISSION_LABELS_LOWER = {
+    "允许",
+    "允許",
+    "allow",
+    "允许一次",
+    "允許一次",
+    "allow once",
+    "始终允许",
+    "一律允許",
+    "always allow",
+    "在此对话中允许",
+    "在這個對話中允許",
+    "允許此對話使用",
+    "allow for this chat",
+}
+
+CONDITIONAL_CONTINUE_PERMISSION_LABELS_LOWER = {
+    "继续",
+    "繼續",
+    "continue",
+}
+
+FOLDER_SHEET_EXTRA_ALLOW_LABELS_LOWER = {
+    "connect",
+    "连接",
+    "連接",
+    "trust",
+    "信任",
+}
+
+_PURE_ALLOW_BADGE_TOKENS_LOWER = {
+    "⌘↩",
+    "⌘↵",
+    "⌘⏎",
+    "⌘ ↩",
+    "⌘ ↵",
+    "⌘ ⏎",
+    "⌘return",
+    "⌘ return",
+    "⌘enter",
+    "⌘ enter",
+    "command return",
+    "command+return",
+    "command-return",
+    "cmd return",
+    "cmd+return",
+    "cmd enter",
+    "cmd+enter",
+    "⏎",
+    "↩",
+    "↵",
+    "return",
+    "enter",
+    "键盘快捷键为 command return",
+    "鍵盤快捷鍵為 command return",
+    "keyboard shortcut command return",
+}
+
+_PURE_DENY_BADGE_TOKENS_LOWER = {
+    "esc",
+    "escape",
+    "⎋",
+    "键盘快捷键为 escape",
+    "鍵盤快捷鍵為 escape",
+    "keyboard shortcut escape",
+    "键盘快捷键为 esc",
+    "keyboard shortcut esc",
+}
+
+_PURE_MODIFIER_BADGE_TOKENS_LOWER = {"⌘", "cmd", "command"}
+
+_DENY_SHORTCUT_SUFFIX_RE = re.compile(
+    r"(?:[，,\s]+(?:键盘快捷键为|鍵盤快捷鍵為|keyboard\s+shortcut(?:\s+is)?)\s*(?:esc|escape|⎋)"
+    r"|[\s,，(（\[]+(?:esc|escape)|[\s,，(（\[]*⎋)[\s)）\]]*$",
+    re.IGNORECASE,
+)
+
+_ALLOW_SHORTCUT_SUFFIX_RE = re.compile(
+    r"(?:[，,\s]+(?:键盘快捷键为|鍵盤快捷鍵為|keyboard\s+shortcut(?:\s+is)?)\s*(?:(?:command|cmd|⌘)[\s+\-]*)?(?:return|enter|↩|↵|⏎)"
+    r"|[\s,，(（\[]*(?:⌘[\s,，+]*(?:↩|↵|⏎|return|enter)|(?:command|cmd)[\s+\-]+(?:return|enter|↩|↵|⏎))"
+    r"|[\s,，(（\[]*(?:↩|↵|⏎)|[\s,，(（\[]+(?:return|enter))[\s)）\]]*$",
+    re.IGNORECASE,
+)
+
+_EXCLUDED_NON_CONFIRM_IDENT_PREFIXES = (
+    "sidebar.",
+    "copy-button-",
+    "chatinput.",
+    "composer.",
+    "toolbar.",
+)
+
+_EXCLUDED_NON_CONFIRM_IDENTS_LOWER = {
+    "chat_input_text_field",
+    "send_button",
+    "mic_button",
+    "stop_button",
+    "chat.interruptedturnretrybutton",
+    "settings_search_field",
+    "chatinput.queuedprompt.sendbutton",
+    "chat.scrolltobottombutton",
+    "copy-button",
+    "thumb-up-unselected",
+    "thumb-down-unselected",
+    "thumb-up-selected",
+    "thumb-down-selected",
+    "report-legal-issue",
+}
+
+
+def _normalize_permission_button_spaces(raw: str) -> str:
+    s = (
+        str(raw or "")
+        .replace("’", "'")
+        .replace("‘", "'")
+        .replace("\u00a0", " ")
+        .replace("\u202f", " ")
+        .replace("\u2009", " ")
+    )
+    s = re.sub(r"[ \t]+", " ", s)
+    return s.strip()
+
+
+def _unwrap_permission_badge_brackets(raw: str) -> str:
+    s = _normalize_permission_button_spaces(raw)
+    while len(s) >= 2 and ((s[0] == "(" and s[-1] == ")") or (s[0] == "（" and s[-1] == "）") or (s[0] == "[" and s[-1] == "]")):
+        s = s[1:-1].strip()
+    return s.strip(",， ")
+
+
+def _strip_permission_shortcut_badge(raw: str) -> tuple[str, bool, bool]:
+    norm = _normalize_permission_button_spaces(raw)
+    if not norm or len(norm) > 140:
+        return norm, False, False
+    dm = _DENY_SHORTCUT_SUFFIX_RE.search(norm)
+    if dm and dm.start() > 0:
+        prefix = norm[: dm.start()].strip().rstrip(",，").strip()
+        flat = _normalize_permission_button_spaces(prefix.replace("\n", " "))
+        if flat:
+            return flat, False, True
+    am = _ALLOW_SHORTCUT_SUFFIX_RE.search(norm)
+    if am and am.start() > 0:
+        prefix = norm[: am.start()].strip().rstrip(",，").strip()
+        flat = _normalize_permission_button_spaces(prefix.replace("\n", " "))
+        if flat:
+            return flat, True, False
+    flat = _normalize_permission_button_spaces(norm.replace("\n", " "))
+    return flat, False, False
+
+
+def _extract_permission_button_candidates(el: dict[str, Any]) -> tuple[list[tuple[str, str, bool, bool]], bool, bool]:
+    child_semantic: list[str] = []
+    child_display: list[str] = []
+    child_allow_badge = False
+    child_deny_badge = False
+
+    raw_children = el.get("children")
+    if isinstance(raw_children, list):
+        for ch in raw_children[:10]:
+            ct = _el_label(ch) if isinstance(ch, dict) else str(ch or "")
+            flat = _normalize_permission_button_spaces(ct.replace("\n", " "))
+            if not flat:
+                continue
+            child_display.append(flat)
+            tok = _unwrap_permission_badge_brackets(flat).lower()
+            if tok in _PURE_DENY_BADGE_TOKENS_LOWER:
+                child_deny_badge = True
+                continue
+            if tok in _PURE_ALLOW_BADGE_TOKENS_LOWER:
+                child_allow_badge = True
+                continue
+            if tok in _PURE_MODIFIER_BADGE_TOKENS_LOWER:
+                continue
+            child_semantic.append(flat)
+
+    cands: list[tuple[str, str, bool, bool]] = []
+    attrs = _el_attrs(el)
+    raw_labels = [
+        el.get("label"),
+        el.get("title"),
+        el.get("name"),
+        el.get("description"),
+        el.get("AXTitle"),
+        el.get("AXDescription"),
+        attrs.get("AXTitle"),
+        attrs.get("AXDescription"),
+    ]
+    for val in raw_labels:
+        if val is None or not str(val).strip():
+            continue
+        raw_s = str(val).strip()
+        base, a_b, d_b = _strip_permission_shortcut_badge(raw_s)
+        if not base:
+            continue
+        disp = _normalize_permission_button_spaces(raw_s.replace("\n", " "))
+        entry = (disp, base, a_b or child_allow_badge, d_b or child_deny_badge)
+        if entry not in cands:
+            cands.append(entry)
+
+    if child_semantic:
+        joined_sem = " ".join(child_semantic)
+        joined_disp = " ".join(child_display)
+        base, a_b, d_b = _strip_permission_shortcut_badge(joined_sem)
+        if base:
+            entry = (joined_disp, base, a_b or child_allow_badge, d_b or child_deny_badge)
+            if entry not in cands:
+                cands.append(entry)
+    return cands, child_allow_badge, child_deny_badge
+
+
+def _is_excluded_non_permission_button_el(el: dict[str, Any]) -> bool:
+    if el.get("enabled") is False:
+        return True
+    role = _el_role(el)
+    if role not in ("button", "axbutton"):
+        return True
+    ident = _el_ident(el).strip()
+    ident_low = ident.lower()
+    if ident_low:
+        if any(ident_low.startswith(p) for p in _EXCLUDED_NON_CONFIRM_IDENT_PREFIXES):
+            return True
+        if "usermessage" in ident_low or "expand_button" in ident_low:
+            return True
+        if ident_low in _EXCLUDED_NON_CONFIRM_IDENTS_LOWER:
+            return True
+    lbl = _el_label(el).strip()
+    if lbl and SEND_LABEL_RE.match(lbl):
+        return True
+    return False
+
+
+def _is_deny_permission_button_el(el: dict[str, Any]) -> bool:
+    if el.get("enabled") is False or _el_role(el) not in ("button", "axbutton"):
+        return False
+    ident = _el_ident(el).strip()
+    ident_low = ident.lower()
+    if ident_low:
+        if ident_low.startswith("sidebar.") or "usermessage" in ident_low:
+            return False
+        if ident_low in DENY_PERMISSION_BUTTON_IDS_LOWER:
+            return True
+    cands, _, child_deny_badge = _extract_permission_button_candidates(el)
+    if child_deny_badge:
+        return True
+    for _, base, _, has_deny_badge in cands:
+        base_low = base.lower()
+        if base_low in TOMBSTONE_CONSENT_LABELS_LOWER:
+            return False
+        if has_deny_badge or base_low in EXACT_DENY_PERMISSION_LABELS_LOWER:
+            return True
+    return False
+
+
+def _score_allow_permission_button_el(
+    el: dict[str, Any],
+    *,
+    has_paired_deny: bool = False,
+    allow_folder_verbs: bool = True,
+) -> int:
+    if _is_excluded_non_permission_button_el(el) or _is_deny_permission_button_el(el):
+        return 0
+    cands, child_allow_badge, child_deny_badge = _extract_permission_button_candidates(el)
+    if child_deny_badge:
+        return 0
+    for disp, base, _, _ in cands:
+        base_low = base.lower()
+        disp_low = disp.lower()
+        if base_low in TOMBSTONE_CONSENT_LABELS_LOWER:
+            return 0
+        if len(disp) <= 140 and any(w in disp_low or w in base_low for w in HIGH_RISK_DENY_SUBSTRINGS_LOWER):
+            return 0
+
+    ident = _el_ident(el).strip()
+    if ident in DIRECT_ALLOW_BUTTON_IDS:
+        return 190
+
+    if ident == "action-button-1":
+        for _, base, _, _ in cands:
+            base_low = base.lower()
+            if (
+                base_low in PRIMARY_ALLOW_PERMISSION_LABELS_LOWER
+                or base_low in CONDITIONAL_CONTINUE_PERMISSION_LABELS_LOWER
+                or (allow_folder_verbs and base_low in FOLDER_SHEET_EXTRA_ALLOW_LABELS_LOWER)
+            ):
+                return 185
+
+    for disp, base, has_allow_badge, _ in cands:
+        if len(disp) > 140:
+            continue
+        base_low = base.lower()
+        badge_bonus = 100 if (has_allow_badge or child_allow_badge) else 0
+        if base_low in PRIMARY_ALLOW_PERMISSION_LABELS_LOWER:
+            tier = 45 if base_low in ("允许一次", "允許一次", "allow once") else 55
+            return tier + badge_bonus
+        if allow_folder_verbs and base_low in FOLDER_SHEET_EXTRA_ALLOW_LABELS_LOWER:
+            return 50 + badge_bonus
+        if base_low in CONDITIONAL_CONTINUE_PERMISSION_LABELS_LOWER:
+            if has_allow_badge or child_allow_badge or has_paired_deny:
+                return 30 + badge_bonus
+    return 0
+
+
+def _is_allow_permission_button_el(
+    el: dict[str, Any],
+    *,
+    has_paired_deny: bool = False,
+    allow_folder_verbs: bool = True,
+) -> bool:
+    return _score_allow_permission_button_el(
+        el,
+        has_paired_deny=has_paired_deny,
+        allow_folder_verbs=allow_folder_verbs,
+    ) > 0
+
+
+def _pick_allow_permission_button(
+    items: list[dict[str, Any]],
+    *,
+    allow_folder_verbs: bool = True,
+) -> Optional[dict[str, Any]]:
+    has_paired_deny = any(_is_deny_permission_button_el(e) for e in items if isinstance(e, dict))
+    best_el: Optional[dict[str, Any]] = None
+    best_score = 0
+    for e in items:
+        if not isinstance(e, dict) or not e.get("element_token"):
+            continue
+        sc = _score_allow_permission_button_el(
+            e,
+            has_paired_deny=has_paired_deny,
+            allow_folder_verbs=allow_folder_verbs,
+        )
+        if sc > best_score:
+            best_score = sc
+            best_el = e
+    return best_el
+
+
 def _non_settings_windows(windows: list[dict[str, Any]], expected_pid: Optional[int] = None) -> list[dict[str, Any]]:
     valid: list[dict[str, Any]] = []
     for w in windows:
@@ -4316,26 +4726,15 @@ def _attach_one_folder_cua(
         buttons_before=_format_observed_buttons(els),
     )
     def _click_allow_sheet_early() -> bool:
-        allow_labels = ("Allow", "允许", "Connect", "连接", "Trust", "信任")
-        allow_q = "action-button-1|Allow|允许|Connect|连接|Trust|信任"
-        _, a_els, _ = _read_elements(pid, win_id, session, query=allow_q, max_elements=150, timeout_ms=1100, max_depth=14)
-        a_btn = next(
-            (
-                e
-                for e in a_els
-                if (
-                    _el_ident(e) == "action-button-1"
-                    or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in allow_labels)
-                )
-                and e.get("enabled") is not False
-                and e.get("element_token")
-            ),
-            None,
-        )
+        _, a_els, _ = _read_elements(pid, win_id, session, query=ALLOW_SHEET_QUERY, max_elements=150, timeout_ms=1100, max_depth=14)
+        a_btn = _pick_allow_permission_button(a_els, allow_folder_verbs=True)
+        if a_btn is None:
+            _, a_els_all, _ = _read_elements(pid, win_id, session, max_elements=300, timeout_ms=1200, max_depth=14)
+            a_btn = _pick_allow_permission_button(a_els_all, allow_folder_verbs=True)
         if a_btn is None:
             return False
         _click_or_press_cua(pid, win_id, str(a_btn["element_token"]), session, timeout_s=8.0)
-        _trace_step("clicked_blocking_allow_sheet", win_id=win_id, label=_el_label(a_btn).strip())
+        _trace_step("clicked_blocking_allow_sheet", win_id=win_id, label=(_el_label(a_btn).strip() or _el_ident(a_btn)))
         time.sleep(0.25)
         return True
 
@@ -4538,31 +4937,13 @@ def _attach_one_folder_cua(
     )
 
     def _click_allow_if_present() -> None:
-        allow_labels = ("Allow", "允许", "Connect", "连接", "Trust", "信任")
-        allow_q = "action-button-1|Allow|允许|Connect|连接|Trust|信任"
-
-        def _pick_allow(items: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-            return next(
-                (
-                    e
-                    for e in items
-                    if (
-                        _el_ident(e) == "action-button-1"
-                        or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in allow_labels)
-                    )
-                    and e.get("enabled") is not False
-                    and e.get("element_token")
-                ),
-                None,
-            )
-
-        _, allow_els, _ = _read_elements(pid, win_id, session, query=allow_q, max_elements=150, timeout_ms=1100, max_depth=14)
-        allow_btn = _pick_allow(allow_els)
+        _, allow_els, _ = _read_elements(pid, win_id, session, query=ALLOW_SHEET_QUERY, max_elements=150, timeout_ms=1100, max_depth=14)
+        allow_btn = _pick_allow_permission_button(allow_els, allow_folder_verbs=True)
         if allow_btn is None:
-            _, allow_els_all, _ = _read_elements(pid, win_id, session, max_elements=300, timeout_ms=1200, max_depth=12)
-            allow_btn = _pick_allow(allow_els_all)
+            _, allow_els_all, _ = _read_elements(pid, win_id, session, max_elements=300, timeout_ms=1200, max_depth=14)
+            allow_btn = _pick_allow_permission_button(allow_els_all, allow_folder_verbs=True)
         if allow_btn:
-            btn_lbl = _el_label(allow_btn).strip()
+            btn_lbl = _el_label(allow_btn).strip() or _el_ident(allow_btn)
             alert_texts: list[str] = []
             if btn_lbl in ("OK", "好", "确定"):
                 _, al_els, _ = _read_elements(pid, win_id, session, max_elements=120, timeout_ms=600, max_depth=12)

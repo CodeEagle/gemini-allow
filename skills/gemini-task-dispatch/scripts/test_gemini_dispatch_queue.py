@@ -4978,6 +4978,137 @@ class NativeAXBackendTests(unittest.TestCase):
         self.assertFalse(any(t == "bring_to_front" and p.get("pid") == 999 for t, p in calls))
 
 
+class PermissionButtonDualCompatTests(unittest.TestCase):
+    """Tests for Gemini 1.156.8.1774+ and legacy permission/folder allow & deny button recognition."""
+
+    def test_new_1_156_8_allow_variants_and_shortcut_badges(self) -> None:
+        allow_labels = [
+            "允许",
+            "允許",
+            "Allow",
+            "允许 ⌘↩",
+            "允许 ⌘↵",
+            "允许 ⌘⏎",
+            "允许 ⌘Return",
+            "允许 ⏎",
+            "允许\n⌘↩",
+            "Allow ⌘↩",
+            "Allow ⌘↵",
+            "Allow ⏎",
+            "允许一次",
+            "允許一次",
+            "Allow once",
+            "允许一次 ⌘↩",
+            "Allow once ⌘↵",
+            "始终允许",
+            "一律允許",
+            "Always allow",
+            "在此对话中允许",
+            "在這個對話中允許",
+            "允許此對話使用",
+            "Allow for this chat",
+            "Connect",
+            "连接",
+            "Trust",
+            "信任",
+        ]
+        for lbl in allow_labels:
+            el = {"role": "AXButton", "label": lbl, "element_token": "tok_a"}
+            self.assertTrue(q._is_allow_permission_button_el(el), f"should match allow label: {lbl!r}")
+            self.assertFalse(q._is_deny_permission_button_el(el), f"should not be deny: {lbl!r}")
+
+    def test_legacy_command_return_allow_variants(self) -> None:
+        legacy_labels = [
+            "允许，键盘快捷键为 Command Return",
+            "允许, keyboard shortcut Command Return",
+            "允许一次，键盘快捷键为 Command Return",
+            "继续，键盘快捷键为 Command Return",
+            "Allow, keyboard shortcut Command Return",
+            "Allow，键盘快捷键为 Command Return",
+            "Allow once, keyboard shortcut Command Return",
+            "Continue, keyboard shortcut Command Return",
+        ]
+        for lbl in legacy_labels:
+            el = {"role": "AXButton", "label": lbl, "element_token": "tok_leg"}
+            self.assertTrue(q._is_allow_permission_button_el(el), f"should match legacy label: {lbl!r}")
+
+    def test_continue_requires_badge_or_paired_deny(self) -> None:
+        cont_plain = {"role": "AXButton", "label": "继续", "element_token": "tok_cont"}
+        cont_en = {"role": "AXButton", "label": "Continue", "element_token": "tok_cont_en"}
+        deny_sib = {"role": "AXButton", "label": "取消 Esc", "element_token": "tok_cancel"}
+
+        self.assertFalse(q._is_allow_permission_button_el(cont_plain, has_paired_deny=False))
+        self.assertFalse(q._is_allow_permission_button_el(cont_en, has_paired_deny=False))
+        self.assertIsNone(q._pick_allow_permission_button([cont_plain]))
+
+        self.assertTrue(q._is_allow_permission_button_el(cont_plain, has_paired_deny=True))
+        picked = q._pick_allow_permission_button([deny_sib, cont_plain])
+        self.assertIsNotNone(picked)
+        assert picked is not None
+        self.assertEqual(picked["element_token"], "tok_cont")
+
+        cont_badged = {"role": "AXButton", "label": "Continue ⌘↩", "element_token": "tok_cb"}
+        self.assertTrue(q._is_allow_permission_button_el(cont_badged, has_paired_deny=False))
+
+    def test_child_static_text_assembly_and_direct_identifiers(self) -> None:
+        child_allow = {
+            "role": "AXButton",
+            "label": "",
+            "children": [{"role": "AXStaticText", "label": "允许"}, {"role": "AXStaticText", "label": "⌘↩"}],
+            "element_token": "tok_child_ok",
+        }
+        self.assertTrue(q._is_allow_permission_button_el(child_allow))
+
+        child_deny = {
+            "role": "AXButton",
+            "label": "",
+            "children": [{"role": "AXStaticText", "label": "不允许"}, {"role": "AXStaticText", "label": "Esc"}],
+            "element_token": "tok_child_no",
+        }
+        self.assertTrue(q._is_deny_permission_button_el(child_deny))
+        self.assertFalse(q._is_allow_permission_button_el(child_deny))
+
+        for aid in ("agentBrowser.allow", "SensitiveSiteConfirmationCardAllowButton", "drive.approvals.approve"):
+            el = {"role": "AXButton", "identifier": aid, "label": "", "element_token": f"tok_{aid}"}
+            self.assertTrue(q._is_allow_permission_button_el(el), aid)
+
+    def test_deny_tombstone_and_zero_misclick_exclusions(self) -> None:
+        deny_cases = [
+            {"role": "AXButton", "label": "不允许", "element_token": "t1"},
+            {"role": "AXButton", "label": "不允许 Esc", "element_token": "t2"},
+            {"role": "AXButton", "label": "拒绝", "element_token": "t3"},
+            {"role": "AXButton", "label": "拒绝 Esc", "element_token": "t4"},
+            {"role": "AXButton", "label": "Don’t allow", "element_token": "t5"},
+            {"role": "AXButton", "label": "Don't allow Esc", "element_token": "t6"},
+            {"role": "AXButton", "label": "Deny Esc", "element_token": "t7"},
+            {"role": "AXButton", "label": "取消 Esc", "element_token": "t8"},
+            {"role": "AXButton", "label": "Not now", "element_token": "t9"},
+            {"role": "AXButton", "label": "以后再说", "element_token": "t10"},
+            {"role": "AXButton", "identifier": "agentBrowser.deny", "label": "Allow", "element_token": "t11"},
+            {"role": "AXButton", "identifier": "action-button-2", "label": "Allow", "element_token": "t12"},
+            {"role": "AXButton", "identifier": "SensitiveSiteConfirmationCardDenyButton", "label": "Allow", "element_token": "t13"},
+        ]
+        for dc in deny_cases:
+            self.assertTrue(q._is_deny_permission_button_el(dc), f"should be deny: {dc!r}")
+            self.assertFalse(q._is_allow_permission_button_el(dc), f"must never allow: {dc!r}")
+
+        for tomb in ("Declined", "已拒绝", "已拒絕"):
+            te = {"role": "AXButton", "label": tomb, "element_token": "tok_tomb"}
+            self.assertFalse(q._is_allow_permission_button_el(te))
+            self.assertFalse(q._is_deny_permission_button_el(te))
+
+        non_targets = [
+            {"role": "AXButton", "identifier": "sidebar.conversation.c_1", "label": "允许", "element_token": "n1"},
+            {"role": "AXButton", "identifier": "userMessage.bubble.1", "label": "允许", "element_token": "n2"},
+            {"role": "AXButton", "label": "Allow all apps", "element_token": "n3"},
+            {"role": "AXButton", "identifier": "send_button", "label": "Send (Return)", "element_token": "n4"},
+            {"role": "AXButton", "identifier": "copy-button-code-widget-0", "label": "允许", "element_token": "n5"},
+            {"role": "AXButton", "label": "允许 ⌘↩", "enabled": False, "element_token": "n6"},
+        ]
+        for nt in non_targets:
+            self.assertFalse(q._is_allow_permission_button_el(nt), f"must not misclick: {nt!r}")
+
+
 if __name__ == "__main__":
     unittest.main()
 

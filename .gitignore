@@ -15,8 +15,10 @@ bin/
 *.o
 *.dSYM/
 
-# Local sensitive certificates & keys (DO NOT COMMIT)
+# Local sensitive certificates & keys (DO NOT COMMIT plaintext keys; allow bundled fixed local code-sign .p12)
 *.p12
+!config/gemini-allow-local-code-sign.p12
+!config/gemini-allow-local-code-sign.sha1
 *.pem
 *.key
 *.crt
