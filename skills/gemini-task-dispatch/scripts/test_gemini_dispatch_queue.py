@@ -4914,7 +4914,71 @@ class NativeAXBackendTests(unittest.TestCase):
                 self.assertIsNone(st_c2["allow_cua_fallback"])
                 self.assertFalse(st_c2["effective_allow_cua_fallback"])
 
+    def test_cua_query_term_no_regex_backslash_and_win_rect_flat_geometry(self) -> None:
+        self.assertEqual(q._cua_query_term("lincoln.law"), "lincoln.law")
+        self.assertEqual(q._cua_query_term("pocket-platform|worktrees"), "pocket-platform worktrees")
+        cq = q._composer_query("lincoln.law", "threert-package")
+        self.assertIn("lincoln.law", cq)
+        self.assertNotIn(r"lincoln\.law", cq)
+        self.assertIn("threert-package", cq)
+
+        flat_rect = q._win_rect_dict({"window_id": 107949, "x": 220, "y": 140, "width": 760, "height": 520})
+        self.assertEqual(flat_rect, {"x": 220.0, "y": 140.0, "width": 760.0, "height": 520.0})
+        nested_rect = q._win_rect_dict({"window_id": 107950, "bounds": {"x": 10, "y": 20, "width": 500, "height": 680}})
+        self.assertEqual(nested_rect, {"x": 10.0, "y": 20.0, "width": 500.0, "height": 680.0})
+        self.assertEqual(q._win_rect_dict({"window_id": 9}), {})
+
+    def test_attach_folder_matches_axvalue_and_defers_focus_restore_with_focus_state(self) -> None:
+        calls: list[tuple[str, dict]] = []
+        target_dir = "/Volumes/ORICO/Development/Github/pocket/worktrees/threert-package"
+        attached = {"done": False}
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 20.0):
+            calls.append((tool, dict(payload)))
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 100, "pid": 42, "layer": 0, "x": 0, "y": 0, "width": 1200, "height": 900}]}, ""
+            if tool == "get_window_state":
+                q_str = str(payload.get("query") or "")
+                if "AXMenu|AXMenuItem" in q_str:
+                    # Ensure dotted/hyphenated basename was NOT regex-escaped with backslashes
+                    self.assertNotIn("\\", q_str)
+                    return True, {
+                        "snapshot_id": "s_menu",
+                        "elements": [
+                            {"role": "AXMenuItem", "label": "Recent worktree", "value": target_dir, "element_token": "s_menu:1"},
+                            {"role": "AXMenuItem", "label": "Add new folder…", "identifier": "performAction", "element_token": "s_menu:2"},
+                        ],
+                    }, ""
+                if attached["done"]:
+                    return True, {
+                        "snapshot_id": "s_after",
+                        "elements": [
+                            {"role": "AXButton", "label": "threert-package", "element_token": "s_after:1", "enabled": True},
+                        ],
+                    }, ""
+                return True, {
+                    "snapshot_id": "s_comp",
+                    "elements": [
+                        {"role": "AXButton", "label": "Folders", "element_token": "s_comp:1", "enabled": True},
+                    ],
+                }, ""
+            if tool == "click":
+                if payload.get("element_token") == "s_menu:1":
+                    attached["done"] = True
+                return True, {"ok": True}, ""
+            return True, {"ok": True}, ""
+
+        focus_state = {"prev_front_pid": 999, "brought_front": True}
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q.time, "sleep", return_value=None):
+            ok, reason = q._attach_one_folder_cua(42, 100, target_dir, "sess-1", focus_state=focus_state)
+        self.assertTrue(ok, reason)
+        # Should have clicked recent AXMenuItem via AXValue match without opening NSOpenPanel or restoring prev_front_pid mid-loop
+        self.assertTrue(any(t == "click" and p.get("element_token") == "s_menu:1" for t, p in calls))
+        self.assertFalse(any(t == "bring_to_front" and p.get("pid") == 999 for t, p in calls))
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
