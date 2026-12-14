@@ -3882,7 +3882,7 @@ func findSidebarRootContainerAX(in window: AXUIElement) -> AXUIElement {
     return window
 }
 
-func listSidebarRowsAX(in window: AXUIElement) -> [NativeSidebarRow] {
+func listSidebarRowsAX(in window: AXUIElement, visibleOnly: Bool = false) -> [NativeSidebarRow] {
     _ = ensureSidebarVisibleAX(in: window)
     let sidebarRoot = findSidebarRootContainerAX(in: window)
     if let outline = axFindFirst(sidebarRoot, maxDepth: 12, maxNodes: 600, skipLargeMessageScroll: true, pred: { _, role, _ in role == "AXOutline" }) {
@@ -3900,7 +3900,7 @@ func listSidebarRowsAX(in window: AXUIElement) -> [NativeSidebarRow] {
         if let vis = attr(outline, "AXVisibleRows") as? [AXUIElement], !vis.isEmpty {
             containers.append(contentsOf: vis)
         }
-        if let kids = attr(outline, "AXChildren") as? [AXUIElement], !kids.isEmpty {
+        if !visibleOnly, let kids = attr(outline, "AXChildren") as? [AXUIElement], !kids.isEmpty {
             containers.append(contentsOf: kids.prefix(500))
         }
 
@@ -4027,15 +4027,16 @@ func matchSidebarRow(_ rows: [NativeSidebarRow], convId: String?, matchTitle: St
 }
 
 func findSidebarRowWithScrollAX(window: AXUIElement, convId: String?, matchTitle: String?) -> (row: NativeSidebarRow?, scrolled: Bool, scrollBefore: Double?) {
-    let directRows = listSidebarRowsAX(in: window)
+    let visibleDirectRows = listSidebarRowsAX(in: window, visibleOnly: true)
     let scrollBefore = readSidebarScrollPos(in: window)
-    if let hit = matchSidebarRow(directRows, convId: convId, matchTitle: matchTitle) {
+    if let hit = matchSidebarRow(visibleDirectRows, convId: convId, matchTitle: matchTitle) {
         return (hit, false, scrollBefore)
     }
     guard let origPos = scrollBefore else {
-        return (nil, false, nil)
+        let fallbackAll = listSidebarRowsAX(in: window, visibleOnly: false)
+        return (matchSidebarRow(fallbackAll, convId: convId, matchTitle: matchTitle), false, nil)
     }
-    // 对齐 geminidock 0.10 步进重叠扫描，避免 0.25 大步长跳过懒加载可视行
+    // 对齐 geminidock 0.10 步进重叠扫描，强制匹配 AXVisibleRows 确保目标行真正进入视口后再触发右键菜单
     let step = 0.10
     let maxSteps = 22
     var targets: [Double] = []
@@ -4059,11 +4060,16 @@ func findSidebarRowWithScrollAX(window: AXUIElement, convId: String?, matchTitle
         if !setSidebarScrollPos(in: window, value: t) { break }
         didScroll = true
         usleep(150_000)
-        let rowsNow = listSidebarRowsAX(in: window)
-        if let hit = matchSidebarRow(rowsNow, convId: convId, matchTitle: matchTitle) {
+        let visNow = listSidebarRowsAX(in: window, visibleOnly: true)
+        if let hit = matchSidebarRow(visNow, convId: convId, matchTitle: matchTitle) {
             _ = AXUIElementPerformAction(hit.el, "AXScrollToVisible" as CFString)
             return (hit, didScroll, scrollBefore)
         }
+    }
+    let finalAll = listSidebarRowsAX(in: window, visibleOnly: false)
+    if let hit = matchSidebarRow(finalAll, convId: convId, matchTitle: matchTitle) {
+        _ = AXUIElementPerformAction(hit.el, "AXScrollToVisible" as CFString)
+        return (hit, didScroll, scrollBefore)
     }
     return (nil, didScroll, scrollBefore)
 }
@@ -7745,11 +7751,19 @@ if let scrollMode = sidebarScrollArg {
     guard !apps.isEmpty else {
         emitJSONAndExit(["ok": false, "error": "gemini_not_running"], code: 1)
     }
+    var setCount = 0
+    var lastPosAfter: Double = 0.0
     for app in apps {
         let ax = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(ax, 0.5)
         guard let wins = attr(ax, "AXWindows") as? [AXUIElement] else { continue }
-        for w in wins where !isSettingsWindowTitle(str(w, "AXTitle")) {
+        let orderedWins: [AXUIElement]
+        if dedicatedWorkerWindowEnabled, wins.count > 1 {
+            orderedWins = Array(wins.dropFirst()) + [wins[0]]
+        } else {
+            orderedWins = wins
+        }
+        for w in orderedWins where !isSettingsWindowTitle(str(w, "AXTitle")) {
             if scrollMode == "read" {
                 if let pos = readSidebarScrollPos(in: w) {
                     emitJSONAndExit(["ok": true, "mode": "read", "pos": pos])
@@ -7757,13 +7771,16 @@ if let scrollMode = sidebarScrollArg {
             } else if let targetVal = Double(scrollMode) {
                 let clamped = min(1.0, max(0.0, targetVal))
                 if setSidebarScrollPos(in: w, value: clamped) {
-                    let posAfter = readSidebarScrollPos(in: w) ?? clamped
-                    emitJSONAndExit(["ok": true, "mode": "set", "pos": posAfter])
+                    setCount += 1
+                    lastPosAfter = readSidebarScrollPos(in: w) ?? clamped
                 }
             } else {
                 emitJSONAndExit(["ok": false, "error": "invalid_scroll_value:\(scrollMode)"], code: 2)
             }
         }
+    }
+    if setCount > 0 {
+        emitJSONAndExit(["ok": true, "mode": "set", "pos": lastPosAfter, "windows": setCount])
     }
     emitJSONAndExit(["ok": false, "error": "sidebar_scrollbar_not_found"], code: 1)
 }

@@ -7006,6 +7006,21 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
         if allow_retire_mgmt:
             args.append("--allow-retire-mgmt")
         rc, data, err = _run_gemini_allow_json(args, timeout_s=20.0)
+        if not (rc == 0 and data.get("ok")) and str(data.get("code") or "") in ("menu_not_found", "sidebar_row_not_found"):
+            _, pos_before, _ = _run_gemini_allow_json(["--sidebar-scroll", "read"], timeout_s=5.0)
+            orig_pos = pos_before.get("pos") if isinstance(pos_before, dict) and pos_before.get("ok") else None
+            try:
+                for scroll_pos in ("0.45", "0.80", "1.0", "0.0"):
+                    _run_gemini_allow_json(["--sidebar-scroll", scroll_pos], timeout_s=5.0)
+                    time.sleep(0.18)
+                    rc, data, err = _run_gemini_allow_json(args, timeout_s=20.0)
+                    if rc == 0 and data.get("ok"):
+                        break
+                    if str(data.get("code") or "") not in ("menu_not_found", "sidebar_row_not_found"):
+                        break
+            finally:
+                if orig_pos is not None:
+                    _run_gemini_allow_json(["--sidebar-scroll", str(orig_pos)], timeout_s=5.0)
         if rc == 0 and data.get("ok"):
             return 0, json.dumps(
                 {
