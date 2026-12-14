@@ -2,10 +2,13 @@
 # Default path: ~/.gemini-allow.conf
 # Reload configuration: launchctl kickstart -k gui/$(id -u)/local.gemini-allow
 
-# 只匹配并点击包含此 title 的按钮（权限确认卡片的「允许」按钮），支持用 `|` 分隔多个特征。
-# 重要：必须保留快捷键后缀。若只写「允许」，Gemini 回复正文出现「允许」时可能会被误判为按钮，
-# 导致把"允许"文本发送进对话框，而非批准执行。
-ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许, keyboard shortcut Command Return|允许，keyboard shortcut Command Return|允许一次，键盘快捷键为 Command Return|允许一次, keyboard shortcut Command Return|允许一次，keyboard shortcut Command Return|继续，键盘快捷键为 Command Return|继续, keyboard shortcut Command Return|继续，keyboard shortcut Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Allow once，键盘快捷键为 Command Return|Continue, keyboard shortcut Command Return|Continue，键盘快捷键为 Command Return
+# 权限确认卡片「允许」按钮的附加/自定义匹配特征（支持 `|` 分隔多条）。
+# 说明：gemini-allow 已原生内置 Gemini 1.156.8.1774+（InlineConfirmationCardView / PermissionShortcutBadge：
+# 「允许 / 允許 / Allow」「允许一次 / Allow once」「始终允许 / Always allow」「在此对话中允许 / Allow for this chat」、
+# 配对拒绝按钮或带 ⌘↩ 角标的「继续 / Continue」、子级 AXStaticText 徽章组合及明确 AXIdentifier）与旧版 Command Return 后缀的双版本结构化识别，
+# 并严格排除侧边栏会话行 (sidebar.*)、用户消息 (userMessage*)、设置窗口、工具栏按钮与正文段落误触。
+# 此处保留旧版长后缀及用户自定义精确按钮标题兼容（短词自动按剥离角标后的完整标题精确匹配，绝不误点包含该词的正文段落）。
+ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许, keyboard shortcut Command Return|允许，keyboard shortcut Command Return|允许一次，键盘快捷键为 Command Return|允许一次, keyboard shortcut Command Return|允许一次，keyboard shortcut Command Return|继续，键盘快捷键为 Command Return|继续, keyboard shortcut Command Return|继续，keyboard shortcut Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Allow once，keyboard shortcut Command Return|Continue, keyboard shortcut Command Return|Continue，keyboard shortcut Command Return|允许|允許|Allow|允许一次|允許一次|Allow once|始终允许|一律允許|Always allow|在此对话中允许|在這個對話中允許|允許此對話使用|Allow for this chat
 
 # 任务/会话列表项中表示"需要注意 / 待批准 / 失败"的标记文本（AX 描述包含此词即视为带旗）。
 FLAG_NEEDLE=需要注意|Needs attention|失败|Failed

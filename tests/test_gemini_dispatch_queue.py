@@ -3307,6 +3307,110 @@ class NSOpenPanelTruncationAndSecondaryWindowTests(unittest.TestCase):
         self.assertEqual(st["home_shortcuts"], 0)
         self.assertTrue(st["clicked_xpc"])
 
+    def test_upgrades_empty_xpc_open_panel_to_host_open_window(self) -> None:
+        """When XPC OpenAndSavePanelService (els=0) is initially picked, upgrade to host Open window (els>0)."""
+        home_dir = str(Path.home())
+        home_name = Path(home_dir).name
+        st = {
+            "open_panel": False,
+            "host_open_ready": False,
+            "list_calls": 0,
+            "goto_open": False,
+            "typed_path": "",
+            "chip": "Folders",
+            "cmd_shift_g_wids": [],
+        }
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 20.0):
+            if tool == "list_windows":
+                st["list_calls"] += 1
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if st["open_panel"]:
+                    if st["list_calls"] >= 6:
+                        st["host_open_ready"] = True
+                    if payload.get("pid") in (None, 999):
+                        wins.append({"window_id": 45601, "pid": 999, "layer": 0, "app_name": "Open and Save Panel Service", "title": "Open", "is_on_screen": True})
+                    if st["host_open_ready"] and payload.get("pid") in (None, 123):
+                        wins.append({"window_id": 45600, "pid": 123, "layer": 0, "app_name": "Gemini", "title": "Open", "is_on_screen": True})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "tok_add":
+                    st["open_panel"] = True
+                elif tok == "tok_ok":
+                    st["open_panel"] = False
+                    st["chip"] = home_name
+                return True, {"effect": "applied"}, ""
+            if tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                tgt = payload.get("target") or {}
+                st["cmd_shift_g_wids"].append(tgt.get("window_id"))
+                if tgt.get("window_id") == 45600:
+                    st["goto_open"] = True
+                    return True, {"effect": "applied"}, ""
+                return False, {"code": "off_space_or_ax_unresolved"}, "off_space_or_ax_unresolved"
+            if tool == "set_value" and st["goto_open"]:
+                st["typed_path"] = str(payload.get("value") or "")
+                return True, {"effect": "applied"}, ""
+            if tool == "press_key" and payload.get("key") == "return" and st["goto_open"]:
+                st["goto_open"] = False
+                return True, {"effect": "applied"}, ""
+            return True, {"effect": "applied"}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if wid == 45601:
+                return True, [], "xpc_empty"
+            if wid == 45600:
+                if st["goto_open"]:
+                    return True, [{"role": "AXTextField", "identifier": "PathTextField", "value": st["typed_path"], "element_token": "tok_pf"}], "goto"
+                if st["typed_path"] == home_dir:
+                    return True, [{"role": "AXButton", "identifier": "OKButton", "label": "Open", "enabled": True, "element_token": "tok_ok"}], "ok_ready"
+                return True, [{"role": "AXOutline", "label": "Files", "element_token": "tok_tree"}], "host_open_tree"
+            if "Add new folder" in query:
+                return True, [{"role": "AXMenuItem", "label": "Add new folder...", "identifier": "performAction", "element_token": "tok_add"}], "menu"
+            return True, [{"role": "AXButton", "label": st["chip"], "enabled": True, "element_token": "tok_folders"}], st["chip"]
+
+        with mock.patch.dict(os.environ, {}, clear=False), \
+             mock.patch.object(q, "cua_call", new=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            os.environ.pop("GEMINI_DISPATCH_FAST_PRE_GOTO", None)
+            ok_res, reason_res = q._attach_one_folder_cua(123, 1, home_dir, "s-upgrade-xpc-to-host")
+        self.assertTrue(ok_res, reason_res)
+        self.assertIn(45600, st["cmd_shift_g_wids"])
+        self.assertEqual(st["typed_path"], home_dir)
+
+    def test_deep_chip_verification_and_blocking_allow_sheet_self_heal(self) -> None:
+        """Verify chip at depth>12 (max_depth=None fallback) and self-heal when attached Allow sheet blocks Folders button."""
+        home_dir = str(Path.home())
+        home_name = Path(home_dir).name
+        st = {"sheet_blocking": True, "chip": "Folders"}
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 20.0):
+            if tool == "click":
+                tok = payload.get("element_token")
+                if tok == "tok_folders" and st["sheet_blocking"]:
+                    return False, {}, "stale_element_token: An attached sheet blocks this element"
+                if tok == "tok_allow":
+                    st["sheet_blocking"] = False
+                    st["chip"] = home_name
+                    return True, {"effect": "applied"}, ""
+            return True, {"windows": [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]}, ""
+
+        def fake_read(pid, wid, session, query="", max_elements=800, timeout_ms=10000, since="", max_depth=None):
+            if "Allow" in query and st["sheet_blocking"]:
+                return True, [{"role": "AXButton", "label": "Allow", "enabled": True, "element_token": "tok_allow"}], "allow_sheet"
+            if st["chip"] == home_name and max_depth is not None and max_depth <= 12:
+                # Simulate deep SwiftUI hierarchy where composer chip is deeper than max_depth=12
+                return True, [], "shallow_truncated"
+            return True, [{"role": "AXButton", "label": st["chip"], "enabled": True, "element_token": "tok_folders"}], st["chip"]
+
+        with mock.patch.object(q, "cua_call", new=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            ok_res, reason_res = q._attach_one_folder_cua(123, 1, home_dir, "s-deep-chip-allow-heal")
+        self.assertTrue(ok_res, reason_res)
+        self.assertFalse(st["sheet_blocking"])
+
     def test_rc2_popup_win_coord_click_reopens_nsopenpanel_after_close_or_window_not_found(self) -> None:
         """Root Cause 2: layer-101 popup_win coordinate click reopens NSOpenPanel & refreshes open_wid when panel closes or hits window_not_found."""
         home_dir = str(Path.home())
@@ -4553,6 +4657,154 @@ class NativeAXBackendTests(unittest.TestCase):
             self.assertEqual(out["conversation_id"], "c_fb_optin")
             m_cua.assert_called_once()
 
+    def test_native_ax_prunes_redundant_child_extra_dirs_but_keeps_required_mounts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            repo = base / "repo"
+            ext = base / "ext"
+            ext_sub = ext / "bin"
+            for d in (repo, ext, ext_sub):
+                d.mkdir(parents=True, exist_ok=True)
+            prompt_file = base / "p.txt"
+            prompt_file.write_text("do work", encoding="utf-8")
+            job = {
+                "id": "q_cov_1",
+                "title": "[进行中][Demo]保留会话级挂载并裁剪冗余子目录",
+                "dir": str(repo),
+                "needs_home": True,
+                "extra_dirs": [str(ext), str(ext_sub)],
+            }
+            captured_args: list[str] = []
+
+            def fake_run(args, timeout_s=25.0):
+                captured_args.extend(args)
+                return 0, {"ok": True, "status": "dispatched", "conversation_id": "c_cov1", "title": job["title"]}, ""
+
+            with mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_run):
+                rc, raw = q.native_ax_dispatch_executor(job, prompt_file, q.Options(use_guard=False))
+            self.assertEqual(rc, 0)
+            self.assertNotIn("--no-home", captured_args)
+            self.assertEqual(
+                [captured_args[i + 1] for i, a in enumerate(captured_args) if a == "--extra-dir"],
+                [q.norm_dir(str(ext))],
+            )
+            self.assertEqual(json.loads(raw)["conversation_id"], "c_cov1")
+
+    def test_hydrogen_badge_not_mistaken_for_attached_folder_chip(self) -> None:
+        els = [
+            {"role": "AXButton", "label": "Attach", "element_token": "e1"},
+            {"role": "AXButton", "label": "Hydrogen", "element_token": "e2"},
+            {"role": "AXButton", "label": "Choose model", "element_token": "e3"},
+        ]
+        btn, is_exact = q._find_folder_menu_button(els)
+        self.assertIsNone(btn)
+        self.assertFalse(is_exact)
+        self.assertEqual(q._attached_folder_chip_count(els), 0)
+
+    def test_eligible_jobs_skips_missing_target_dir_until_created(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": td}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            future_wt = Path(td) / "worktrees" / "mobile-responsive"
+            job = {
+                "version": 1,
+                "kind": "dispatch",
+                "id": "q_future_wt",
+                "created_at": time.time(),
+                "priority": 14,
+                "urgent": True,
+                "title": "[进行中][Demo]等待工作树创建",
+                "dir": str(future_wt),
+                "depends_on": [],
+                "not_before": 0,
+            }
+            q.write_json_atomic(q.job_file(root, "pending", job["id"]), job)
+            ready0, skipped0 = q.eligible_jobs(root, q.Options(use_guard=False), set())
+            self.assertEqual(ready0, [])
+            self.assertEqual(skipped0.get("q_future_wt"), "dir_not_ready")
+            future_wt.mkdir(parents=True)
+            ready1, skipped1 = q.eligible_jobs(root, q.Options(use_guard=False), set())
+            self.assertEqual([j["id"] for j in ready1], ["q_future_wt"])
+            self.assertNotIn("q_future_wt", skipped1)
+
+    def test_attach_one_folder_clicks_popover_row_in_main_window_without_openpanel(self) -> None:
+        state = {"attached": False}
+        clicked_tokens: list[tuple[int, str]] = []
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                return True, {
+                    "windows": [
+                        {"window_id": 100, "pid": 42, "layer": 0, "is_on_screen": True},
+                        {
+                            "window_id": 104432,
+                            "pid": 42,
+                            "layer": 101,
+                            "is_on_screen": True,
+                            "bounds": {"x": 200, "y": 400, "width": 320, "height": 260},
+                        },
+                    ]
+                }, ""
+            if tool == "get_window_state":
+                wid = payload.get("window_id")
+                if wid == 104432:
+                    return True, {"elements": []}, ""
+                q_str = str(payload.get("query") or "")
+                if "Add new folder" in q_str:
+                    self.assertEqual(payload.get("max_depth"), 15)
+                    return True, {
+                        "elements": [
+                            {"role": "AXRow", "label": "pocket-platform — /Volumes/ORICO/Development/Github/pocket-platform", "element_token": "e_row_pp"},
+                            {"role": "AXButton", "label": "Add new folder…", "identifier": "performAction", "element_token": "e_add"},
+                        ]
+                    }, ""
+                chip_lbl = "pocket-platform" if state["attached"] else "Folders"
+                return True, {
+                    "elements": [
+                        {"role": "AXButton", "label": "Attach", "element_token": "e1"},
+                        {"role": "AXButton", "label": chip_lbl, "element_token": "e2"},
+                        {"role": "AXButton", "label": "Hydrogen", "element_token": "e3"},
+                        {"role": "AXButton", "label": "Choose model", "element_token": "e4"},
+                    ]
+                }, ""
+            if tool == "click":
+                tgt_wid = int((payload.get("target") or {}).get("window_id") or 0)
+                tok = str(payload.get("element_token") or "")
+                clicked_tokens.append((tgt_wid, tok))
+                if tok == "e_row_pp":
+                    state["attached"] = True
+                return True, {}, ""
+            return True, {}, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), mock.patch.object(q.time, "sleep"):
+            ok, reason = q._attach_one_folder_cua(
+                42,
+                100,
+                "/Volumes/ORICO/Development/Github/pocket-platform",
+                "sess1",
+            )
+        self.assertTrue(ok, reason)
+        self.assertEqual(reason, "")
+        self.assertIn((100, "e_row_pp"), clicked_tokens)
+        self.assertNotIn((100, "e_add"), clicked_tokens)
+
+    def test_off_space_click_falls_back_to_perform_action_axpress(self) -> None:
+        calls: list[tuple[str, dict]] = []
+
+        def fake_cua(tool, payload, timeout_s=10.0):
+            calls.append((tool, payload))
+            if tool == "click":
+                return False, {}, "off_space_or_ax_unresolved: window is on another Space"
+            if tool == "perform_action":
+                return True, {"effect": "applied"}, ""
+            return True, {}, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua):
+            ok, _, err = q._click_or_press_cua(42, 100, "e_new_chat", "s1")
+        self.assertTrue(ok, err)
+        self.assertEqual([c[0] for c in calls], ["click", "perform_action"])
+        self.assertEqual(calls[1][1]["action"], "AXPress")
+
     def test_record_failure_bundle_captures_native_screencapture_without_cua(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": td}):
             q._reset_active_trace()
@@ -4663,5 +4915,137 @@ class NativeAXBackendTests(unittest.TestCase):
                 self.assertFalse(st_c2["effective_allow_cua_fallback"])
 
 
+class PermissionButtonDualCompatTests(unittest.TestCase):
+    """Tests for Gemini 1.156.8.1774+ and legacy permission/folder allow & deny button recognition."""
+
+    def test_new_1_156_8_allow_variants_and_shortcut_badges(self) -> None:
+        allow_labels = [
+            "允许",
+            "允許",
+            "Allow",
+            "允许 ⌘↩",
+            "允许 ⌘↵",
+            "允许 ⌘⏎",
+            "允许 ⌘Return",
+            "允许 ⏎",
+            "允许\n⌘↩",
+            "Allow ⌘↩",
+            "Allow ⌘↵",
+            "Allow ⏎",
+            "允许一次",
+            "允許一次",
+            "Allow once",
+            "允许一次 ⌘↩",
+            "Allow once ⌘↵",
+            "始终允许",
+            "一律允許",
+            "Always allow",
+            "在此对话中允许",
+            "在這個對話中允許",
+            "允許此對話使用",
+            "Allow for this chat",
+            "Connect",
+            "连接",
+            "Trust",
+            "信任",
+        ]
+        for lbl in allow_labels:
+            el = {"role": "AXButton", "label": lbl, "element_token": "tok_a"}
+            self.assertTrue(q._is_allow_permission_button_el(el), f"should match allow label: {lbl!r}")
+            self.assertFalse(q._is_deny_permission_button_el(el), f"should not be deny: {lbl!r}")
+
+    def test_legacy_command_return_allow_variants(self) -> None:
+        legacy_labels = [
+            "允许，键盘快捷键为 Command Return",
+            "允许, keyboard shortcut Command Return",
+            "允许一次，键盘快捷键为 Command Return",
+            "继续，键盘快捷键为 Command Return",
+            "Allow, keyboard shortcut Command Return",
+            "Allow，键盘快捷键为 Command Return",
+            "Allow once, keyboard shortcut Command Return",
+            "Continue, keyboard shortcut Command Return",
+        ]
+        for lbl in legacy_labels:
+            el = {"role": "AXButton", "label": lbl, "element_token": "tok_leg"}
+            self.assertTrue(q._is_allow_permission_button_el(el), f"should match legacy label: {lbl!r}")
+
+    def test_continue_requires_badge_or_paired_deny(self) -> None:
+        cont_plain = {"role": "AXButton", "label": "继续", "element_token": "tok_cont"}
+        cont_en = {"role": "AXButton", "label": "Continue", "element_token": "tok_cont_en"}
+        deny_sib = {"role": "AXButton", "label": "取消 Esc", "element_token": "tok_cancel"}
+
+        self.assertFalse(q._is_allow_permission_button_el(cont_plain, has_paired_deny=False))
+        self.assertFalse(q._is_allow_permission_button_el(cont_en, has_paired_deny=False))
+        self.assertIsNone(q._pick_allow_permission_button([cont_plain]))
+
+        self.assertTrue(q._is_allow_permission_button_el(cont_plain, has_paired_deny=True))
+        picked = q._pick_allow_permission_button([deny_sib, cont_plain])
+        self.assertIsNotNone(picked)
+        assert picked is not None
+        self.assertEqual(picked["element_token"], "tok_cont")
+
+        cont_badged = {"role": "AXButton", "label": "Continue ⌘↩", "element_token": "tok_cb"}
+        self.assertTrue(q._is_allow_permission_button_el(cont_badged, has_paired_deny=False))
+
+    def test_child_static_text_assembly_and_direct_identifiers(self) -> None:
+        child_allow = {
+            "role": "AXButton",
+            "label": "",
+            "children": [{"role": "AXStaticText", "label": "允许"}, {"role": "AXStaticText", "label": "⌘↩"}],
+            "element_token": "tok_child_ok",
+        }
+        self.assertTrue(q._is_allow_permission_button_el(child_allow))
+
+        child_deny = {
+            "role": "AXButton",
+            "label": "",
+            "children": [{"role": "AXStaticText", "label": "不允许"}, {"role": "AXStaticText", "label": "Esc"}],
+            "element_token": "tok_child_no",
+        }
+        self.assertTrue(q._is_deny_permission_button_el(child_deny))
+        self.assertFalse(q._is_allow_permission_button_el(child_deny))
+
+        for aid in ("agentBrowser.allow", "SensitiveSiteConfirmationCardAllowButton", "drive.approvals.approve"):
+            el = {"role": "AXButton", "identifier": aid, "label": "", "element_token": f"tok_{aid}"}
+            self.assertTrue(q._is_allow_permission_button_el(el), aid)
+
+    def test_deny_tombstone_and_zero_misclick_exclusions(self) -> None:
+        deny_cases = [
+            {"role": "AXButton", "label": "不允许", "element_token": "t1"},
+            {"role": "AXButton", "label": "不允许 Esc", "element_token": "t2"},
+            {"role": "AXButton", "label": "拒绝", "element_token": "t3"},
+            {"role": "AXButton", "label": "拒绝 Esc", "element_token": "t4"},
+            {"role": "AXButton", "label": "Don’t allow", "element_token": "t5"},
+            {"role": "AXButton", "label": "Don't allow Esc", "element_token": "t6"},
+            {"role": "AXButton", "label": "Deny Esc", "element_token": "t7"},
+            {"role": "AXButton", "label": "取消 Esc", "element_token": "t8"},
+            {"role": "AXButton", "label": "Not now", "element_token": "t9"},
+            {"role": "AXButton", "label": "以后再说", "element_token": "t10"},
+            {"role": "AXButton", "identifier": "agentBrowser.deny", "label": "Allow", "element_token": "t11"},
+            {"role": "AXButton", "identifier": "action-button-2", "label": "Allow", "element_token": "t12"},
+            {"role": "AXButton", "identifier": "SensitiveSiteConfirmationCardDenyButton", "label": "Allow", "element_token": "t13"},
+        ]
+        for dc in deny_cases:
+            self.assertTrue(q._is_deny_permission_button_el(dc), f"should be deny: {dc!r}")
+            self.assertFalse(q._is_allow_permission_button_el(dc), f"must never allow: {dc!r}")
+
+        for tomb in ("Declined", "已拒绝", "已拒絕"):
+            te = {"role": "AXButton", "label": tomb, "element_token": "tok_tomb"}
+            self.assertFalse(q._is_allow_permission_button_el(te))
+            self.assertFalse(q._is_deny_permission_button_el(te))
+
+        non_targets = [
+            {"role": "AXButton", "identifier": "sidebar.conversation.c_1", "label": "允许", "element_token": "n1"},
+            {"role": "AXButton", "identifier": "userMessage.bubble.1", "label": "允许", "element_token": "n2"},
+            {"role": "AXButton", "label": "Allow all apps", "element_token": "n3"},
+            {"role": "AXButton", "identifier": "send_button", "label": "Send (Return)", "element_token": "n4"},
+            {"role": "AXButton", "identifier": "copy-button-code-widget-0", "label": "允许", "element_token": "n5"},
+            {"role": "AXButton", "label": "允许 ⌘↩", "enabled": False, "element_token": "n6"},
+        ]
+        for nt in non_targets:
+            self.assertFalse(q._is_allow_permission_button_el(nt), f"must not misclick: {nt!r}")
+
+
 if __name__ == "__main__":
     unittest.main()
+

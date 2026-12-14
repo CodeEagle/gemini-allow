@@ -19,10 +19,10 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 
 ## 核心特性
 
-- 🎯 **精确过滤机制**：严格匹配 `允许，键盘快捷键为 Command Return` 后缀，并内置排除词列表（`拒绝`、`取消`、`删除`、`密码`、`Keychain` 等），彻底杜绝正文误触与高危操作。
+- 🎯 **双版本结构化精准识别（Gemini 1.156.8.1774+ & 旧版 100% 兼容）**：原生支持新版 `InlineConfirmationCardView` / `PermissionShortcutBadge`（`允许 / 允許 / Allow`、`允许一次 / Allow once`、`始终允许 / Always allow`、`在此对话中允许 / Allow for this chat`、配对拒绝按钮或带 `⌘↩` 角标的 `继续 / Continue`、子级 `AXStaticText` 拆分键帽组合与明确 `AXIdentifier`）及旧版 `Command Return` 长后缀；优先拦截全部拒绝/取消词、`Esc` 角标与已拒绝墓碑（`Declined / 已拒绝`），并严格隔离侧边栏行（`sidebar.*`）、用户消息（`userMessage*`）、设置窗口、工具栏按钮与正文段落，实现零误触。
 - 🚩 **多会话自动跳转**：扫描 UI 树中带有「需要注意」标记的红色旗帜会话，优先处理当前会话，当前会话无待办时自动跳转至带旗会话并完成批准（具备冷却防抖，避免因用量限额导致的无效空跳）。
 - 🔕 **非侵入式执行**：纯通过 macOS Accessibility API 执行 `AXPress`，不移动鼠标指针、不抢夺系统焦点、不模拟键盘全局击键。
-- 🛡️ **持久化代码签名**：自动在本地登录钥匙串创建并配置专属自签名代码签名证书，固定 Designated Requirement。无论后续如何重编译或更新代码，辅助功能授权永久生效，绝不掉权。
+- 🛡️ **固定单证书 `.p12` 与 SHA-1 指纹强锁定签名**：仓库内置固定代码签名包 `config/gemini-allow-local-code-sign.p12`（绝不动态重新生成随机证书），`scripts/build.sh` 自动提取并强锁定已安装二进制的持久证书 `certificate leaf` SHA-1 指纹，编译后经 `--selftest-quota` 自检与 leaf hash 一致性校验才原子替换，彻底杜绝多证书漂移或沙盒 ad-hoc 覆盖导致 macOS TCC 辅助功能掉权。
 - 📊 **SwiftBar 菜单栏插件**：实时显示监控状态（运行/暂停/离线）、今日自动点击/续命/远程重连上线/远程重启次数与派发队列状态，支持菜单一键暂停、恢复、重启 Gemini 客户端、重启服务与快速查阅日志。
 - 📱 **手机远程指令触发任意对话重新连接上线 (`REMOTE_RECONNECT_TITLE_PREFIX=*`)**：在手机端向任意会话（默认 `*` 全会话，亦可按前缀限定）发送包含重连关键字（如 `重新上线`、`重连上线`、`连上本机`）的短消息时，Mac 端通过只读监听 `ChatInfo2.store` SQLite 新用户短回合水位线与未读角标事件，自动在对应会话发送 `连接上了` 把本机工作区重新挂载在线；内置启动历史基线、自身消息排除、长度与元讨论保护及冷却机制，严格隔离于 `[进行中]` 自动续命通道。
 - ⚡ **SQLite + 诊断日志事件驱动（零定时盲扫切屏）与专用后台副窗口路由 (`DEDICATED_WORKER_WINDOW=1`)**：默认 `AUTO_CONTINUE_SWEEP_TOP_N=0` 彻底废除定时切 Tab 盲扫，后台跨会话巡检严格由 `ChatInfo2.store` 消息水位线（`ZMESSAGEINDEX` / `ZISUSERTURN` / `ZBYTESIZE` / `ZLASTUPDATEDTIME`）与 `diagnostic*.log` 协议事件驱动；所有后台派发、重命名与跨会话巡检自动路由至常驻后台副窗口，主窗口（Window #0）仅原地点击当前对话「允许」按钮，彻底零打扰。
@@ -42,7 +42,9 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 ```text
 gemini-allow/
 ├── config/
-│   └── gemini-allow.conf.example         # 配置文件模板 (~/.gemini-allow.conf)
+│   ├── gemini-allow.conf.example         # 配置文件模板 (~/.gemini-allow.conf)
+│   ├── gemini-allow-local-code-sign.p12  # 内置固定本地代码签名 PKCS#12 包
+│   └── gemini-allow-local-code-sign.sha1 # 内置固定证书 40 位 SHA-1 指纹
 ├── docs/
 │   └── RELAY.md                          # 单轮零历史原子接力 [Relay] 使用指南与提示词模板
 ├── launchagent/
@@ -177,8 +179,8 @@ cd gemini-allow
 ### 自定义配置 (`~/.gemini-allow.conf`)
 
 ```ini
-# 目标按钮匹配特征（支持 | 分隔多条，保留快捷键后缀避免误点正文）
-ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return
+# 权限确认卡片允许按钮附加匹配特征（新版 1.156.8+ 与旧版已原生结构化兼容，短词按剥离角标后的完整标题精确匹配）
+ALLOW_NEEDLE=允许，键盘快捷键为 Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Continue, keyboard shortcut Command Return|允许|允許|Allow|允许一次|允許一次|Allow once|始终允许|一律允許|Always allow|在此对话中允许|在這個對話中允許|允許此對話使用|Allow for this chat
 
 # 待办/异常会话标记
 FLAG_NEEDLE=需要注意|Needs attention
