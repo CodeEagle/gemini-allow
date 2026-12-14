@@ -19,10 +19,10 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 
 ## 核心特性
 
-- 🎯 **双版本结构化精准识别（Gemini 1.156.8.1774+ & 旧版 100% 兼容）**：原生支持新版 `InlineConfirmationCardView` / `PermissionShortcutBadge`（`允许 / 允許 / Allow`、`允许一次 / Allow once`、`始终允许 / Always allow`、`在此对话中允许 / Allow for this chat`、配对拒绝按钮或带 `⌘↩` 角标的 `继续 / Continue`、子级 `AXStaticText` 拆分键帽组合与明确 `AXIdentifier`）及旧版 `Command Return` 长后缀；优先拦截全部拒绝/取消词、`Esc` 角标与已拒绝墓碑（`Declined / 已拒绝`），并严格隔离侧边栏行（`sidebar.*`）、用户消息（`userMessage*`）、设置窗口、工具栏按钮与正文段落，实现零误触。
+- 🎯 **双版本结构化精准识别 & `ConnectedFolderNSMenu` 原生派发（Gemini 1.156.8.1774+ & 旧版 100% 兼容）**：原生适配 1.156.8+ `ConnectedFolderNSMenu`（排除顶栏 `AXMenuBar`、穿透 `ConnectedFolderScrollContainerView -> FlippedDocumentView -> ClosureMenuItemView` 聚合子级 `AXStaticText`、利用 `TransparentSearchTextField` 搜索框过滤长列表秒选、兼容 `Remove <name>` / `All files & folders` 全盘芯片与 `NSOpenPanel` `Select Folder` 路径框回读防呆），同时支持新版 `InlineConfirmationCardView` / `PermissionShortcutBadge` 与旧版 `Command Return` 长后缀确认卡片，实现 `dispatch / rename / delete` 100% 纯 `native-ax` 零弹窗闭环。
 - 🚩 **多会话自动跳转**：扫描 UI 树中带有「需要注意」标记的红色旗帜会话，优先处理当前会话，当前会话无待办时自动跳转至带旗会话并完成批准（具备冷却防抖，避免因用量限额导致的无效空跳）。
 - 🔕 **非侵入式执行**：纯通过 macOS Accessibility API 执行 `AXPress`，不移动鼠标指针、不抢夺系统焦点、不模拟键盘全局击键。
-- 🛡️ **固定单证书 `.p12` 与 SHA-1 指纹强锁定签名**：仓库内置固定代码签名包 `config/gemini-allow-local-code-sign.p12`（绝不动态重新生成随机证书），`scripts/build.sh` 自动提取并强锁定已安装二进制的持久证书 `certificate leaf` SHA-1 指纹，编译后经 `--selftest-quota` 自检与 leaf hash 一致性校验才原子替换，彻底杜绝多证书漂移或沙盒 ad-hoc 覆盖导致 macOS TCC 辅助功能掉权。
+- 🛡️ **固定单证书 `.p12` 与 SHA-1 指纹强锁定签名**：仓库内置固定代码签名包 `config/gemini-allow-local-code-sign.p12`（绝不动态重新生成随机证书），`scripts/build.sh` 自动提取并强锁定已安装二进制的持久证书 `certificate leaf` SHA-1 指纹，编译后经 `--selftest-quota` / `--selftest-events` / `--selftest-health` 全套自检与 leaf hash 一致性校验才原子替换，彻底杜绝多证书漂移或沙盒 ad-hoc 覆盖导致 macOS TCC 辅助功能掉权。
 - 📊 **SwiftBar 菜单栏插件**：实时显示监控状态（运行/暂停/离线）、今日自动点击/续命/远程重连上线/远程重启次数与派发队列状态，支持菜单一键暂停、恢复、重启 Gemini 客户端、重启服务与快速查阅日志。
 - 📱 **手机远程指令触发任意对话重新连接上线 (`REMOTE_RECONNECT_TITLE_PREFIX=*`)**：在手机端向任意会话（默认 `*` 全会话，亦可按前缀限定）发送包含重连关键字（如 `重新上线`、`重连上线`、`连上本机`）的短消息时，Mac 端通过只读监听 `ChatInfo2.store` SQLite 新用户短回合水位线与未读角标事件，自动在对应会话发送 `连接上了` 把本机工作区重新挂载在线；内置启动历史基线、自身消息排除、长度与元讨论保护及冷却机制，严格隔离于 `[进行中]` 自动续命通道。
 - ⚡ **SQLite + 诊断日志事件驱动（零定时盲扫切屏）与专用后台副窗口路由 (`DEDICATED_WORKER_WINDOW=1`)**：默认 `AUTO_CONTINUE_SWEEP_TOP_N=0` 彻底废除定时切 Tab 盲扫，后台跨会话巡检严格由 `ChatInfo2.store` 消息水位线（`ZMESSAGEINDEX` / `ZISUSERTURN` / `ZBYTESIZE` / `ZLASTUPDATEDTIME`）与 `diagnostic*.log` 协议事件驱动；所有后台派发、重命名与跨会话巡检自动路由至常驻后台副窗口，主窗口（Window #0）仅原地点击当前对话「允许」按钮，彻底零打扰。
@@ -164,10 +164,12 @@ cd gemini-allow
   ```bash
   gemini-allow --restart-gemini   # 或: gemini-allow restart-gemini
   ```
-- **授权目录静默探测 & 全链路体检 & 多宿主 MCP 接入**：
+- **授权目录静默探测 & 纯 `native-ax` 零弹窗锁定 & 多宿主 MCP 接入**：
   ```bash
   gemini-allow --authorized-folders        # 输出活跃账号已授权挂载目录 JSON
   gemini-allow --resolve-mount ~/Develop   # 校验目录是否在已授权树内
+  # 宿主机重编新版 gemini-allow 后，清除 queue-config.json 中的 allow_cua_fallback 以彻底锁定 100% 纯 native-ax 模式：
+  ~/.local/bin/gemini-allow-rebuild && ~/.local/bin/gemini-dispatch-queue config --clear-allow-cua-fallback
   bash scripts/doctor.sh                   # 一键环境、签名、TCC、LaunchAgent 与 MCP 握手体检
   bash scripts/setup-agent.sh --agent all  # 一键接入 Antigravity / Codex / Claude Code / Cursor
   ```

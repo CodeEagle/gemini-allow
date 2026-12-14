@@ -211,7 +211,7 @@ When driving `cua-driver` directly: wrap with `gemini-dispatch-guard begin --ign
 ### Workflow D: Local FIFO Dispatch Queue (Batch / Multi-Task Fan-Out)
 
 When fanning out multiple tasks from either Gemini Desktop or `agy` (or when open tasks hit `--max-open 7` / worktree is busy), enqueue via `~/.local/bin/gemini-dispatch-queue add`.
-- **动态运行态并发调参（免重装 LaunchAgent）**：通过 `~/.local/bin/gemini-dispatch-queue config --max-open <N>`（或 `--clear-max-open` / `--show`）可即时写入 `<state_dir>/queue-config.json` 并唤醒 `pending/` 目录覆盖 `drain`/`status` 的 `--max-open`。
+- **动态运行态并发调参 & 100% 纯 `native-ax` 锁定（免重装 LaunchAgent）**：通过 `~/.local/bin/gemini-dispatch-queue config --max-open <N>`（或 `--clear-max-open` / `--show`）可即时写入 `<state_dir>/queue-config.json` 并唤醒 `pending/`；在宿主机重编译新版 `gemini-allow`（原生支持 Gemini 1.156.8+ `ConnectedFolderNSMenu` 搜索框过滤、`ClosureMenuItemView` 子节点文本聚合、`Remove <name>` 与 `All files & folders` 全盘芯片）后，执行 `gemini-dispatch-queue config --clear-allow-cua-fallback`（或 `--allow-cua-fallback off`）即可将 `allow_cua_fallback` 关闭为 `false`，彻底锁定 100% 纯 `native-ax` 零弹窗模式。
 
 - **默认挂载 `~` 主目录**：所有派发任务默认 `needs_home=True`（自动挂载 `~`，无需再记 `--needs-home`，该参数仅保留向后兼容；仅在极少数明确不需要主目录的场景下传 `--no-home`）。
 - **沙盒 / 单仓会话 / `agy` 免拦截入队首选 `--prompt-b64`**（零写文件、不碰 `/tmp`、绕开 `POLICY_DECISION_DENY` 命令行关键字误拦，兼容标准与无 `=` 的 URL-safe Base64）：
@@ -228,7 +228,7 @@ EOF
 - **文件入队备选方案（严禁写 `/tmp/...`）**：若提示词过长必须落盘，请写入当前仓库内部 `<repo>/.git/gdq_prompt_<slug>.txt`（免触发单仓沙盒越界与 `POLICY_DECISION_DENY`），入队成功后立即删除该临时文件。
 - **入队返回校验**：`cmd_add` 成功 JSON 直接返回 `attached_dirs` 与 `auto_inferred_extra_dirs`，用于当场核验挂载清单。
 
-`launchd` (`local.gemini-dispatch-queue`) wakes immediately on `WatchPaths`, protects any unsent draft or active parent chat in `Gemini.app`, dispatches in pure background (`--backend cua` native Python or `agy`), registers the `c_*` conversation, and moves jobs after `submitted` failure to `review/` (never auto-retrying post-send jobs).
+`launchd` (`local.gemini-dispatch-queue`) wakes immediately on `WatchPaths`, protects any unsent draft or active parent chat in `Gemini.app`, dispatches in pure background (`--backend auto` 100% pure `native-ax` via `gemini-allow --ax-dispatch`; explicit `--backend cua` or `agy` retained only as opt-in legacy backends), registers the `c_*` conversation, and moves jobs after `submitted` failure to `review/` (never auto-retrying post-send jobs).
 
 ### Workflow E: Single-Wave Zero-History Atomic Relay (`gemini-dispatch-queue relay`)
 

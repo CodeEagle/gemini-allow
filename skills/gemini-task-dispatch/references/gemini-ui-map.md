@@ -26,10 +26,12 @@ Observed directly from `Gemini.app` (`com.google.GeminiMacOS`, verified through 
 | Ask mode toggle | `AXButton` / `AXRadioButton` | `chat-input-mode-ask` | `Chat` / `问问 Gemini` | Analysis/Q&A only |
 | Composer input | `AXTextArea` | `chat_input_text_field` (or fallback `AXTextArea` outside scroll area) | `Assign a task` / `分配任务` (Task) / `Ask Gemini` / `问问 Gemini` (Ask) / `What's next?` / `接下来做什么？` | **`AXValue` is directly writable in background via `set_value`** (or `gemini-dispatch-queue inject-prompt`). **NEVER** use `pbcopy`/`clipboard_write` + `Cmd+V` or raw `\n` keystrokes |
 | Attach button | `AXButton` | — | `Attach` / `附加` | `⌘U` (`enabled=false` in Task mode indicates quota exhaustion) |
-| Folder button | `AXButton` | — | `Folders` / `文件夹` | Opens folder `AXMenu` in **pure background** (**NEVER** call `bring_to_front`; `cua-driver` automatically hands key focus back to the user's window while keeping `AXMenu` open; `AXPress` may return `-25204` while still opening `AXMenu`). Attach **before** injecting long prompt |
-| Add new folder | `AXMenuItem` | `performAction` | `Add new folder…` / `添加新文件夹…` | Triggers `"Open"` (`id=open-panel`); only needed when target folder is absent from `Folders` recent dropdown |
-| Attached folder chip | `AXButton` | — | `<folder basename>` (e.g., `lincoln.law` for `~`, `lincoln.law +1` for `~` + external repo, or repo name) | Verify visible in `get_window_state` before injecting/submitting |
-| Remove chip | `AXButton` | — | `Remove` / `移除` | Present when a folder/context chip is attached |
+| Folder button | `AXButton` | — | `Folders` / `文件夹` / `資料夾` | Opens `ConnectedFolderNSMenu` (`AXMenu` / `AXPopover` / `layer=101` popup; strictly exclude top `AXMenuBar`) in **pure background**. Attach **before** injecting long prompt |
+| Folder menu search (1.156.8+) | `AXTextField` (`TransparentSearchTextField`) | — | placeholder `Search folders` / `搜索文件夹` / `搜尋資料夾` | Inside `ConnectedFolderNSMenu`; direct `AXValue` write of `<basename>` filters long `ConnectedFolderScrollContainerView` lists so off-viewport `ClosureMenuItemView` rows can be `AXPress`ed immediately |
+| Folder menu row (1.156.8+) | `ClosureMenuItemView` (`AXGroup` / `AXButton` / `AXCheckBox` / `AXMenuItem`) | — | Child `AXStaticText`s (`<basename>`, path, optional `✓`) | Recursively traverse `AXMenuItem -> AXScrollArea -> FlippedDocumentView -> ClosureMenuItemView` (depth <= 14) and aggregate child `AXStaticText`s when row title is empty |
+| Add new folder | `AXMenuItem` / `ClosureMenuItemView` | `performAction` (legacy) or child `AXStaticText` | `Add new folder…` / `添加新文件夹…` / `新增資料夾…` | Triggers `"Open"` (`id=open-panel`); exclude `Connect all folders` / `关联所有文件夹` |
+| Attached folder chip | `AXButton` | — | `<folder basename>`, `<name> +N`, or `All files & folders` / `所有文件和文件夹` | When `All files & folders` / `所有文件和文件夹` chip is active, all local paths are already covered (skip reopening `Folders` menu and never clear chip) |
+| Remove chip | `AXButton` | — | `Remove <name>` / `移除 <name>` (1.156.8+) or `Remove this selection` / `移除此选择` (legacy) | Exclude `Remove attachment` / `移除附件` / `Remove All` |
 | Model selector | `AXButton` | `tab_stop_model_selector` | `<Model>, Choose model` / `<Model>，选择模型` | `⇧⌘]` |
 | Mic button | `AXButton` | `mic_button` | `Use microphone (⌘D)` / `使用麦克风 (⌘D)` | `⌘D` (never mistake for `send_button`) |
 | Send button | `AXButton` | `send_button` | `Submit` / `提交` / `Send` / `发送` | Becomes `enabled=true` ~150–250ms after `set_value` populates `AXTextArea`; trigger via background `click` (`element_token`) |
@@ -41,8 +43,8 @@ Observed directly from `Gemini.app` (`com.google.GeminiMacOS`, verified through 
 | Element | `AXIdentifier` | Pure-Background v0.73.7+ Notes |
 | :--- | :--- | :--- |
 | Open panel window | `open-panel` | Title `"Open"` under `pid` (`list_windows({"pid": PID})`) or `openAndSavePanelService`. Try background `press_key` `"/"` on `OPEN_WIN_ID` first; escalate **only** that `"/"` (or `["cmd", "shift", "g"]`) shortcut on `OPEN_WIN_ID` to `delivery_mode: "foreground"` if `GoToWindow` (`PathTextField`) does not open in background |
-| Go-to-folder sheet/field | `GoToWindow` / `PathTextField` | Revealed after `/` or `Cmd+Shift+G` inside `NSOpenPanel`; use background `set_value` with exact absolute path + window-targeted `press_key("return")` |
-| Confirm open folder | `OKButton` | Label `Select folder`; background `click` (`element_token`) confirms `NSOpenPanel` selection |
+| Go-to-folder sheet/field | `GoToWindow` / `PathTextField` | Revealed after `Cmd+Shift+G` inside `NSOpenPanel`; verify writable `AXTextField`/`AXComboBox` outside `AXOutline`/`AXTable`/`AXRow`/`AXCell` and confirm readback starts with `/` or `~` (never mistake file-list cells like `AGENTS.md` for `PathTextField`) |
+| Confirm open folder | `OKButton` | Label `Select Folder` / `Select` / `选择文件夹` / `选择` / `選取資料夾` / `Open`; confirm `NSOpenPanel` selection |
 | Cancel open folder | `CancelButton` | Presence indicates `NSOpenPanel` is open |
 | Gemini modal confirm | `action-button-1` | Label `Allow` / `允许` / `Delete`; background `click` (`element_token`) confirms folder permission prompt |
 | Rename menu item | `menuAction:` (`title="Rename"` / `"重命名"`) | Appears in `AXMenu` after **pure-background** `right_click` (`element_token`) on `sidebar.conversation.c_*` (**NEVER** pass `delivery_mode: "foreground"`) |

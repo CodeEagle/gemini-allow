@@ -156,8 +156,10 @@ trap 'rm -f "${TMP_OUT}"' EXIT
 echo "==> 正在编译 gemini-allow..."
 xcrun swiftc -O -swift-version 5 -lsqlite3 -o "${TMP_OUT}" "${SRC}"
 
-echo "==> 正在执行离线自检 (--selftest-quota)..."
+echo "==> 正在执行离线自检 (--selftest-quota / --selftest-events / --selftest-health)..."
 "${TMP_OUT}" --selftest-quota
+"${TMP_OUT}" --selftest-events
+"${TMP_OUT}" --selftest-health
 
 echo "==> 正在进行指纹锁定代码签名 (SHA-1: ${EXPECTED_HASH}, 来源: ${HASH_SOURCE}, Identifier: ${IDENT})..."
 codesign --force --keychain "${KEYCHAIN}" --sign "${EXPECTED_HASH}" --identifier "${IDENT}" "${TMP_OUT}"
@@ -188,4 +190,18 @@ if [[ "${GEMINI_ALLOW_NO_RELOAD:-0}" != "1" ]] \
     launchctl bootout "gui/${UID_NUM}/${IDENT}" 2>/dev/null || true
     launchctl bootstrap "gui/${UID_NUM}" "${PLIST}"
     launchctl kickstart -k "gui/${UID_NUM}/${IDENT}"
+fi
+
+QUEUE_CFG="${REAL_HOME}/.local/state/gemini-dispatch/queue-config.json"
+QUEUE_CLI="${REAL_HOME}/.local/bin/gemini-dispatch-queue"
+if [[ -f "${QUEUE_CFG}" ]] && grep -Eq '"allow_cua_fallback"[[:space:]]*:[[:space:]]*true' "${QUEUE_CFG}" 2>/dev/null; then
+    if [[ "${GEMINI_ALLOW_LOCK_PURE_AX:-0}" == "1" ]] && [[ -x "${QUEUE_CLI}" ]]; then
+        echo "==> 正在清除 queue-config.json 中的 allow_cua_fallback 以锁定 100% 纯 native-ax 零弹窗模式..."
+        "${QUEUE_CLI}" config --clear-allow-cua-fallback >/dev/null || true
+    else
+        echo "==> 提示：检测到 ${QUEUE_CFG} 中仍开启 \"allow_cua_fallback\": true。"
+        echo "    新版 gemini-allow 已原生支持 Gemini 1.156.8+ ConnectedFolderNSMenu 搜索框挂载、Remove <name> 与 All files & folders；"
+        echo "    可执行以下命令关闭 cua 回退、彻底锁定 100% 纯 native-ax 零弹窗模式："
+        echo "    ${QUEUE_CLI} config --clear-allow-cua-fallback   # 或: ${QUEUE_CLI} config --allow-cua-fallback off"
+    fi
 fi

@@ -114,9 +114,13 @@ SETTINGS_TITLE_RE = re.compile(r"^(设置|Settings)\b", re.IGNORECASE)
 SEND_LABEL_RE = re.compile(r"^(提交|发送|Submit|Send)(\s*[（(]Return[)）])?$", re.IGNORECASE)
 NEW_CHAT_RE = re.compile(r"^(New chat|发起新对话|新对话)\b", re.IGNORECASE)
 TASK_MODE_RE = re.compile(r"^(Task|分配任务)$", re.IGNORECASE)
-FOLDERS_BTN_RE = re.compile(r"^(Folders|文件夹)$", re.IGNORECASE)
+FOLDERS_BTN_RE = re.compile(r"^(Folders|Folder|文件夹|資料夾|Select folders|选择文件夹|選取資料夾)$", re.IGNORECASE)
 CHIP_COUNT_RE = re.compile(r"\+\d+\b")
-ADD_FOLDER_RE = re.compile(r"(Add new folder|添加新文件夹)", re.IGNORECASE)
+ADD_FOLDER_RE = re.compile(r"(Add new folder|Add folder|添加新文件夹|添加文件夹|新增資料夾)", re.IGNORECASE)
+ALL_FILES_AND_FOLDERS_CHIP_RE = re.compile(
+    r"^(All files\s*(?:&|and)\s*folders|所有文件和文件夹|所有檔案和資料夾)$",
+    re.IGNORECASE,
+)
 RENAME_ITEM_RE = re.compile(r"^(Rename|重命名)$", re.IGNORECASE)
 DELETE_ITEM_RE = re.compile(
     r"^(Delete|删除|Delete chat|Delete conversation|删除对话|删除会话|删除聊天)(\s*…|\.{3})?$",
@@ -1966,7 +1970,13 @@ def _composer_query(*extra: str, include_sidebar: bool = True) -> str:
         "folders",
         "folder",
         "文件夹",
+        "資料夾",
         "个文件夹",
+        "個資料夾",
+        "All files & folders",
+        "All files and folders",
+        "所有文件和文件夹",
+        "所有檔案和資料夾",
         "Home",
         "~",
         "Attach",
@@ -4343,15 +4353,138 @@ def _menu_item_matches_folder(label: str, folder_path: str, home_path: str) -> b
     return False
 
 
+_EXCLUDED_REMOVE_FOLDER_TARGETS_LOW = {
+    "attachment", "attachments",
+    "all", "all folders",
+    "connected folder", "connected folder?",
+    "access", "this chat", "conversation",
+    "skill", "skills", "filter",
+    "附件", "全部", "所有", "所有文件夹",
+    "关联的文件夹", "連結的資料夾",
+    "技能", "对话", "對話",
+}
+
+
+def _unwrap_folder_chip_quotes(raw: str) -> str:
+    s = (raw or "").strip()
+    pairs = (("“", "”"), ('"', '"'), ("'", "'"), ("「", "」"), ("『", "』"))
+    changed = True
+    while changed and len(s) >= 2:
+        changed = False
+        for lq, rq in pairs:
+            if s.startswith(lq) and s.endswith(rq):
+                s = s[len(lq) : -len(rq)].strip()
+                changed = True
+                break
+    return s
+
+
+def _el_effective_folder_label(el: dict[str, Any]) -> str:
+    lbl = _el_label(el).strip()
+    if lbl and lbl not in ("0", "1", "true", "false", "True", "False", "✓", "✔", "☑"):
+        return lbl
+    raw_children = el.get("children")
+    if isinstance(raw_children, list):
+        parts: list[str] = []
+        for ch in raw_children[:12]:
+            ct = (_el_label(ch) if isinstance(ch, dict) else str(ch or "")).strip()
+            if ct and ct not in ("0", "1", "true", "false", "True", "False", "✓", "✔", "☑") and ct not in parts:
+                parts.append(ct)
+        if parts:
+            return " ".join(parts)
+    return lbl
+
+
+def _extract_removed_connected_folder_target(el: dict[str, Any]) -> Optional[str]:
+    if not isinstance(el, dict) or _is_sidebar_el(el):
+        return None
+    ident_low = _el_ident(el).strip().lower()
+    if ident_low and (
+        ident_low.startswith("sidebar.")
+        or "usermessage" in ident_low
+        or "attachment" in ident_low
+        or "skill" in ident_low
+        or ident_low == "settings_search_field"
+    ):
+        return None
+    attrs = _el_attrs(el)
+    lbl = _el_effective_folder_label(el)
+    help_s = str(el.get("help") or el.get("AXHelp") or attrs.get("AXHelp") or "").strip()
+    desc_s = str(el.get("description") or el.get("AXDescription") or attrs.get("AXDescription") or "").strip()
+    if (lbl == "移除" or help_s == "移除") and "选择" in help_s:
+        return "*"
+    for cand in (lbl, desc_s, help_s):
+        if not cand:
+            continue
+        low = cand.lower()
+        if low in ("remove", "移除", "remove this selection") or cand in ("移除此选择", "移除此選擇"):
+            return "*"
+        if any(q in cand for q in ("?", "？", "吗", "嗎")):
+            continue
+        if low.startswith("remove "):
+            target = _unwrap_folder_chip_quotes(cand[len("remove ") :])
+            t_low = target.lower()
+            if (
+                target
+                and t_low not in _EXCLUDED_REMOVE_FOLDER_TARGETS_LOW
+                and not t_low.startswith("attachment ")
+                and not t_low.startswith("access to ")
+            ):
+                return target
+        for zh_pref in ("移除 ", "移除"):
+            if cand.startswith(zh_pref) and len(cand) > len(zh_pref):
+                target = _unwrap_folder_chip_quotes(cand[len(zh_pref) :])
+                t_low = target.lower()
+                if (
+                    target
+                    and target not in ("此选择", "此選擇")
+                    and t_low not in _EXCLUDED_REMOVE_FOLDER_TARGETS_LOW
+                    and not target.startswith("对“")
+                    and not target.startswith("對「")
+                ):
+                    return target
+    return None
+
+
+def _is_remove_connected_folder_button(el: dict[str, Any]) -> bool:
+    return _extract_removed_connected_folder_target(el) is not None
+
+
+def _is_all_files_and_folders_chip_el(el: dict[str, Any]) -> bool:
+    if not isinstance(el, dict) or _is_sidebar_el(el):
+        return False
+    role = _el_role(el)
+    if role not in (*FOLDER_BTN_ROLES, "statictext", "axstatictext", "group", "axgroup"):
+        return False
+    lbl = _el_effective_folder_label(el)
+    if lbl and ALL_FILES_AND_FOLDERS_CHIP_RE.match(lbl):
+        return True
+    removed_target = _extract_removed_connected_folder_target(el)
+    if removed_target and removed_target != "*" and ALL_FILES_AND_FOLDERS_CHIP_RE.match(removed_target):
+        return True
+    return False
+
+
 def _folder_chip_attached(els: list[dict[str, Any]], folder_path: str) -> bool:
+    if any(_is_all_files_and_folders_chip_el(el) for el in els):
+        return True
     home_str = str(Path.home())
     target = norm_dir(folder_path)
     home = norm_dir(home_str)
     under_home = _is_under_home(folder_path)
     for el in els:
-        if _is_sidebar_el(el) or _el_role(el) not in FOLDER_BTN_ROLES:
+        if _is_sidebar_el(el) or _el_role(el) not in (*FOLDER_BTN_ROLES, "statictext", "axstatictext"):
             continue
-        label = _el_label(el)
+        removed_target = _extract_removed_connected_folder_target(el)
+        if removed_target and removed_target != "*":
+            if _menu_item_matches_folder(removed_target, folder_path, home_str):
+                return True
+            if under_home and target != home and _menu_item_matches_folder(removed_target, home_str, home_str):
+                return True
+            continue
+        if _el_role(el) not in FOLDER_BTN_ROLES:
+            continue
+        label = _el_effective_folder_label(el)
         if not label or ADD_FOLDER_RE.search(label) or NEW_CHAT_RE.search(label):
             continue
         lbl_low = label.lower()
@@ -4369,13 +4502,17 @@ def _find_folder_menu_button(els: list[dict[str, Any]]) -> tuple[Optional[dict[s
     for e in els:
         if _is_sidebar_el(e) or _el_role(e) not in FOLDER_BTN_ROLES:
             continue
-        if FOLDERS_BTN_RE.match(_el_label(e)):
+        if _is_remove_connected_folder_button(e):
+            continue
+        if FOLDERS_BTN_RE.match(_el_effective_folder_label(e)):
             return e, True
     home_str = str(Path.home())
     for e in els:
         if _is_sidebar_el(e) or _el_role(e) not in FOLDER_BTN_ROLES:
             continue
-        label = _el_label(e)
+        if _is_remove_connected_folder_button(e):
+            continue
+        label = _el_effective_folder_label(e)
         lbl_low = label.lower()
         ident = _el_ident(e).lower()
         if ADD_FOLDER_RE.search(label) or NEW_CHAT_RE.search(label):
@@ -4392,7 +4529,8 @@ def _find_folder_menu_button(els: list[dict[str, Any]]) -> tuple[Optional[dict[s
         ):
             continue
         if (
-            _menu_item_matches_folder(label, home_str, home_str)
+            _is_all_files_and_folders_chip_el(e)
+            or _menu_item_matches_folder(label, home_str, home_str)
             or CHIP_COUNT_RE.search(label)
             or FOLDER_COUNT_CHIP_RE.match(label)
             or label in ("~", "Home")
@@ -4405,7 +4543,7 @@ def _find_folder_menu_button(els: list[dict[str, Any]]) -> tuple[Optional[dict[s
     for idx, e in enumerate(els):
         if _is_sidebar_el(e) or _el_role(e) not in FOLDER_BTN_ROLES:
             continue
-        lbl = _el_label(e).lower()
+        lbl = _el_effective_folder_label(e).lower()
         if lbl in ("attach", "添加", "附加"):
             attach_idx = idx
             break
@@ -4413,7 +4551,7 @@ def _find_folder_menu_button(els: list[dict[str, Any]]) -> tuple[Optional[dict[s
         for e in els[attach_idx + 1 :]:
             if _is_sidebar_el(e) or _el_role(e) not in FOLDER_BTN_ROLES:
                 continue
-            lbl = _el_label(e)
+            lbl = _el_effective_folder_label(e)
             lbl_low = lbl.lower()
             ident = _el_ident(e).lower()
             if (
@@ -4431,7 +4569,7 @@ def _find_folder_menu_button(els: list[dict[str, Any]]) -> tuple[Optional[dict[s
                 or SEND_LABEL_RE.match(lbl)
             ):
                 break
-            if not lbl or lbl_low in ("remove", "移除", "clear", "清除") or ADD_FOLDER_RE.search(lbl):
+            if not lbl or lbl_low in ("clear", "清除") or _is_remove_connected_folder_button(e) or ADD_FOLDER_RE.search(lbl):
                 continue
             return e, False
     return None, False
@@ -4439,19 +4577,33 @@ def _find_folder_menu_button(els: list[dict[str, Any]]) -> tuple[Optional[dict[s
 
 def _attached_folder_chip_count(els: list[dict[str, Any]]) -> int:
     """Return how many folders are currently shown on the composer folder chip button (0 if 'Folders')."""
+    named_removes: list[str] = []
+    saw_all_files = False
     for e in els:
-        if _is_sidebar_el(e) or _el_role(e) not in FOLDER_BTN_ROLES:
+        if _is_sidebar_el(e):
             continue
-        lbl = _el_label(e)
+        if _is_all_files_and_folders_chip_el(e):
+            saw_all_files = True
+        if _el_role(e) not in FOLDER_BTN_ROLES:
+            continue
+        rem_target = _extract_removed_connected_folder_target(e)
+        if rem_target is not None:
+            named_removes.append(rem_target)
+            continue
+        lbl = _el_effective_folder_label(e)
         if FOLDERS_BTN_RE.match(lbl):
             return 0
-        m_cnt = re.match(r"^(\d+)\s*(?:folders?|个文件夹)$", lbl, re.IGNORECASE)
+        m_cnt = re.match(r"^(\d+)\s*(?:folders?|个文件夹|個資料夾)$", lbl, re.IGNORECASE)
         if m_cnt:
             return int(m_cnt.group(1))
         if not ADD_FOLDER_RE.search(lbl) and not NEW_CHAT_RE.search(lbl):
             m_plus = re.search(r"\+(\d+)\b", lbl)
             if m_plus:
                 return 1 + int(m_plus.group(1))
+    if named_removes:
+        return len(named_removes)
+    if saw_all_files:
+        return 1
     btn, is_exact = _find_folder_menu_button(els)
     if btn is not None:
         return 0 if is_exact else 1
@@ -4764,29 +4916,72 @@ def _attach_one_folder_cua(
     target_norm = norm_dir(folder_path)
     home_terms = "|~|Home|主目录" if target_norm == home_norm else ""
     basename_q = _cua_query_term(basename)
-    menu_q = f"AXMenu|AXMenuItem|Add new folder|添加新文件夹|performAction|{basename_q}{home_terms}"
+    menu_q = (
+        "AXMenu|AXMenuItem|Search folders|搜索文件夹|搜尋資料夾|"
+        f"Add new folder|添加新文件夹|新增資料夾|Add folder|添加文件夹|performAction|{basename_q}{home_terms}"
+    )
 
     def _item_matches_target_folder(item: dict[str, Any], home_str: str) -> bool:
-        lbl = _el_label(item)
-        if _menu_item_matches_folder(lbl, folder_path, home_str):
-            return True
+        for cand_lbl in (_el_label(item), _el_effective_folder_label(item)):
+            if cand_lbl and _menu_item_matches_folder(cand_lbl, folder_path, home_str):
+                return True
         raw_val = str(item.get("value") or "").strip()
         if raw_val and raw_val not in ("0", "1", "true", "false", "True", "False") and _menu_item_matches_folder(raw_val, folder_path, home_str):
             return True
         return False
 
+    def _find_folder_menu_search_field(items: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+        for e in items:
+            if _is_sidebar_el(e) or not e.get("element_token"):
+                continue
+            role = _el_role(e)
+            if role not in ("textfield", "axtextfield", "searchfield", "axsearchfield"):
+                continue
+            ident = _el_ident(e)
+            if ident == "settings_search_field":
+                continue
+            attrs = _el_attrs(e)
+            ph = str(
+                e.get("placeholder")
+                or e.get("placeholder_value")
+                or e.get("AXPlaceholderValue")
+                or attrs.get("AXPlaceholderValue")
+                or ""
+            )
+            desc = str(e.get("description") or e.get("help") or attrs.get("AXDescription") or "")
+            blob = f"{ident} {_el_label(e)} {desc} {ph}".lower()
+            if any(tok in blob for tok in ("search folders", "search folder", "搜索文件夹", "搜尋資料夾")):
+                return e
+        return None
+
     def _find_menu_targets(items: list[dict[str, Any]], *, is_popup_win: bool = False) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-        interactive_roles = ("menuitem", "axmenuitem", "checkbox", "axcheckbox", "button", "axbutton")
+        interactive_roles = ("menuitem", "axmenuitem", "checkbox", "axcheckbox", "button", "axbutton", "radiobutton", "axradiobutton")
         fallback_roles = ("row", "axrow", "cell", "axcell", "group", "axgroup", "statictext", "axstatictext")
         folder_btn_tok = str(folder_btn.get("element_token") or "")
         home_str = str(Path.home())
+
+        def _is_menubar_el(e: dict[str, Any]) -> bool:
+            r = _el_role(e)
+            return r in ("menubar", "axmenubar", "menubaritem", "axmenubaritem")
+
+        def _is_add_item_el(e: dict[str, Any]) -> bool:
+            if _is_menubar_el(e):
+                return False
+            if _el_ident(e) == "performAction":
+                return True
+            eff = _el_effective_folder_label(e)
+            low = eff.lower()
+            if any(ex in low for ex in ("connect all folders", "关联所有文件夹", "連結所有資料夾", "all files & folders", "所有文件和文件夹", "所有檔案和資料夾")):
+                return False
+            return bool(ADD_FOLDER_RE.search(eff))
 
         def _match_recent(roles: tuple[str, ...]) -> Optional[dict[str, Any]]:
             return next(
                 (
                     e
                     for e in items
-                    if (
+                    if not _is_menubar_el(e)
+                    and (
                         "menuitem" in _el_role(e)
                         or (
                             _el_role(e) in roles
@@ -4795,13 +4990,13 @@ def _attach_one_folder_cua(
                         )
                     )
                     and _item_matches_target_folder(e, home_str)
-                    and not ADD_FOLDER_RE.search(_el_label(e))
+                    and not _is_add_item_el(e)
                     and e.get("element_token")
                 ),
                 None,
             )
 
-        # Two-pass priority: interactive controls first; fallback to non-interactive containers only in popup win
+        # Two-pass priority: interactive controls first; fallback to ClosureMenuItemView containers/statictext in popup
         r_item = _match_recent(interactive_roles)
         if r_item is None and is_popup_win:
             r_item = _match_recent(fallback_roles)
@@ -4809,7 +5004,7 @@ def _attach_one_folder_cua(
             (
                 e
                 for e in items
-                if (_el_ident(e) == "performAction" or ADD_FOLDER_RE.search(_el_label(e))) and e.get("element_token")
+                if _is_add_item_el(e) and e.get("element_token")
             ),
             None,
         )
@@ -4819,10 +5014,18 @@ def _attach_one_folder_cua(
         if item.get("selected") is True:
             return True
         val = str(item.get("value") or "").strip()
-        if val in ("1", "true", "True", "✓", "✔"):
+        if val in ("1", "true", "True", "✓", "✔", "☑"):
             return True
-        lbl = _el_label(item)
-        return "✓" in lbl or "✔" in lbl
+        lbl = f"{_el_label(item)} {_el_effective_folder_label(item)}"
+        if "✓" in lbl or "✔" in lbl or "☑" in lbl:
+            return True
+        raw_children = item.get("children")
+        if isinstance(raw_children, list):
+            for ch in raw_children[:12]:
+                ct = (_el_label(ch) if isinstance(ch, dict) else str(ch or "")).strip()
+                if "✓" in ct or "✔" in ct or "☑" in ct:
+                    return True
+        return False
 
     target_menu_wid = win_id
     popup_win: Optional[dict[str, Any]] = None
@@ -4832,6 +5035,66 @@ def _attach_one_folder_cua(
     menu_md = ""
     recent_item: Optional[dict[str, Any]] = None
     add_item: Optional[dict[str, Any]] = None
+    did_search_filter = False
+
+    def _read_menu_scope(scope_wid: Optional[int]) -> tuple[bool, list[dict[str, Any]], str]:
+        if scope_wid is not None and scope_wid != win_id:
+            return _read_elements(pid, scope_wid, session, max_elements=600, timeout_ms=1200, max_depth=16)
+        if scope_wid == win_id:
+            return _read_elements(pid, win_id, session, query=menu_q, max_elements=600, timeout_ms=15000, max_depth=15)
+        return _read_elements(pid, None, session, query=menu_q, max_elements=600, timeout_ms=15000, max_depth=15)
+
+    def _try_filter_connected_folder_menu(cur_items: list[dict[str, Any]], menu_wid: Optional[int]) -> None:
+        nonlocal recent_item, add_item, menu_els, menu_md, target_menu_wid, did_search_filter
+        if did_search_filter or recent_item is not None or not basename:
+            return
+        sf = _find_folder_menu_search_field(cur_items)
+        if sf is None or not sf.get("element_token"):
+            return
+        did_search_filter = True
+        ok_sf, _, _ = cua_call(
+            "set_value",
+            {"pid": pid, "element_token": str(sf["element_token"]), "value": basename, "session": session},
+            timeout_s=4.0,
+        )
+        if not ok_sf:
+            return
+        time.sleep(0.15)
+        ok_flt, flt_els, flt_md = _read_menu_scope(menu_wid)
+        if ok_flt and flt_els:
+            r_flt, a_flt = _find_menu_targets(flt_els, is_popup_win=True)
+            if r_flt is not None:
+                recent_item = r_flt
+                if a_flt is not None:
+                    add_item = a_flt
+                menu_els, menu_md = flt_els, flt_md
+                if menu_wid is not None:
+                    target_menu_wid = menu_wid
+                _trace_step("folders_search_filter_hit", query=basename, label=_el_effective_folder_label(r_flt))
+                return
+            if a_flt is not None:
+                add_item = a_flt
+                if menu_wid is not None:
+                    target_menu_wid = menu_wid
+                return
+        sf_clear = _find_folder_menu_search_field(flt_els if (ok_flt and flt_els) else cur_items) or sf
+        if sf_clear and sf_clear.get("element_token"):
+            cua_call(
+                "set_value",
+                {"pid": pid, "element_token": str(sf_clear["element_token"]), "value": "", "session": session},
+                timeout_s=4.0,
+            )
+            time.sleep(0.12)
+            ok_rst, rst_els, rst_md = _read_menu_scope(menu_wid)
+            if ok_rst and rst_els:
+                r_rst, a_rst = _find_menu_targets(rst_els, is_popup_win=True)
+                if r_rst is not None:
+                    recent_item = r_rst
+                if a_rst is not None:
+                    add_item = a_rst
+                menu_els, menu_md = rst_els, rst_md
+                if menu_wid is not None:
+                    target_menu_wid = menu_wid
 
     def _scan_open_folders_menu() -> tuple[bool, str]:
         nonlocal target_menu_wid, popup_win, main_win_cached, menu_els, menu_md, recent_item, add_item
@@ -4875,11 +5138,15 @@ def _attach_one_folder_cua(
                 )
                 if ok_pw and pw_els:
                     r_pw, a_pw = _find_menu_targets(pw_els, is_popup_win=True)
-                    if r_pw or a_pw:
+                    has_sf_pw = _find_folder_menu_search_field(pw_els) is not None
+                    if r_pw or a_pw or has_sf_pw:
                         recent_item, add_item = r_pw, a_pw
                         menu_els, menu_md = pw_els, pw_md
                         target_menu_wid = cand_wid
-                        break
+                        if recent_item is None and has_sf_pw:
+                            _try_filter_connected_folder_menu(pw_els, cand_wid)
+                        if recent_item or add_item:
+                            break
 
         if not recent_item and not add_item:
             ok_m, menu_els, menu_md = _read_elements(
@@ -4888,10 +5155,13 @@ def _attach_one_folder_cua(
             if not ok_m and popup_win is None:
                 return False, menu_md
             if ok_m and menu_els:
-                has_open_popover = (popup_win is not None) or any(
-                    _el_ident(e) == "performAction" or ADD_FOLDER_RE.search(_el_label(e)) for e in menu_els
+                has_sf_win = _find_folder_menu_search_field(menu_els) is not None
+                has_open_popover = (popup_win is not None) or has_sf_win or any(
+                    _el_ident(e) == "performAction" or ADD_FOLDER_RE.search(_el_effective_folder_label(e)) for e in menu_els
                 )
                 recent_item, add_item = _find_menu_targets(menu_els, is_popup_win=has_open_popover)
+                if recent_item is None and has_sf_win:
+                    _try_filter_connected_folder_menu(menu_els, win_id)
                 if recent_item or add_item:
                     target_menu_wid = win_id
 
@@ -4899,6 +5169,8 @@ def _attach_one_folder_cua(
             ok_app, app_els, app_md = _read_elements(pid, None, session, query=menu_q, max_elements=600, timeout_ms=30000, max_depth=15)
             if ok_app and app_els:
                 recent_item, add_item = _find_menu_targets(app_els, is_popup_win=True)
+                if recent_item is None and _find_folder_menu_search_field(app_els) is not None:
+                    _try_filter_connected_folder_menu(app_els, None)
                 if recent_item or add_item:
                     menu_els, menu_md = app_els, app_md
         return True, ""
@@ -5412,7 +5684,7 @@ def _attach_one_folder_cua(
             role = _el_role(e)
             if role not in ("textfield", "axtextfield", "combobox", "axcombobox", "searchfield", "axsearchfield"):
                 continue
-            if not e.get("element_token") or _has_search_meta(e):
+            if not e.get("element_token") or e.get("enabled") is False or _has_search_meta(e):
                 continue
             val = str(e.get("value") or "").strip()
             lbl = _el_label(e).strip()
@@ -5422,6 +5694,9 @@ def _attach_one_folder_cua(
             meta_blob = f"{ident_low} {lbl.lower()} {ph_low} {desc_low}"
             has_path_hint = any(h in meta_blob for h in ("go to", "goto", "path", "前往", "路径"))
             has_path_val = _is_path_like_text(val) or _is_path_like_text(lbl)
+            # Never mistake a Finder file-list filename cell (e.g. 'AGENTS.md') for GoToFolder PathTextField
+            if val and not _is_path_like_text(val) and not has_path_hint:
+                continue
             if "search" in role:
                 if is_child_win or has_path_hint or has_path_val:
                     return e
@@ -5696,7 +5971,10 @@ def _attach_one_folder_cua(
             with contextlib.suppress(Exception):
                 cua_call("bring_to_front", {"pid": prev_front_pid, "session": session}, timeout_s=4.0)
 
-    ok_btn_labels = ("Open", "打开", "Choose", "选择", "Select", "Select Folder", "Select folder", "选择文件夹")
+    ok_btn_labels_low = {
+        "open", "打开", "choose", "选择",
+        "select", "select folder", "选择文件夹", "選取資料夾", "選取",
+    }
 
     def _pick_ok_btn_early(items: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
         return next(
@@ -5705,7 +5983,7 @@ def _attach_one_folder_cua(
                 for e in items
                 if (
                     _el_ident(e) == "OKButton"
-                    or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in ok_btn_labels)
+                    or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip().lower() in ok_btn_labels_low)
                 )
                 and e.get("enabled") is not False
                 and e.get("element_token")
@@ -5805,7 +6083,7 @@ def _attach_one_folder_cua(
                     e for e in els_chk_w
                     if not _is_sidebar_el(e)
                     and _el_role(e) in FOLDER_BTN_ROLES
-                    and _el_label(e).lower() in ("remove", "移除")
+                    and _is_remove_connected_folder_button(e)
                     and e.get("element_token")
                 ),
                 None,
@@ -5987,6 +6265,7 @@ def _attach_one_folder_cua(
     is_live_cua = getattr(cua_call, "__name__", "") == "cua_call"
     typed_dir_path = (folder_path.rstrip("/") or "/") if folder_path else folder_path
     pf_readback = ""
+    raw_sv_val = ""
     ok_sv_pf, sv_pf_res = False, {}
     if not is_live_cua:
         ok_sv_pf, sv_pf_res, _ = cua_call(
@@ -5995,14 +6274,16 @@ def _attach_one_folder_cua(
             timeout_s=8.0,
         )
         _, _, _, _, pf_after_sv = _read_open_panel_elements(after_shortcut=False)
-        pf_readback = str((pf_after_sv or {}).get("value") or "").strip()
+        raw_sv_val = str((pf_after_sv or {}).get("value") or "").strip()
+        if raw_sv_val and _is_path_like_text(raw_sv_val):
+            pf_readback = raw_sv_val
     used_fg_type = False
     if (
         is_live_cua
         or used_goto.startswith("fg_")
         or not ok_sv_pf
         or sv_pf_res.get("effect") in ("not_applied", "refused")
-        or (pf_readback and pf_readback.rstrip("/") != folder_path.rstrip("/"))
+        or (raw_sv_val and (not _is_path_like_text(raw_sv_val) or raw_sv_val.rstrip("/") != folder_path.rstrip("/")))
     ):
         if not used_goto.startswith("fg_"):
             # Clear existing PathTextField text via set_value("") first so background type_text never appends
@@ -6019,7 +6300,7 @@ def _attach_one_folder_cua(
             bg_val = str((pf_after_bg or {}).get("value") or "").strip()
         else:
             bg_val = ""
-        if bg_val and bg_val.rstrip("/") == folder_path.rstrip("/"):
+        if bg_val and _is_path_like_text(bg_val) and bg_val.rstrip("/") == folder_path.rstrip("/"):
             pf_readback = bg_val
         else:
             used_fg_type = True
@@ -6062,7 +6343,7 @@ def _attach_one_folder_cua(
             time.sleep(0.18)
             _, _, _, _, pf_after_fg = _read_open_panel_elements(after_shortcut=False)
             fg_val = str((pf_after_fg or {}).get("value") or "").strip()
-            if is_live_cua and pf_after_fg is not None and fg_val.rstrip("/") != typed_dir_path.rstrip("/"):
+            if is_live_cua and pf_after_fg is not None and (not _is_path_like_text(fg_val) or fg_val.rstrip("/") != typed_dir_path.rstrip("/")):
                 cua_call(
                     "set_value",
                     {"pid": path_pid, "element_token": str(pf_after_fg["element_token"]), "value": typed_dir_path, "session": session},
@@ -6071,7 +6352,7 @@ def _attach_one_folder_cua(
                 time.sleep(0.15)
                 _, _, _, _, pf_after_fg = _read_open_panel_elements(after_shortcut=False)
                 fg_val = str((pf_after_fg or {}).get("value") or "").strip()
-            if fg_val:
+            if fg_val and _is_path_like_text(fg_val):
                 pf_readback = fg_val
 
     clicked_goto_suggestion = False
@@ -6181,7 +6462,7 @@ def _attach_one_folder_cua(
             if ok_t is not None:
                 return ok_t, ok_p, ok_w, md_out, disabled_seen
             if any(
-                (_el_ident(e) == "OKButton" or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip() in ok_btn_labels))
+                (_el_ident(e) == "OKButton" or (_el_role(e) in ("button", "axbutton") and _el_label(e).strip().lower() in ok_btn_labels_low))
                 and e.get("enabled") is False
                 for e in els_scan
             ):
@@ -6196,7 +6477,7 @@ def _attach_one_folder_cua(
             if c_pid <= 0 or (c_pid, c_wid) in ((open_pid, open_wid), (pid, win_id)):
                 continue
             title_s = str(ow.get("title") or "")
-            if not (_is_panel_service_win(ow) or title_s in ("Open", "打开", "Choose", "选择")):
+            if not (_is_panel_service_win(ow) or title_s.strip().lower() in ok_btn_labels_low):
                 continue
             _, svc_els, svc_md = _read_elements(c_pid, c_wid, session, query=open_panel_q, max_elements=250, timeout_ms=1000, max_depth=8)
             ok_t = _pick_ok_btn(svc_els)
@@ -6562,14 +6843,15 @@ def cua_direct_executor(
     # 3) Attach required folders (keep Gemini.app persistently frontmost across all NSOpenPanel mounts, restoring once at end)
     req_folders = _required_folders(job)
     cleared_stale_chip = False
-    if _attached_folder_chip_count(els2) == 1 and not any(_folder_chip_attached(els2, rf) for rf in req_folders):
+    has_all_files_chip = any(_is_all_files_and_folders_chip_el(e) for e in els2 if not _is_sidebar_el(e))
+    if not has_all_files_chip and _attached_folder_chip_count(els2) == 1 and not any(_folder_chip_attached(els2, rf) for rf in req_folders):
         rm_btn = next(
             (
                 e
                 for e in els2
                 if not _is_sidebar_el(e)
                 and _el_role(e) in FOLDER_BTN_ROLES
-                and _el_label(e).lower() in ("remove", "移除")
+                and _is_remove_connected_folder_button(e)
                 and e.get("element_token")
             ),
             None,
@@ -6835,6 +7117,19 @@ def resolve_effective_allow_cua_fallback(*, ignore_runtime_config: bool = False)
     return False, "default_pure_native_ax"
 
 
+def _format_native_ax_fallback_diag(parsed: dict[str, Any], raw_out: str = "") -> str:
+    code = parsed.get("code")
+    detail = str(
+        parsed.get("detail")
+        or parsed.get("error")
+        or extract_executor_error(raw_out)
+        or ""
+    ).strip().replace("\n", " ")[:240]
+    if detail:
+        return f"code={code} detail={detail!r}"
+    return f"code={code}"
+
+
 def should_fallback_native_ax_to_cua(requested_backend: str, error_code: str) -> bool:
     req = (requested_backend or "auto").strip().lower()
     code = (error_code or "").strip()
@@ -6920,21 +7215,22 @@ def native_ax_dispatch_executor(
             },
             ensure_ascii=False,
         )
+    nat_err = str(data.get("detail") or data.get("error") or err or "").strip()
     if status == "quota_exhausted" or data.get("code") == "quota_exhausted":
         return 1, json.dumps(
-            {"status": "quota_exhausted", "code": "quota_exhausted", "detail": err or "quota exhausted"},
+            {"status": "quota_exhausted", "code": "quota_exhausted", "detail": nat_err or "quota exhausted"},
             ensure_ascii=False,
         )
     if status == "deferred_user_draft" or data.get("code") == "deferred_user_draft":
         return 1, json.dumps(
-            {"status": "deferred_user_draft", "code": "deferred_user_draft", "detail": err or "unsent user draft"},
+            {"status": "deferred_user_draft", "code": "deferred_user_draft", "detail": nat_err or "unsent user draft"},
             ensure_ascii=False,
         )
     return 1, json.dumps(
         {
             "status": "failed",
             "code": str(data.get("code") or "ax_failed"),
-            "detail": err or f"native-ax dispatch failed (rc={rc})",
+            "detail": nat_err or f"native-ax dispatch failed (rc={rc})",
         },
         ensure_ascii=False,
     )
@@ -6963,11 +7259,12 @@ def native_ax_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
             },
             ensure_ascii=False,
         )
+    nat_rn_err = str(data.get("detail") or data.get("error") or err or "").strip()
     return 1, json.dumps(
         {
             "status": "failed",
             "code": str(data.get("code") or "ax_failed"),
-            "detail": err or f"native-ax rename failed (rc={rc})",
+            "detail": nat_rn_err or f"native-ax rename failed (rc={rc})",
         },
         ensure_ascii=False,
     )
@@ -7033,11 +7330,12 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
                 },
                 ensure_ascii=False,
             )
+        nat_del_err = str(data.get("detail") or data.get("error") or err or "").strip()
         return 1, json.dumps(
             {
                 "status": "failed",
                 "code": str(data.get("code") or "ax_failed"),
-                "detail": err or f"native-ax delete failed (rc={rc})",
+                "detail": nat_del_err or f"native-ax delete failed (rc={rc})",
             },
             ensure_ascii=False,
         )
@@ -7045,8 +7343,9 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
     # Batch prefix delete using --list-sidebar + per-row --ax-delete
     rc_ls, ls_data, ls_err = _run_gemini_allow_json(["--list-sidebar"], timeout_s=15.0)
     if rc_ls != 0 or not ls_data.get("ok"):
+        nat_ls_err = str(ls_data.get("detail") or ls_data.get("error") or ls_err or "").strip()
         return 1, json.dumps(
-            {"status": "failed", "code": str(ls_data.get("code") or "ax_failed"), "detail": ls_err or "list-sidebar failed"},
+            {"status": "failed", "code": str(ls_data.get("code") or "ax_failed"), "detail": nat_ls_err or "list-sidebar failed"},
             ensure_ascii=False,
         )
     raw_rows = ls_data.get("rows") or []
@@ -8351,7 +8650,7 @@ def run_rename_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
                     rc, out = native_ax_rename_executor(job, opts)
                     parsed_rn = parse_executor_output(out) or {}
                     if rc != 0 and should_fallback_native_ax_to_cua(opts.backend, str(parsed_rn.get("code") or "")):
-                        log(f"QUEUE rename-fallback {jid} native-ax -> cua (code={parsed_rn.get('code')})")
+                        log(f"QUEUE rename-fallback {jid} native-ax -> cua ({_format_native_ax_fallback_diag(parsed_rn, out)})")
                         rc, out = cua_rename_executor(job, opts)
                 else:
                     rc, out = cua_rename_executor(job, opts)
@@ -9338,7 +9637,7 @@ def run_delete_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
                 rc, out = native_ax_delete_executor(job, opts)
                 parsed_del = parse_executor_output(out) or {}
                 if rc != 0 and should_fallback_native_ax_to_cua(opts.backend, str(parsed_del.get("code") or "")):
-                    log(f"QUEUE delete-fallback {jid} native-ax -> cua (code={parsed_del.get('code')})")
+                    log(f"QUEUE delete-fallback {jid} native-ax -> cua ({_format_native_ax_fallback_diag(parsed_del, out)})")
                     rc, out = cua_delete_executor(job, opts)
             else:
                 rc, out = cua_delete_executor(job, opts)
@@ -9472,7 +9771,7 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
                 and nat_res.get("status") != "quota_exhausted"
                 and should_fallback_native_ax_to_cua(opts.backend, str(nat_res.get("code") or ""))
             ):
-                log(f"QUEUE dispatch-fallback {jid} native-ax -> cua (code={nat_res.get('code')})")
+                log(f"QUEUE dispatch-fallback {jid} native-ax -> cua ({_format_native_ax_fallback_diag(nat_res, out)})")
             else:
                 ran_native = True
                 if nat_res.get("status") not in ("dispatched", "quota_exhausted"):

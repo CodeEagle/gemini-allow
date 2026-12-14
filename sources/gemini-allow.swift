@@ -3716,11 +3716,44 @@ func findOpenPanelAX(axApp: AXUIElement, geminiPID: pid_t, mainWindow: AXUIEleme
     return nil
 }
 
+func collectNonMenuBarPopupMenusAX(
+    in root: AXUIElement,
+    maxDepth: Int = 15,
+    maxNodes: Int = 1200,
+    includePopovers: Bool = false
+) -> [AXUIElement] {
+    var out: [AXUIElement] = []
+    var visited = 0
+    func walk(_ el: AXUIElement, _ d: Int) {
+        if d > maxDepth || visited >= maxNodes { return }
+        visited += 1
+        let (role, ident, err) = copyRoleAndId(el)
+        if err != .success { return }
+        if d > 0 && role == "AXApplication" { return }
+        // 严格排除应用顶栏 AXMenuBar / AXMenuBarItem 及其整棵子树，杜绝误扫顶栏菜单
+        if role == "AXMenuBar" || role == "AXMenuBarItem" { return }
+        if ident.hasPrefix("sidebar.conversation.") || role == "AXOutline" { return }
+        if (role == "AXMenu" || (includePopovers && role == "AXPopover")) && !ident.hasPrefix("sidebar.conversation.") {
+            out.append(el)
+            return
+        }
+        if d > 0 && nativeAXLeafRoles.contains(role) { return }
+        if d > 0 && role == "AXScrollArea", let rect = copyFrame(el), rect.width > 400, rect.height > 200 {
+            return
+        }
+        guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
+        for k in kids.prefix(400) {
+            if visited >= maxNodes { break }
+            walk(k, d + 1)
+        }
+    }
+    walk(root, 0)
+    return out
+}
+
 func cancelAllMenus(in roots: [AXUIElement]) {
     for root in roots {
-        let menus = axFindAllMatching(root, maxDepth: 15, maxNodes: 1200, skipLargeMessageScroll: true, pred: { _, role, ident in
-            role == "AXMenu" && !ident.hasPrefix("sidebar.conversation.")
-        })
+        let menus = collectNonMenuBarPopupMenusAX(in: root, maxDepth: 15, maxNodes: 1200, includePopovers: true)
         for m in menus {
             _ = AXUIElementPerformAction(m, "AXCancel" as CFString)
         }
@@ -4602,46 +4635,295 @@ func nativeDeleteConversationAX(
     ]
 }
 
-// ---- 任务模式、Folders 菜单与原生 NSOpenPanel 零剪贴板挂载引擎（根治 menu_not_found / need_open_panel） ----
+// ---- 任务模式、ConnectedFolderNSMenu 菜单与原生 NSOpenPanel 零剪贴板挂载引擎（Gemini 1.156.8+ & 旧版双兼容） ----
+
+func copyActionNamesAX(_ el: AXUIElement) -> [String] {
+    var names: CFArray?
+    let err = AXUIElementCopyActionNames(el, &names)
+    guard err == .success, let arr = names as? [String] else { return [] }
+    return arr
+}
+
+func axSupportsPressAction(_ el: AXUIElement) -> Bool {
+    let acts = copyActionNamesAX(el)
+    return acts.contains("AXPress") || acts.contains("AXPick")
+}
+
+private let allFilesAndFoldersShortLabelsLower: Set<String> = [
+    "all files & folders",
+    "all files and folders",
+    "所有文件和文件夹",
+    "所有檔案和資料夾"
+]
+
+private let excludedRemoveFolderTargetsLower: Set<String> = [
+    "attachment", "attachments",
+    "all", "all folders",
+    "connected folder", "connected folder?",
+    "access", "this chat", "conversation",
+    "skill", "skills", "filter",
+    "附件", "全部", "所有", "所有文件夹",
+    "关联的文件夹", "連結的資料夾",
+    "技能", "对话", "對話"
+]
+
+private func unwrapFolderChipQuotes(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let pairs: [(String, String)] = [("“", "”"), ("\"", "\""), ("'", "'"), ("「", "」"), ("『", "』")]
+    var changed = true
+    while changed && s.count >= 2 {
+        changed = false
+        for (l, r) in pairs where s.hasPrefix(l) && s.hasSuffix(r) {
+            s = String(s.dropFirst(l.count).dropLast(r.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            changed = true
+            break
+        }
+    }
+    return s
+}
+
+func extractRemovedConnectedFolderTargetAX(
+    ident: String = "",
+    title: String,
+    desc: String = "",
+    help: String = ""
+) -> String? {
+    let idTrim = ident.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !idTrim.isEmpty {
+        let idLow = idTrim.lowercased()
+        if idLow.hasPrefix("sidebar.")
+            || idLow.contains("usermessage")
+            || idLow.contains("attachment")
+            || idLow.contains("skill")
+            || idTrim == settingsSearchFieldId {
+            return nil
+        }
+    }
+
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let d = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+    let h = help.trimmingCharacters(in: .whitespacesAndNewlines)
+    let primary = t.isEmpty ? d : t
+
+    if (primary == "移除" || h == "移除") && h.contains("选择") {
+        return "*"
+    }
+
+    for cand in [t, d, h] where !cand.isEmpty {
+        let low = cand.lowercased()
+        if low == "remove this selection" || cand == "移除此选择" || cand == "移除此選擇" {
+            return "*"
+        }
+        if cand.contains("?") || cand.contains("？") || cand.contains("吗") || cand.contains("嗎") {
+            continue
+        }
+        if low.hasPrefix("remove ") {
+            let rawTarget = unwrapFolderChipQuotes(String(cand.dropFirst("remove ".count)))
+            let targetLow = rawTarget.lowercased()
+            guard !rawTarget.isEmpty,
+                  !excludedRemoveFolderTargetsLower.contains(targetLow),
+                  !targetLow.hasPrefix("attachment "),
+                  !targetLow.hasPrefix("access to ") else {
+                continue
+            }
+            return rawTarget
+        }
+        for zhPrefix in ["移除 ", "移除"] where cand.hasPrefix(zhPrefix) && cand.count > zhPrefix.count {
+            let rawTarget = unwrapFolderChipQuotes(String(cand.dropFirst(zhPrefix.count)))
+            let targetLow = rawTarget.lowercased()
+            guard !rawTarget.isEmpty,
+                  rawTarget != "此选择",
+                  rawTarget != "此選擇",
+                  !excludedRemoveFolderTargetsLower.contains(targetLow),
+                  !rawTarget.hasPrefix("对“"),
+                  !rawTarget.hasPrefix("對「") else {
+                continue
+            }
+            return rawTarget
+        }
+    }
+    return nil
+}
+
+func isRemoveConnectedFolderButtonAX(
+    ident: String = "",
+    title: String,
+    desc: String = "",
+    help: String = ""
+) -> Bool {
+    return extractRemovedConnectedFolderTargetAX(ident: ident, title: title, desc: desc, help: help) != nil
+}
+
+func isAllFilesAndFoldersChipLabelAX(label: String, help: String = "") -> Bool {
+    for raw in [label, help] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { continue }
+        let low = trimmed.lowercased()
+        if allFilesAndFoldersShortLabelsLower.contains(low) {
+            return true
+        }
+        if let removedTarget = extractRemovedConnectedFolderTargetAX(title: trimmed),
+           allFilesAndFoldersShortLabelsLower.contains(removedTarget.lowercased()) {
+            return true
+        }
+    }
+    return false
+}
+
+func collectDescendantStaticTextsAX(_ root: AXUIElement, maxDepth: Int = 4, maxNodes: Int = 24) -> [String] {
+    var out: [String] = []
+    var visited = 0
+    func walk(_ el: AXUIElement, _ d: Int) {
+        if d > maxDepth || visited >= maxNodes { return }
+        visited += 1
+        let (role, _, err) = copyRoleAndId(el)
+        if err != .success { return }
+        if d > 0 {
+            if role == "AXStaticText" {
+                let txt = copyStaticText(el).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !txt.isEmpty && !out.contains(txt) {
+                    out.append(txt)
+                }
+                return
+            }
+            if role == "AXTextField" || role == "AXSearchField" || role == "AXScrollArea" || role == "AXMenu" {
+                return
+            }
+        }
+        guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
+        for k in kids.prefix(16) {
+            if visited >= maxNodes { break }
+            walk(k, d + 1)
+        }
+    }
+    walk(root, 0)
+    return out
+}
+
+private let exactZeroFoldersButtonLabels: Set<String> = [
+    "Folders", "Folder", "文件夹", "資料夾",
+    "Select folders", "选择文件夹", "選取資料夾"
+]
 
 func findFoldersButtonAX(in window: AXUIElement) -> AXUIElement? {
     return axFindFirst(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, ident in
-        guard role == "AXButton" else { return false }
+        guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else { return false }
+        guard !ident.hasPrefix("sidebar.") else { return false }
         let (t, d) = copyTitleAndDesc(el)
-        let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
-        if lbl == "Folders" || lbl == "文件夹" || lbl == "Folder" { return true }
-        if ident.localizedCaseInsensitiveContains("folder") && !lbl.isEmpty && !ident.hasPrefix("sidebar.") { return true }
+        let h = str(el, "AXHelp").trimmingCharacters(in: .whitespacesAndNewlines)
+        if isRemoveConnectedFolderButtonAX(ident: ident, title: t, desc: d, help: h) {
+            return false
+        }
+        var lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+        if lbl.isEmpty {
+            lbl = collectDescendantStaticTextsAX(el, maxDepth: 3, maxNodes: 8).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if exactZeroFoldersButtonLabels.contains(lbl) { return true }
+        if ident.localizedCaseInsensitiveContains("folder") && exactZeroFoldersButtonLabels.contains(where: { lbl.caseInsensitiveCompare($0) == .orderedSame }) {
+            return true
+        }
         return false
     })
 }
 
-func findRemoveFolderButtonsAX(in window: AXUIElement) -> [AXUIElement] {
-    return axFindAllMatching(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, _ in
-        guard role == "AXButton" else { return false }
+func hasAllFilesAndFoldersChipAX(in window: AXUIElement) -> Bool {
+    return axFindFirst(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, ident in
+        guard !ident.hasPrefix("sidebar."), role != "AXOutline" else { return false }
+        guard role == "AXButton" || role == "AXStaticText" || role == "AXGroup" else { return false }
+        if role == "AXStaticText" {
+            let txt = copyStaticText(el)
+            return isAllFilesAndFoldersChipLabelAX(label: txt)
+        }
         let (t, d) = copyTitleAndDesc(el)
         let h = str(el, "AXHelp")
         let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
-        return h == "移除此选择" || h == "Remove this selection"
-            || lbl == "移除此选择" || lbl == "Remove this selection"
-            || (lbl == "移除" && h.contains("选择"))
+        if isAllFilesAndFoldersChipLabelAX(label: lbl, help: h) { return true }
+        if role == "AXButton" && lbl.isEmpty {
+            let joined = collectDescendantStaticTextsAX(el, maxDepth: 3, maxNodes: 6).joined(separator: " ")
+            if isAllFilesAndFoldersChipLabelAX(label: joined, help: h) { return true }
+        }
+        return false
+    }) != nil
+}
+
+func findRemoveFolderButtonsAX(in window: AXUIElement) -> [AXUIElement] {
+    return axFindAllMatching(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, ident in
+        guard role == "AXButton" && !ident.hasPrefix("sidebar.") else { return false }
+        var (t, d) = copyTitleAndDesc(el)
+        let h = str(el, "AXHelp")
+        if t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let childText = collectDescendantStaticTextsAX(el, maxDepth: 3, maxNodes: 6).joined(separator: " ")
+            if !childText.isEmpty { t = childText }
+        }
+        return isRemoveConnectedFolderButtonAX(ident: ident, title: t, desc: d, help: h)
     })
 }
 
 func findFolderChipCountAX(in window: AXUIElement, expectedBasename: String) -> (hasFoldersZero: Bool, matchesExpected: Bool) {
-    let btns = axFindAllMatching(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { _, role, _ in role == "AXButton" })
+    if hasAllFilesAndFoldersChipAX(in: window) {
+        return (false, true)
+    }
+    let btns = axFindAllMatching(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { _, role, ident in
+        (role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton") && !ident.hasPrefix("sidebar.")
+    })
     var hasZero = false
     var matched = false
+    var sawCollapsedMulti = false
+    var sawLegacyUnnamedRemove = false
+    var namedRemoveTargets: [String] = []
+
     for b in btns {
+        let ident = str(b, "AXIdentifier")
         let (t, d) = copyTitleAndDesc(b)
         let h = str(b, "AXHelp").trimmingCharacters(in: .whitespacesAndNewlines)
-        let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
-        if lbl == "Folders" || lbl == "文件夹" || lbl == "Folder" {
+        var lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+        if lbl.isEmpty {
+            lbl = collectDescendantStaticTextsAX(b, maxDepth: 3, maxNodes: 6).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if isAllFilesAndFoldersChipLabelAX(label: lbl, help: h) {
+            return (false, true)
+        }
+        if let removedTarget = extractRemovedConnectedFolderTargetAX(ident: ident, title: lbl, desc: d, help: h) {
+            if removedTarget == "*" {
+                sawLegacyUnnamedRemove = true
+            } else {
+                namedRemoveTargets.append(removedTarget)
+                if !expectedBasename.isEmpty && removedTarget == expectedBasename {
+                    matched = true
+                }
+            }
+            continue
+        }
+        if exactZeroFoldersButtonLabels.contains(lbl) {
             hasZero = true
         } else if !expectedBasename.isEmpty && (lbl == expectedBasename || h == expectedBasename || lbl.hasPrefix("\(expectedBasename) +")) {
             matched = true
-        } else if lbl.hasSuffix(" folders") || lbl.hasSuffix(" 个文件夹") || h == "移除此选择" || h == "Remove this selection" {
-            matched = true
+        } else if lbl.hasSuffix(" folders") || lbl.hasSuffix(" 个文件夹") || lbl.hasSuffix(" 個資料夾") || lbl.range(of: #"\+\d+\b"#, options: .regularExpression) != nil {
+            sawCollapsedMulti = true
         }
+    }
+
+    if !matched {
+        if expectedBasename.isEmpty {
+            matched = sawCollapsedMulti || sawLegacyUnnamedRemove || !namedRemoveTargets.isEmpty
+        } else if sawCollapsedMulti || namedRemoveTargets.count >= 2 {
+            matched = true
+        } else if sawLegacyUnnamedRemove && namedRemoveTargets.isEmpty {
+            matched = true
+        } else if !hasZero {
+            // 兼容 ConnectedFolderInputChip 将文件夹短名渲染在芯片 AXStaticText 而非 AXButton 标题的场景
+            let chipTextHit = axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, pred: { el, role, ident in
+                guard role == "AXStaticText", !ident.hasPrefix("sidebar.") else { return false }
+                let txt = copyStaticText(el).trimmingCharacters(in: .whitespacesAndNewlines)
+                return txt == expectedBasename || txt.hasPrefix("\(expectedBasename) +")
+            }) != nil
+            if chipTextHit && (!namedRemoveTargets.isEmpty || sawLegacyUnnamedRemove) {
+                matched = true
+            }
+        }
+    }
+    if matched {
+        hasZero = false
     }
     return (hasZero, matched)
 }
@@ -4668,6 +4950,7 @@ func findComposerTextAreaAX(in window: AXUIElement) -> AXUIElement? {
 }
 
 func isInTaskModeAX(in window: AXUIElement) -> Bool {
+    if hasAllFilesAndFoldersChipAX(in: window) { return true }
     if findFoldersButtonAX(in: window) != nil { return true }
     if !findRemoveFolderButtonsAX(in: window).isEmpty { return true }
     if let ta = findComposerTextAreaAX(in: window) {
@@ -4704,20 +4987,250 @@ func hasQuotaBannerAX(in window: AXUIElement) -> Bool {
     }) != nil
 }
 
-func isAddFolderMenuItemAX(ident: String, title: String, desc: String, value: String) -> Bool {
+func isFolderMenuSearchFieldAX(
+    role: String,
+    ident: String,
+    title: String,
+    desc: String,
+    placeholder: String
+) -> Bool {
+    guard role == "AXTextField" || role == "AXSearchField" else { return false }
+    if isSettingsSearchElement(ident, desc: desc, ph: placeholder) {
+        return false
+    }
+    let blob = "\(ident) \(title) \(desc) \(placeholder)".lowercased()
+    return blob.contains("search folders")
+        || blob.contains("search folder")
+        || blob.contains("搜索文件夹")
+        || blob.contains("搜尋資料夾")
+        || (role == "AXSearchField" && (blob.contains("folder") || blob.contains("文件夹") || blob.contains("資料夾") || blob.contains("search") || blob.contains("搜索") || blob.contains("搜尋")))
+}
+
+func isAddFolderMenuItemAX(
+    ident: String,
+    title: String,
+    desc: String,
+    value: String,
+    childTexts: [String] = []
+) -> Bool {
     let valTrim = value.trimmingCharacters(in: .whitespacesAndNewlines)
-    if !valTrim.isEmpty && valTrim.hasPrefix("/") {
+    if !valTrim.isEmpty && (valTrim.hasPrefix("/") || valTrim.hasPrefix("~/")) {
         return false
     }
     if ident == "performAction" {
         return true
     }
-    let blob = "\(title) \(desc)".lowercased()
+    let joinedChildren = childTexts.joined(separator: " ")
+    let blob = "\(title) \(desc) \(joinedChildren)".lowercased()
+    // 严格排除全盘授权入口（'关联所有文件夹' / 'Connect all folders'），防止误触全盘授权弹窗
+    let connectAllExclusions = [
+        "connect all folders", "all files & folders", "all files and folders",
+        "关联所有文件夹", "連結所有資料夾", "所有文件和文件夹", "所有檔案和資料夾"
+    ]
+    if connectAllExclusions.contains(where: { blob.contains($0) }) {
+        return false
+    }
     let needles = [
-        "add new folder", "add folder", "choose folder", "connect folder", "other…", "other...",
-        "添加新文件夹", "添加文件夹", "选择文件夹", "连接文件夹", "关联新文件夹", "其他…", "其他..."
+        "add new folder", "add folder", "select folders", "choose folder", "connect folder", "other…", "other...",
+        "添加新文件夹", "添加文件夹", "选择文件夹", "连接文件夹", "关联新文件夹",
+        "新增資料夾", "選取資料夾", "其他…", "其他..."
     ]
     return needles.contains(where: { blob.contains($0) })
+}
+
+enum FolderMenuRowClassification: Equatable {
+    case addNewFolder
+    case exactFolder
+    case parentFolder(String)
+    case otherFolder
+    case unknown
+}
+
+private let nonFolderMenuStatusTextsLower: Set<String> = [
+    "search folders", "搜索文件夹", "搜尋資料夾",
+    "nothing found", "未找到任何文件夹", "找不到任何結果",
+    "no connected folders.", "no connected folders",
+    "没有关联的文件夹。", "沒有連結的資料夾。", "沒有已連結的資料夾。",
+    "add folders to each task", "为每项任务添加文件夹", "在各項任務中新增資料夾",
+    "connect all folders", "关联所有文件夹", "連結所有資料夾"
+]
+
+private func expandCandidateMountPathAX(_ raw: String, homeCanon: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        .trimmingCharacters(in: CharacterSet(charactersIn: "\"'()[]<>"))
+    guard !trimmed.isEmpty else { return "" }
+    if trimmed == "~" {
+        return homeCanon
+    }
+    if trimmed.hasPrefix("~/") {
+        let suffix = String(trimmed.dropFirst(1))
+        return canonicalizeMountPath(homeCanon + suffix)
+    }
+    if trimmed.hasPrefix("/") {
+        return canonicalizeMountPath(trimmed)
+    }
+    return ""
+}
+
+func classifyFolderMenuRowAX(
+    role: String,
+    ident: String,
+    title: String,
+    desc: String,
+    rawValue: String,
+    childTexts: [String],
+    markChar: String = "",
+    selected: Bool = false,
+    hasCheckmarkChild: Bool = false,
+    folderCanon: String,
+    folderBase: String,
+    homeCanon: String,
+    authorizedFolders: Set<String>
+) -> (kind: FolderMenuRowClassification, isChecked: Bool, displayLabel: String) {
+    let checkmarkTokens: Set<String> = ["✓", "✔", "☑"]
+    var sawTextCheck = false
+    var semanticChildren: [String] = []
+    for ct in childTexts {
+        let trimmed = ct.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { continue }
+        if checkmarkTokens.contains(trimmed) {
+            sawTextCheck = true
+            continue
+        }
+        var stripped = trimmed
+        for ck in checkmarkTokens where stripped.hasPrefix(ck) {
+            sawTextCheck = true
+            stripped = String(stripped.dropFirst(ck.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if !stripped.isEmpty && !semanticChildren.contains(stripped) {
+            semanticChildren.append(stripped)
+        }
+    }
+
+    let rawValTrim = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+    let markTrim = markChar.trimmingCharacters(in: .whitespacesAndNewlines)
+    let isChecked = hasCheckmarkChild
+        || sawTextCheck
+        || (!markTrim.isEmpty && markTrim != "\0")
+        || rawValTrim == "1"
+        || rawValTrim.lowercased() == "true"
+        || checkmarkTokens.contains(rawValTrim)
+        || (role != "AXMenuItem" && selected)
+
+    let ownTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let ownDesc = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+    let primaryOwn = ownTitle.isEmpty ? ownDesc : ownTitle
+    let displayLabel = !primaryOwn.isEmpty ? primaryOwn : semanticChildren.joined(separator: " ")
+
+    if isAddFolderMenuItemAX(ident: ident, title: ownTitle, desc: ownDesc, value: rawValTrim, childTexts: semanticChildren) {
+        return (.addNewFolder, false, displayLabel)
+    }
+
+    var textCandidates: [String] = []
+    for raw in [ownTitle, ownDesc] + semanticChildren {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for ck in checkmarkTokens where s.hasPrefix(ck) {
+            s = String(s.dropFirst(ck.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if !s.isEmpty && !textCandidates.contains(s) {
+            textCandidates.append(s)
+        }
+    }
+    if textCandidates.allSatisfy({ nonFolderMenuStatusTextsLower.contains($0.lowercased()) }) && (rawValTrim.isEmpty || rawValTrim == "0" || rawValTrim == "1") {
+        return (.unknown, isChecked, displayLabel)
+    }
+
+    // 1. 显式路径候选匹配（AXValue / 标题 / 子级路径副标题）
+    var pathCandidates: [String] = []
+    if rawValTrim.hasPrefix("/") || rawValTrim == "~" || rawValTrim.hasPrefix("~/") {
+        let p = expandCandidateMountPathAX(rawValTrim, homeCanon: homeCanon)
+        if !p.isEmpty { pathCandidates.append(p) }
+    }
+    for tc in textCandidates {
+        if tc.hasPrefix("/") || tc == "~" || tc.hasPrefix("~/") {
+            let p = expandCandidateMountPathAX(tc, homeCanon: homeCanon)
+            if !p.isEmpty && !pathCandidates.contains(p) { pathCandidates.append(p) }
+        }
+    }
+
+    var bestExplicitParent: String? = nil
+    for p in pathCandidates {
+        if p == folderCanon {
+            return (.exactFolder, isChecked, displayLabel)
+        }
+        if p != "/" && isMountPath(folderCanon, under: p) {
+            if bestExplicitParent == nil || p.count > bestExplicitParent!.count {
+                bestExplicitParent = p
+            }
+        }
+    }
+    if let parentHit = bestExplicitParent {
+        return (.parentFolder(parentHit), isChecked, displayLabel)
+    }
+    if !pathCandidates.isEmpty {
+        return (.otherFolder, isChecked, displayLabel)
+    }
+
+    // 2. 单义短目录名匹配（如 ConnectedFolderNSMenu 行仅显示 'lincoln'）与最长已授权父目录反查
+    let sameBaseAuthorizedCount = authorizedFolders.filter {
+        URL(fileURLWithPath: $0).lastPathComponent == folderBase
+    }.count
+
+    for tc in textCandidates {
+        if nonFolderMenuStatusTextsLower.contains(tc.lowercased()) { continue }
+        if !folderBase.isEmpty && sameBaseAuthorizedCount <= 1 && (tc == folderBase || tc.hasSuffix("/\(folderBase)")) {
+            return (.exactFolder, isChecked, displayLabel)
+        }
+        if !homeCanon.isEmpty && folderCanon == homeCanon && (tc == "~" || tc.caseInsensitiveCompare("Home") == .orderedSame) {
+            return (.exactFolder, isChecked, displayLabel)
+        }
+    }
+
+    var candidateRoots = authorizedFolders
+    if !homeCanon.isEmpty {
+        candidateRoots.insert(homeCanon)
+    }
+    var bestNamedParent: String? = nil
+    for rootPath in candidateRoots where rootPath != folderCanon && rootPath != "/" && isMountPath(folderCanon, under: rootPath) {
+        let rBase = URL(fileURLWithPath: rootPath).lastPathComponent
+        guard !rBase.isEmpty else { continue }
+        let rSameCount = candidateRoots.filter { URL(fileURLWithPath: $0).lastPathComponent == rBase }.count
+        guard rSameCount <= 1 else { continue }
+        if textCandidates.contains(where: { $0 == rBase || $0.hasSuffix("/\(rBase)") }) {
+            if bestNamedParent == nil || rootPath.count > bestNamedParent!.count {
+                bestNamedParent = rootPath
+            }
+        }
+    }
+    if let namedParent = bestNamedParent {
+        return (.parentFolder(namedParent), isChecked, displayLabel)
+    }
+
+    if textCandidates.contains(where: { tc in
+        candidateRoots.contains(where: { URL(fileURLWithPath: $0).lastPathComponent == tc })
+    }) {
+        return (.otherFolder, isChecked, displayLabel)
+    }
+
+    return (.unknown, isChecked, displayLabel)
+}
+
+func isValidOpenPanelPathReadbackAX(readBack: String, targetFolder: String, homeDir: String = home) -> Bool {
+    let trimmed = readBack.trimmingCharacters(in: .whitespacesAndNewlines)
+    // 铁律：路径输入框读回必须以 '/' 或 '~' 开头，彻底拦截文件列表行（如 'AGENTS.md'）被误判为 PathTextField
+    guard trimmed.hasPrefix("/") || trimmed == "~" || trimmed.hasPrefix("~/") else {
+        return false
+    }
+    let homeCanon = canonicalizeMountPath(homeDir)
+    let targetCanon = expandCandidateMountPathAX(targetFolder, homeCanon: homeCanon)
+    let readCanon = expandCandidateMountPathAX(trimmed, homeCanon: homeCanon)
+    guard !targetCanon.isEmpty, !readCanon.isEmpty else { return false }
+    if readCanon == targetCanon {
+        return true
+    }
+    let rawTargetNorm = targetFolder.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    let rawReadNorm = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+    return !rawTargetNorm.isEmpty && rawReadNorm == rawTargetNorm
 }
 
 func postKeyComboCGEvent(keyCode: CGKeyCode, flags: CGEventFlags, targetPID: pid_t, useHID: Bool) {
@@ -4777,10 +5290,18 @@ func isOpenPanelSearchFieldAX(_ el: AXUIElement, role: String, ident: String) ->
     let ph = str(el, "AXPlaceholderValue")
     let sub = str(el, "AXSubrole")
     let blob = "\(ident) \(sub) \(t) \(d) \(ph)".lowercased()
-    return blob.contains("search") || blob.contains("搜索")
+    return blob.contains("search") || blob.contains("搜索") || blob.contains("搜尋")
 }
 
-func collectOpenPanelCandidateFieldsAX(axApp: AXUIElement, geminiPID: pid_t, mainWindow: AXUIElement) -> [(el: AXUIElement, pid: pid_t, ident: String, val: String, focused: Bool, hasPathHint: Bool)] {
+private let openPanelFileListContainerRoles: Set<String> = [
+    "AXOutline", "AXTable", "AXBrowser", "AXList", "AXRow", "AXCell", "AXColumn"
+]
+
+func collectOpenPanelCandidateFieldsAX(
+    axApp: AXUIElement,
+    geminiPID: pid_t,
+    mainWindow: AXUIElement
+) -> [(el: AXUIElement, pid: pid_t, ident: String, val: String, focused: Bool, hasPathHint: Bool)] {
     var out: [(el: AXUIElement, pid: pid_t, ident: String, val: String, focused: Bool, hasPathHint: Bool)] = []
     var roots: [(root: AXUIElement, pid: pid_t, isGoToWin: Bool)] = []
 
@@ -4805,20 +5326,48 @@ func collectOpenPanelCandidateFieldsAX(axApp: AXUIElement, geminiPID: pid_t, mai
     }
 
     for entry in roots {
-        let fields = axFindAllMatching(entry.root, maxDepth: 10, maxNodes: 500, pred: { _, role, _ in
-            role == "AXTextField" || role == "AXComboBox" || role == "AXSearchField"
-        })
+        var fields: [AXUIElement] = []
+        var visited = 0
+        func walkPanel(_ el: AXUIElement, _ d: Int) {
+            if d > 10 || visited >= 500 { return }
+            visited += 1
+            let (role, _, err) = copyRoleAndId(el)
+            if err != .success { return }
+            if d > 0 && (role == "AXApplication" || role == "AXMenuBar" || openPanelFileListContainerRoles.contains(role)) {
+                // 严禁进入 Finder 文件列表 (AXOutline / AXTable / AXBrowser / AXRow / AXCell)，彻底隔离 'AGENTS.md' 等文件名单元格
+                return
+            }
+            if role == "AXTextField" || role == "AXComboBox" {
+                fields.append(el)
+                return
+            }
+            if d > 0 && nativeAXLeafRoles.contains(role) { return }
+            guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
+            for k in kids.prefix(120) {
+                if visited >= 500 { break }
+                walkPanel(k, d + 1)
+            }
+        }
+        walkPanel(entry.root, 0)
+
         for f in fields {
             let ident = str(f, "AXIdentifier")
             let role = str(f, "AXRole")
+            guard role == "AXTextField" || role == "AXComboBox" else { continue }
             if isOpenPanelSearchFieldAX(f, role: role, ident: ident) { continue }
+            let idLow = ident.lowercased()
+            let exactId = ident == "PathTextField" || idLow.contains("pathtextfield") || idLow.contains("pathfield") || idLow.contains("gotofolder") || idLow.contains("go_to_folder")
+            let writable = isAttributeSettable(f, "AXValue")
+            guard writable || exactId else { continue }
             let val = str(f, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+            // 非精确 PathTextField 若已有非路径值（如文件名 'AGENTS.md'），直接剔除
+            if !exactId && !val.isEmpty && !val.hasPrefix("/") && val != "~" && !val.hasPrefix("~/") {
+                continue
+            }
             let (t, d) = copyTitleAndDesc(f)
             let ph = str(f, "AXPlaceholderValue")
             let focused = (axBoolVal(f, "AXFocused") == true)
-            let idLow = ident.lowercased()
             let blob = "\(idLow) \(t.lowercased()) \(d.lowercased()) \(ph.lowercased())"
-            let exactId = ident == "PathTextField" || idLow.contains("pathtextfield") || idLow.contains("pathfield") || idLow.contains("gotofolder") || idLow.contains("go_to_folder")
             let hasHint = entry.isGoToWin || exactId || blob.contains("go to") || blob.contains("goto") || blob.contains("path") || blob.contains("前往") || blob.contains("路径") || val.hasPrefix("/") || val.hasPrefix("~/") || val == "~"
             out.append((el: f, pid: entry.pid, ident: ident, val: val, focused: focused, hasPathHint: hasHint))
         }
@@ -4854,7 +5403,12 @@ func findGoToFolderPathFieldAX(
 }
 
 func findOpenPanelOKButtonAX(axApp: AXUIElement, geminiPID: pid_t, mainWindow: AXUIElement) -> (btn: AXUIElement, pid: pid_t)? {
-    let okLabels: Set<String> = ["open", "打开", "choose", "选择", "select", "select folder", "选择文件夹"]
+    let okLabels: Set<String> = [
+        "open", "打开",
+        "choose", "选择",
+        "select", "select folder",
+        "选择文件夹", "選取資料夾", "選取"
+    ]
     var roots: [(AXUIElement, pid_t)] = []
     if let op = findOpenPanelAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow) {
         roots.append((op.panel, op.pid))
@@ -4986,6 +5540,21 @@ func completeOpenPanelFolderSelectionAX(
         baselineHadFocusedEmpty: baselineFocusedEmpty
     )
 
+    func triggerForegroundGoToFolderShortcut() {
+        if !didElevateFocus {
+            if snapshot == nil {
+                snapshot = captureDesktopSnapshotAX(app: app, window: mainWindow)
+            }
+            prepareWindowForModalPopupAX(app: app, axApp: axApp, window: mainWindow, activateApp: true)
+            didElevateFocus = true
+        }
+        let activePanel = findOpenPanelAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow) ?? initialPanel
+        _ = AXUIElementPerformAction(activePanel.panel, "AXRaise" as CFString)
+        _ = AXUIElementSetAttributeValue(activePanel.panel, "AXMain" as CFString, kCFBooleanTrue)
+        usleep(80_000)
+        postKeyComboCGEvent(keyCode: 5, flags: [.maskCommand, .maskShift], targetPID: activePanel.pid, useHID: true)
+    }
+
     // 1. 先尝试纯后台向 panelPID / geminiPID 投递 Cmd+Shift+G (keyCode 5)
     if pathFieldHit == nil {
         postKeyComboCGEvent(keyCode: 5, flags: [.maskCommand, .maskShift], targetPID: initialPanel.pid, useHID: false)
@@ -5006,17 +5575,7 @@ func completeOpenPanelFolderSelectionAX(
 
     // 2. 若 XPC NSRemoteOpenPanel 需前台焦点才响应 ⇧⌘G，则保存快照短暂切前台投递（选完立即恢复）
     if pathFieldHit == nil {
-        if snapshot == nil {
-            snapshot = captureDesktopSnapshotAX(app: app, window: mainWindow)
-        }
-        prepareWindowForModalPopupAX(app: app, axApp: axApp, window: mainWindow, activateApp: true)
-        didElevateFocus = true
-        if let curOp = findOpenPanelAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow) {
-            _ = AXUIElementPerformAction(curOp.panel, "AXRaise" as CFString)
-            _ = AXUIElementSetAttributeValue(curOp.panel, "AXMain" as CFString, kCFBooleanTrue)
-        }
-        usleep(80_000)
-        postKeyComboCGEvent(keyCode: 5, flags: [.maskCommand, .maskShift], targetPID: initialPanel.pid, useHID: true)
+        triggerForegroundGoToFolderShortcut()
         _ = axWaitUntil(timeoutSec: 1.6, intervalMs: 45) {
             pathFieldHit = findGoToFolderPathFieldAX(
                 axApp: axApp,
@@ -5029,17 +5588,27 @@ func completeOpenPanelFolderSelectionAX(
         }
     }
 
-    guard let pf = pathFieldHit else {
+    guard var pf = pathFieldHit else {
         dismissStaleDialogsAX(axApp: axApp, geminiPID: geminiPID, window: mainWindow)
         return (false, "GoToFolder PathTextField not reachable in NSOpenPanel")
     }
 
-    // 3. 零剪贴板写入目标路径：优先 AXValue 直写，读回不匹配时走 CGEvent Unicode 直输（绝不触碰 NSPasteboard）
-    _ = AXUIElementSetAttributeValue(pf.el, "AXFocused" as CFString, kCFBooleanTrue)
-    let setErr = AXUIElementSetAttributeValue(pf.el, "AXValue" as CFString, targetFolder as CFTypeRef)
-    usleep(120_000)
-    var readBack = str(pf.el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
-    if setErr != .success || (!readBack.contains(targetFolder) && readBack != targetFolder) {
+    func writeAndVerifyPathField(_ field: (el: AXUIElement, pid: pid_t)) -> (ok: Bool, readBack: String) {
+        let role = str(field.el, "AXRole")
+        guard role == "AXTextField" || role == "AXComboBox" else {
+            return (false, "")
+        }
+        _ = AXUIElementSetAttributeValue(field.el, "AXFocused" as CFString, kCFBooleanTrue)
+        let setErr = AXUIElementSetAttributeValue(field.el, "AXValue" as CFString, targetFolder as CFTypeRef)
+        usleep(120_000)
+        var rb = str(field.el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+        if setErr == .success && isValidOpenPanelPathReadbackAX(readBack: rb, targetFolder: targetFolder) {
+            return (true, rb)
+        }
+        // 仅当该控件确实可写且已获焦时才走键盘直输，防止焦点仍在文件列表导致敲在 'AGENTS.md' 上
+        guard isAttributeSettable(field.el, "AXValue") else {
+            return (false, rb)
+        }
         if !didElevateFocus {
             if snapshot == nil {
                 snapshot = captureDesktopSnapshotAX(app: app, window: mainWindow)
@@ -5047,13 +5616,44 @@ func completeOpenPanelFolderSelectionAX(
             prepareWindowForModalPopupAX(app: app, axApp: axApp, window: mainWindow, activateApp: true)
             didElevateFocus = true
         }
-        _ = AXUIElementSetAttributeValue(pf.el, "AXFocused" as CFString, kCFBooleanTrue)
-        usleep(50_000)
-        postKeyComboCGEvent(keyCode: 0, flags: [.maskCommand], targetPID: pf.pid, useHID: didElevateFocus)
-        usleep(40_000)
-        postUnicodeTextCGEvent(targetFolder, targetPID: pf.pid, useHID: didElevateFocus)
-        usleep(120_000)
-        readBack = str(pf.el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = AXUIElementSetAttributeValue(field.el, "AXFocused" as CFString, kCFBooleanTrue)
+        usleep(60_000)
+        if axBoolVal(field.el, "AXFocused") == true {
+            _ = AXUIElementSetAttributeValue(field.el, "AXValue" as CFString, "" as CFTypeRef)
+            postKeyComboCGEvent(keyCode: 0, flags: [.maskCommand], targetPID: field.pid, useHID: true)
+            usleep(40_000)
+            postUnicodeTextCGEvent(targetFolder, targetPID: field.pid, useHID: true)
+            usleep(130_000)
+            rb = str(field.el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return (isValidOpenPanelPathReadbackAX(readBack: rb, targetFolder: targetFolder), rb)
+    }
+
+    // 3. 零剪贴板写入目标路径并严格校验 AXValue 包含 '/' 或 '~' 目标前缀（绝不接受 'AGENTS.md'）
+    var writeRes = writeAndVerifyPathField(pf)
+    if !writeRes.ok {
+        // GoToFolder 可能尚未真正聚焦展开，重新投递一次前台 ⇧⌘G 再重定位可写路径框
+        triggerForegroundGoToFolderShortcut()
+        var refreshedPf: (el: AXUIElement, pid: pid_t)? = nil
+        _ = axWaitUntil(timeoutSec: 1.2, intervalMs: 45) {
+            refreshedPf = findGoToFolderPathFieldAX(
+                axApp: axApp,
+                geminiPID: geminiPID,
+                mainWindow: mainWindow,
+                baselineCount: baselineCount,
+                baselineHadFocusedEmpty: baselineFocusedEmpty
+            )
+            return refreshedPf != nil
+        }
+        if let rpf = refreshedPf {
+            pf = rpf
+            writeRes = writeAndVerifyPathField(pf)
+        }
+    }
+
+    guard writeRes.ok else {
+        dismissStaleDialogsAX(axApp: axApp, geminiPID: geminiPID, window: mainWindow)
+        return (false, "GoToFolder PathTextField readback invalid ('\(writeRes.readBack)' vs '\(targetFolder)')")
     }
 
     // 4. 确认前往目录（处理 macOS Sonoma/Sequoia/Tahoe 自动补全双回车）
@@ -5071,13 +5671,13 @@ func completeOpenPanelFolderSelectionAX(
         baselineHadFocusedEmpty: baselineFocusedEmpty
     ) {
         let curVal = str(stillPf.el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
-        if curVal.contains(targetFolder) || !curVal.isEmpty {
+        if isValidOpenPanelPathReadbackAX(readBack: curVal, targetFolder: targetFolder) || curVal.hasPrefix("/") || curVal.hasPrefix("~") {
             postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: stillPf.pid, useHID: didElevateFocus)
             usleep(240_000)
         }
     }
 
-    // 5. 跨主进程与 XPC OpenAndSavePanelService 轮询点击 OKButton（Open / 打开 / Choose / 选择）
+    // 5. 跨主进程与 XPC OpenAndSavePanelService 轮询点击 OKButton（Select Folder / Select / 选择文件夹 / 选择 / Open / 打开）
     var okHit: (btn: AXUIElement, pid: pid_t)? = nil
     _ = axWaitUntil(timeoutSec: 2.0, intervalMs: 60) {
         okHit = findOpenPanelOKButtonAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow)
@@ -5119,6 +5719,49 @@ func completeOpenPanelFolderSelectionAX(
     return handleFolderAllowSheetAX(window: mainWindow, expectedBasename: folderBase)
 }
 
+struct FolderMenuRowTargetAX {
+    let primaryEl: AXUIElement
+    let fallbackEl: AXUIElement?
+    let isChecked: Bool
+    let label: String
+}
+
+func performFolderMenuRowPressAX(_ target: FolderMenuRowTargetAX) -> AXError {
+    var candidates: [AXUIElement] = [target.primaryEl]
+    if let fb = target.fallbackEl, !CFEqual(fb, target.primaryEl) {
+        candidates.append(fb)
+    }
+    var curParent = axParentElement(target.primaryEl)
+    for _ in 0..<2 {
+        guard let p = curParent else { break }
+        let pRole = str(p, "AXRole")
+        if pRole == "AXScrollArea" || pRole == "AXMenu" || pRole == "AXPopover" || pRole == "AXWindow" || pRole == "AXApplication" {
+            break
+        }
+        if !candidates.contains(where: { CFEqual($0, p) }) {
+            candidates.append(p)
+        }
+        curParent = axParentElement(p)
+    }
+
+    var lastErr: AXError = .actionUnsupported
+    for el in candidates {
+        let pErr = AXUIElementPerformAction(el, "AXPress" as CFString)
+        if pErr == .success { return .success }
+        lastErr = pErr
+        let acts = copyActionNamesAX(el)
+        if acts.contains("AXPick") {
+            let pickErr = AXUIElementPerformAction(el, "AXPick" as CFString)
+            if pickErr == .success { return .success }
+        }
+        if acts.contains("AXConfirm") {
+            let confErr = AXUIElementPerformAction(el, "AXConfirm" as CFString)
+            if confErr == .success { return .success }
+        }
+    }
+    return lastErr
+}
+
 func attachSingleFolderAX(
     app: NSRunningApplication,
     axApp: AXUIElement,
@@ -5128,85 +5771,403 @@ func attachSingleFolderAX(
     snapshot: inout DesktopSnapshotAX?,
     didElevateFocus: inout Bool
 ) -> (ok: Bool, code: String, error: String?) {
+    // 若窗口已显示 'All files & folders' / '所有文件和文件夹' 芯片，视为已覆盖本机目录，免开 Folders 菜单
+    if hasAllFilesAndFoldersChipAX(in: window) {
+        return (true, "ok", nil)
+    }
+
     let geminiPID = app.processIdentifier
     let folderCanon = canonicalizeMountPath(folder)
     let folderBase = URL(fileURLWithPath: folderCanon).lastPathComponent
+    let homeCanon = canonicalizeMountPath(home)
+
+    // 若目标单目录芯片已挂载在输入栏，直接短路返回成功
+    let preChip = findFolderChipCountAX(in: window, expectedBasename: folderBase)
+    if !preChip.hasFoldersZero && preChip.matchesExpected && !folderBase.isEmpty {
+        // 仅当芯片明确命中该目录名（而非折叠的 '2 folders'）时免开菜单短路
+        let explicitNamedChip = axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, pred: { el, role, ident in
+            guard !ident.hasPrefix("sidebar.") else { return false }
+            if role == "AXButton" {
+                let (t, d) = copyTitleAndDesc(el)
+                let h = str(el, "AXHelp")
+                let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+                if lbl == folderBase || lbl.hasPrefix("\(folderBase) +") { return true }
+                if extractRemovedConnectedFolderTargetAX(ident: ident, title: lbl, desc: d, help: h) == folderBase { return true }
+            } else if role == "AXStaticText" {
+                let txt = copyStaticText(el).trimmingCharacters(in: .whitespacesAndNewlines)
+                if txt == folderBase { return true }
+            }
+            return false
+        }) != nil
+        if explicitNamedChip {
+            return (true, "ok", nil)
+        }
+    }
 
     func locateFolderTriggerBtn() -> AXUIElement? {
-        return findFoldersButtonAX(in: window) ?? axFindFirst(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, _ in
-            guard role == "AXButton" else { return false }
+        if let zeroBtn = findFoldersButtonAX(in: window) {
+            return zeroBtn
+        }
+        // 多目录追加场景：定位已挂载目录芯片本体（严格排除 'Remove <name>' 移除按钮以免误删已挂载目录）
+        var attachedNames: Set<String> = []
+        for rm in findRemoveFolderButtonsAX(in: window) {
+            let (rt, rd) = copyTitleAndDesc(rm)
+            let rh = str(rm, "AXHelp")
+            if let target = extractRemovedConnectedFolderTargetAX(ident: str(rm, "AXIdentifier"), title: rt, desc: rd, help: rh),
+               target != "*" {
+                attachedNames.insert(target)
+            }
+        }
+        return axFindFirst(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, ident in
+            guard (role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton"),
+                  !ident.hasPrefix("sidebar.") else { return false }
             let (t, d) = copyTitleAndDesc(el)
             let h = str(el, "AXHelp").trimmingCharacters(in: .whitespacesAndNewlines)
-            let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
-            return h == "移除此选择" || h == "Remove this selection"
-                || (!folderBase.isEmpty && (lbl == folderBase || lbl.hasPrefix("\(folderBase) +")))
-                || lbl.hasSuffix(" folders") || lbl.hasSuffix(" 个文件夹") || lbl.contains("+")
+            if isRemoveConnectedFolderButtonAX(ident: ident, title: t, desc: d, help: h) {
+                return false
+            }
+            var lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+            if lbl.isEmpty {
+                lbl = collectDescendantStaticTextsAX(el, maxDepth: 3, maxNodes: 6).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if !folderBase.isEmpty && (lbl == folderBase || lbl.hasPrefix("\(folderBase) +")) {
+                return true
+            }
+            if attachedNames.contains(lbl) || attachedNames.contains(where: { lbl.hasPrefix("\($0) +") }) {
+                return true
+            }
+            if lbl.hasSuffix(" folders") || lbl.hasSuffix(" folder") || lbl.hasSuffix(" 个文件夹") || lbl.hasSuffix(" 個資料夾") || lbl.range(of: #"\+\d+\b"#, options: .regularExpression) != nil {
+                return true
+            }
+            if ident.localizedCaseInsensitiveContains("folder") && !lbl.isEmpty {
+                return true
+            }
+            return false
         })
     }
 
     struct FolderMenuInspectResult {
         var menu: AXUIElement? = nil
-        var exactItem: AXUIElement? = nil
-        var addItem: AXUIElement? = nil
-        var parentCandidates: [(path: String, item: AXUIElement)] = []
+        var searchField: AXUIElement? = nil
+        var exactItem: FolderMenuRowTargetAX? = nil
+        var addItem: FolderMenuRowTargetAX? = nil
+        var parentCandidates: [(path: String, item: FolderMenuRowTargetAX)] = []
         var directOpenPanel: Bool = false
+    }
+
+    func collectPopupFolderContainers() -> [AXUIElement] {
+        var containers: [AXUIElement] = []
+        func appendUnique(_ el: AXUIElement) {
+            if !containers.contains(where: { CFEqual($0, el) }) {
+                containers.append(el)
+            }
+        }
+
+        // 1. 若 ConnectedFolderNSMenu 打开后自动聚焦了 TransparentSearchTextField，沿 AXParent 向上直达弹出容器（遇到 AXMenuBar 立即丢弃）
+        if let focusedObj = attr(axApp, "AXFocusedUIElement"), CFGetTypeID(focusedObj) == AXUIElementGetTypeID() {
+            var cur: AXUIElement? = (focusedObj as! AXUIElement)
+            var hitMenuBar = false
+            var candidatePopup: AXUIElement? = nil
+            for _ in 0..<14 {
+                guard let node = cur else { break }
+                if CFEqual(node, window) { break }
+                let (r, ident, err) = copyRoleAndId(node)
+                if err != .success || r == "AXApplication" { break }
+                if r == "AXMenuBar" || r == "AXMenuBarItem" {
+                    hitMenuBar = true
+                    break
+                }
+                if (r == "AXMenu" || r == "AXPopover") && !ident.hasPrefix("sidebar.conversation.") {
+                    candidatePopup = node
+                } else if r == "AXWindow" && !windowHasNativeGeminiUI(node) {
+                    let wt = str(node, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if ident != "open-panel" && !isSettingsWindowTitle(wt) && wt != "Open" && wt != "打开" && wt != "Choose" && wt != "选择" {
+                        if candidatePopup == nil { candidatePopup = node }
+                    }
+                }
+                cur = axParentElement(node)
+            }
+            if !hitMenuBar, let pop = candidatePopup {
+                appendUnique(pop)
+            }
+        }
+
+        // 2. 扫描 window 与 axApp 下的 AXMenu / AXPopover（严格排除 AXMenuBar / AXMenuBarItem 及其整棵子树）
+        for root in [window, axApp] {
+            for pop in collectNonMenuBarPopupMenusAX(in: root, maxDepth: 15, maxNodes: 1400, includePopovers: true) {
+                appendUnique(pop)
+            }
+        }
+
+        // 3. 扫描 axApp.AXWindows 中的弹出窗口（兼容 layer == 101 无边框弹出菜单窗口，严格排除聊天主窗/设置窗/NSOpenPanel）
+        if let appWins = attr(axApp, "AXWindows") as? [AXUIElement] {
+            for w in appWins where !CFEqual(w, window) {
+                let ident = str(w, "AXIdentifier")
+                let wt = str(w, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+                if ident == "open-panel" || isSettingsWindowTitle(wt) || wt == "Open" || wt == "打开" || wt == "Choose" || wt == "选择" {
+                    continue
+                }
+                if windowHasNativeGeminiUI(w) { continue }
+                appendUnique(w)
+            }
+        }
+        return containers
+    }
+
+    func inspectSingleFolderPopupContainer(_ container: AXUIElement) -> FolderMenuInspectResult? {
+        var searchFieldHit: AXUIElement? = nil
+        var exactHit: FolderMenuRowTargetAX? = nil
+        var addHit: FolderMenuRowTargetAX? = nil
+        var parents: [(path: String, item: FolderMenuRowTargetAX)] = []
+        var hasFolderSignal = false
+        var visited = 0
+        let maxDepth = 14
+        let maxNodes = 1200
+
+        func subtreeContainsScrollOrSearch(_ node: AXUIElement, _ depth: Int) -> Bool {
+            if depth > 3 { return false }
+            guard let kids = attr(node, "AXChildren") as? [AXUIElement] else { return false }
+            for k in kids.prefix(24) {
+                let (r, kidId, err) = copyRoleAndId(k)
+                if err != .success { continue }
+                if r == "AXScrollArea" { return true }
+                if r == "AXTextField" || r == "AXSearchField" {
+                    let (kt, kd) = copyTitleAndDesc(k)
+                    let kph = str(k, "AXPlaceholderValue")
+                    if isFolderMenuSearchFieldAX(role: r, ident: kidId, title: kt, desc: kd, placeholder: kph) {
+                        return true
+                    }
+                }
+                if depth < 3 && (r == "AXGroup" || r == "AXMenuItem" || r == "AXUnknown" || r == "AXLayoutArea") {
+                    if subtreeContainsScrollOrSearch(k, depth + 1) { return true }
+                }
+            }
+            return false
+        }
+
+        func inspectRowSubtree(_ rowEl: AXUIElement) -> (texts: [String], hasCheckmark: Bool, innerPressable: AXUIElement?) {
+            var texts: [String] = []
+            var hasCheck = false
+            var innerPress: AXUIElement? = nil
+            var subVisited = 0
+
+            func walkSub(_ sub: AXUIElement, _ sd: Int) {
+                if sd > 5 || subVisited >= 36 { return }
+                subVisited += 1
+                let (sr, sid, serr) = copyRoleAndId(sub)
+                if serr != .success { return }
+                if sd > 0 {
+                    if sr == "AXStaticText" {
+                        let txt = copyStaticText(sub).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !txt.isEmpty && !texts.contains(txt) {
+                            texts.append(txt)
+                        }
+                        return
+                    }
+                    if sr == "AXImage" {
+                        let (it, idesc) = copyTitleAndDesc(sub)
+                        let iblob = "\(sid) \(it) \(idesc)".lowercased()
+                        if iblob.contains("checkmark") || iblob.contains("checked") || iblob.contains("勾选") || iblob.contains("已选") {
+                            hasCheck = true
+                        }
+                        return
+                    }
+                    if sr == "AXCheckBox" || sr == "AXRadioButton" || sr == "AXButton" {
+                        if innerPress == nil && isElementEnabled(sub) {
+                            innerPress = sub
+                        }
+                        if sr == "AXCheckBox" || sr == "AXRadioButton" {
+                            if axBoolVal(sub, "AXValue") == true || str(sub, "AXValue") == "1" {
+                                hasCheck = true
+                            }
+                        }
+                        let (bt, bd) = copyTitleAndDesc(sub)
+                        let blbl = (bt.isEmpty ? bd : bt).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !blbl.isEmpty && !texts.contains(blbl) {
+                            texts.append(blbl)
+                        }
+                    } else if innerPress == nil && isElementEnabled(sub) && axSupportsPressAction(sub) {
+                        innerPress = sub
+                    }
+                }
+                guard let skids = attr(sub, "AXChildren") as? [AXUIElement] else { return }
+                for sk in skids.prefix(16) {
+                    if subVisited >= 36 { break }
+                    walkSub(sk, sd + 1)
+                }
+            }
+            walkSub(rowEl, 0)
+            return (texts, hasCheck, innerPress)
+        }
+
+        func hasMultipleTextBearingChildRows(_ groupEl: AXUIElement) -> Bool {
+            guard let kids = attr(groupEl, "AXChildren") as? [AXUIElement], kids.count >= 2 else { return false }
+            var textContainerCount = 0
+            for k in kids.prefix(40) {
+                let (kr, _, kerr) = copyRoleAndId(k)
+                if kerr != .success || kr == "AXStaticText" || kr == "AXImage" || kr == "AXScrollBar" {
+                    continue
+                }
+                let (kt, kd) = copyTitleAndDesc(k)
+                if !kt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !kd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || !collectDescendantStaticTextsAX(k, maxDepth: 3, maxNodes: 8).isEmpty {
+                    textContainerCount += 1
+                    if textContainerCount >= 2 { return true }
+                }
+            }
+            return false
+        }
+
+        func walkPopup(_ el: AXUIElement, _ depth: Int, parentRole: String) {
+            if depth > maxDepth || visited >= maxNodes { return }
+            visited += 1
+            let (role, ident, err) = copyRoleAndId(el)
+            if err != .success { return }
+            if depth > 0 && (role == "AXApplication" || role == "AXMenuBar" || role == "AXMenuBarItem" || ident.hasPrefix("sidebar.conversation.")) {
+                return
+            }
+            if role == "AXScrollBar" { return }
+
+            if role == "AXTextField" || role == "AXSearchField" {
+                let (t, d) = copyTitleAndDesc(el)
+                let ph = str(el, "AXPlaceholderValue")
+                if isFolderMenuSearchFieldAX(role: role, ident: ident, title: t, desc: d, placeholder: ph) {
+                    hasFolderSignal = true
+                    if searchFieldHit == nil { searchFieldHit = el }
+                }
+                return
+            }
+
+            // 容器节点（根节点、AXScrollArea、FlippedDocumentView 或包裹了滚动区/搜索框的外层 AXMenuItem）直接向下递归
+            let isDirectScrollDocView = (parentRole == "AXScrollArea")
+            if depth == 0 || role == "AXScrollArea" || role == "AXMenu" || role == "AXPopover" || role == "AXWindow" || isDirectScrollDocView {
+                guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
+                for k in kids.prefix(300) {
+                    if visited >= maxNodes { break }
+                    walkPopup(k, depth + 1, parentRole: role)
+                }
+                return
+            }
+
+            if subtreeContainsScrollOrSearch(el, 1) {
+                guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
+                for k in kids.prefix(300) {
+                    if visited >= maxNodes { break }
+                    walkPopup(k, depth + 1, parentRole: role)
+                }
+                return
+            }
+
+            let isStandardRowRole = (role == "AXMenuItem" || role == "AXButton" || role == "AXCheckBox" || role == "AXRadioButton")
+            let supportsPress = isStandardRowRole || axSupportsPressAction(el)
+            if !supportsPress && (role == "AXGroup" || role == "AXLayoutArea" || role == "AXUnknown" || role == "AXList" || role == "AXTable" || role == "AXOutline") {
+                if hasMultipleTextBearingChildRows(el) {
+                    guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
+                    for k in kids.prefix(300) {
+                        if visited >= maxNodes { break }
+                        walkPopup(k, depth + 1, parentRole: role)
+                    }
+                    return
+                }
+            }
+
+            let isCandidateRow = supportsPress || role == "AXGroup" || role == "AXRow" || role == "AXCell"
+            guard isCandidateRow else {
+                if nativeAXLeafRoles.contains(role) { return }
+                guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
+                for k in kids.prefix(120) {
+                    if visited >= maxNodes { break }
+                    walkPopup(k, depth + 1, parentRole: role)
+                }
+                return
+            }
+
+            let (t, d) = copyTitleAndDesc(el)
+            var rawVal = str(el, "AXValue")
+            if rawVal.isEmpty, let numVal = attr(el, "AXValue") as? NSNumber {
+                rawVal = numVal.stringValue
+            }
+            let markChar = str(el, "AXMenuItemMarkChar")
+            let selected = (axBoolVal(el, "AXSelected") == true)
+            let subInfo = inspectRowSubtree(el)
+
+            let cls = classifyFolderMenuRowAX(
+                role: role,
+                ident: ident,
+                title: t,
+                desc: d,
+                rawValue: rawVal,
+                childTexts: subInfo.texts,
+                markChar: markChar,
+                selected: selected,
+                hasCheckmarkChild: subInfo.hasCheckmark,
+                folderCanon: folderCanon,
+                folderBase: folderBase,
+                homeCanon: homeCanon,
+                authorizedFolders: authorizedFolders
+            )
+
+            let primaryTarget: AXUIElement
+            let fallbackTarget: AXUIElement?
+            if supportsPress {
+                primaryTarget = el
+                fallbackTarget = subInfo.innerPressable
+            } else if let inner = subInfo.innerPressable {
+                primaryTarget = inner
+                fallbackTarget = el
+            } else {
+                primaryTarget = el
+                fallbackTarget = nil
+            }
+            let rowTarget = FolderMenuRowTargetAX(
+                primaryEl: primaryTarget,
+                fallbackEl: fallbackTarget,
+                isChecked: cls.isChecked,
+                label: cls.displayLabel
+            )
+
+            switch cls.kind {
+            case .addNewFolder:
+                hasFolderSignal = true
+                if addHit == nil { addHit = rowTarget }
+            case .exactFolder:
+                hasFolderSignal = true
+                if exactHit == nil { exactHit = rowTarget }
+            case .parentFolder(let pPath):
+                hasFolderSignal = true
+                parents.append((pPath, rowTarget))
+            case .otherFolder:
+                hasFolderSignal = true
+            case .unknown:
+                if !supportsPress, let kids = attr(el, "AXChildren") as? [AXUIElement], !kids.isEmpty {
+                    for k in kids.prefix(40) {
+                        if visited >= maxNodes { break }
+                        walkPopup(k, depth + 1, parentRole: role)
+                    }
+                }
+            }
+        }
+
+        walkPopup(container, 0, parentRole: "")
+        guard hasFolderSignal else { return nil }
+        return FolderMenuInspectResult(
+            menu: container,
+            searchField: searchFieldHit,
+            exactItem: exactHit,
+            addItem: addHit,
+            parentCandidates: parents,
+            directOpenPanel: false
+        )
     }
 
     func inspectOpenFolderMenu() -> FolderMenuInspectResult? {
         if findOpenPanelAX(axApp: axApp, geminiPID: geminiPID, mainWindow: window) != nil {
             return FolderMenuInspectResult(directOpenPanel: true)
         }
-        let sameBaseAuthorizedCount = authorizedFolders.filter {
-            URL(fileURLWithPath: $0).lastPathComponent == folderBase
-        }.count
-
-        for root in [window, axApp] {
-            let menus = axFindAllMatching(root, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { _, role, ident in
-                role == "AXMenu" && !ident.hasPrefix("sidebar.conversation.")
-            })
-            for m in menus {
-                let items = axFindAllMatching(m, maxDepth: 8, maxNodes: 200, pred: { _, role, _ in role == "AXMenuItem" })
-                guard !items.isEmpty else { continue }
-                var hasFolderSignal = false
-                var exactHit: AXUIElement? = nil
-                var addHit: AXUIElement? = nil
-                var parents: [(path: String, item: AXUIElement)] = []
-
-                for it in items {
-                    let ident = str(it, "AXIdentifier")
-                    let rawVal = str(it, "AXValue")
-                    let val = canonicalizeMountPath(rawVal)
-                    let (t, d) = copyTitleAndDesc(it)
-                    let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
-
-                    if isAddFolderMenuItemAX(ident: ident, title: t, desc: d, value: rawVal) {
-                        hasFolderSignal = true
-                        if addHit == nil { addHit = it }
-                        continue
-                    }
-                    if !val.isEmpty {
-                        hasFolderSignal = true
-                        if val == folderCanon {
-                            exactHit = it
-                        } else if val != "/" && isMountPath(folderCanon, under: val) {
-                            parents.append((val, it))
-                        }
-                        continue
-                    }
-                    if lbl == folderCanon || (!folderBase.isEmpty && sameBaseAuthorizedCount <= 1 && (lbl == folderBase || lbl.hasSuffix("/\(folderBase)"))) {
-                        hasFolderSignal = true
-                        if exactHit == nil { exactHit = it }
-                    }
-                }
-                if hasFolderSignal {
-                    return FolderMenuInspectResult(
-                        menu: m,
-                        exactItem: exactHit,
-                        addItem: addHit,
-                        parentCandidates: parents,
-                        directOpenPanel: false
-                    )
-                }
+        for container in collectPopupFolderContainers() {
+            if let res = inspectSingleFolderPopupContainer(container) {
+                return res
             }
         }
         return nil
@@ -5258,7 +6219,7 @@ func attachSingleFolderAX(
         attempt = openFolderMenu(activateFirst: true)
     }
 
-    guard let inspected = attempt.inspected else {
+    guard var inspected = attempt.inspected else {
         cancelAllMenus(in: [window, axApp])
         if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.5) }
         return (false, "menu_not_found", "failed to open populated Folders AXMenu for '\(folderCanon)'")
@@ -5278,23 +6239,81 @@ func attachSingleFolderAX(
         return (opRes.ok, opRes.ok ? "ok" : "ax_failed", opRes.error)
     }
 
-    // 路径 B：最近 Folders 菜单中直接命中目标目录（零弹窗后台秒选）
-    if let exact = inspected.exactItem {
-        let pressErr = AXUIElementPerformAction(exact, "AXPress" as CFString)
-        if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.8) }
-        guard pressErr == .success else {
-            return (false, "ax_failed", "AXPress on folder menu item failed (\(pressErr.rawValue))")
+    // 路径 A2：ConnectedFolderNSMenu 列表较长首次可见行未命中 exactItem 时，利用内置 TransparentSearchTextField ('Search folders' / '搜索文件夹') 过滤秒选
+    if inspected.exactItem == nil, let sf = inspected.searchField, !folderBase.isEmpty {
+        _ = AXUIElementSetAttributeValue(sf, "AXFocused" as CFString, kCFBooleanTrue)
+        let sfErr = AXUIElementSetAttributeValue(sf, "AXValue" as CFString, folderBase as CFTypeRef)
+        usleep(100_000)
+        let sfReadBack = str(sf, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+        if (sfErr != .success || sfReadBack.isEmpty) && didElevateFocus && axBoolVal(sf, "AXFocused") == true {
+            postUnicodeTextCGEvent(folderBase, targetPID: geminiPID, useHID: true)
+            usleep(100_000)
         }
-        let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: folderBase)
-        return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
+        var filteredRes: FolderMenuInspectResult? = nil
+        _ = axWaitUntil(timeoutSec: 0.65, intervalMs: 40) {
+            if let cur = inspectOpenFolderMenu() {
+                filteredRes = cur
+                return cur.exactItem != nil
+            }
+            return false
+        }
+        if let fRes = filteredRes {
+            if fRes.exactItem != nil {
+                inspected = fRes
+            } else {
+                // 未搜索到目标目录：恢复搜索框以便正常点击底部 'Add new folder…'
+                if fRes.addItem != nil {
+                    inspected.addItem = fRes.addItem
+                } else {
+                    _ = AXUIElementSetAttributeValue(sf, "AXValue" as CFString, "" as CFTypeRef)
+                    usleep(80_000)
+                    if let restored = inspectOpenFolderMenu() {
+                        inspected = restored
+                    }
+                }
+            }
+        }
     }
 
-    // 路径 C：不在最近菜单中 → 点击「添加新文件夹 / performAction」由 Swift 原生完成 NSOpenPanel 挂载（彻底消除 need_open_panel）
+    // 路径 B：ConnectedFolderNSMenu / 最近菜单中直接命中目标目录（已勾选态免重按直接关菜单校验，未勾选 AXPress 秒选）
+    if let exact = inspected.exactItem {
+        if exact.isChecked {
+            cancelAllMenus(in: [window, axApp])
+            if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.6) }
+            usleep(100_000)
+            let stChecked = findFolderChipCountAX(in: window, expectedBasename: folderBase)
+            if !stChecked.hasFoldersZero && stChecked.matchesExpected {
+                return (true, "ok", nil)
+            }
+            // 若仅是悬停高亮而非真正勾选挂载，重开菜单执行真实点击
+            let reopen = openFolderMenu(activateFirst: didElevateFocus)
+            if let rInspected = reopen.inspected, let rExact = rInspected.exactItem {
+                let rErr = performFolderMenuRowPressAX(rExact)
+                if let rs = reopen.sem { _ = rs.wait(timeout: .now() + 0.8) }
+                cancelAllMenus(in: [window, axApp])
+                if rErr == .success || rErr == .cannotComplete {
+                    let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: folderBase)
+                    if allowRes.ok { return (true, "ok", nil) }
+                }
+            }
+        } else {
+            let pressErr = performFolderMenuRowPressAX(exact)
+            if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.8) }
+            cancelAllMenus(in: [window, axApp])
+            guard pressErr == .success || pressErr == .cannotComplete else {
+                return (false, "ax_failed", "AXPress on folder menu item '\(exact.label)' failed (\(pressErr.rawValue))")
+            }
+            let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: folderBase)
+            return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
+        }
+    }
+
+    // 路径 C：不在最近菜单中 → 点击「添加新文件夹 / Add new folder…」由 Swift 原生完成 NSOpenPanel 挂载
     let bestParentPath = inspected.parentCandidates.max(by: { $0.path.count < $1.path.count })?.path
     if let addItem = inspected.addItem {
-        let addErr = AXUIElementPerformAction(addItem, "AXPress" as CFString)
+        let addErr = performFolderMenuRowPressAX(addItem)
         if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.8) }
-        if addErr == .success {
+        if addErr == .success || addErr == .cannotComplete {
             let opRes = completeOpenPanelFolderSelectionAX(
                 app: app,
                 axApp: axApp,
@@ -5327,10 +6346,20 @@ func attachSingleFolderAX(
 
     // 路径 D：无添加项但菜单中存在覆盖目标路径的已授权父目录，直接点选最长前缀父目录
     if let bestParent = inspected.parentCandidates.max(by: { $0.path.count < $1.path.count }) {
-        let pErr = AXUIElementPerformAction(bestParent.item, "AXPress" as CFString)
+        let pBase = URL(fileURLWithPath: bestParent.path).lastPathComponent
+        if bestParent.item.isChecked {
+            cancelAllMenus(in: [window, axApp])
+            if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.6) }
+            usleep(100_000)
+            let stParent = findFolderChipCountAX(in: window, expectedBasename: pBase)
+            if !stParent.hasFoldersZero && stParent.matchesExpected {
+                return (true, "ok", nil)
+            }
+        }
+        let pErr = performFolderMenuRowPressAX(bestParent.item)
         if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.8) }
-        if pErr == .success {
-            let pBase = URL(fileURLWithPath: bestParent.path).lastPathComponent
+        cancelAllMenus(in: [window, axApp])
+        if pErr == .success || pErr == .cannotComplete {
             let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: pBase)
             return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
         }
@@ -5454,45 +6483,48 @@ func nativeDispatchTaskAX(
 
     let requiredFolders = computeRequiredMountFolders(dir: dir, extraDirs: extraDirs, needsHome: needsHome, homeDir: home)
 
-    // 清理上一会话继承到新对话的目录芯片（若继承芯片并非唯一目标目录，先移除再干净挂载，防串目录与找不到 Folders 按钮）
-    let existingRemoveBtns = findRemoveFolderButtonsAX(in: window)
-    var alreadyMountedAll = false
-    if !existingRemoveBtns.isEmpty {
+    // 若窗口已显示 'All files & folders' / '所有文件和文件夹' 全盘授权芯片，保留无需清理或重复打开 Folders 菜单
+    var alreadyMountedAll = hasAllFilesAndFoldersChipAX(in: window)
+    let existingRemoveBtns = alreadyMountedAll ? [] : findRemoveFolderButtonsAX(in: window)
+    if !alreadyMountedAll && !existingRemoveBtns.isEmpty {
         if requiredFolders.count == 1 {
             let soleBase = URL(fileURLWithPath: requiredFolders[0]).lastPathComponent
             let st = findFolderChipCountAX(in: window, expectedBasename: soleBase)
-            let hasMulti = axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, pred: { el, role, _ in
-                guard role == "AXButton" else { return false }
+            let hasMulti = existingRemoveBtns.count >= 2 || axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, pred: { el, role, ident in
+                guard role == "AXButton" && !ident.hasPrefix("sidebar.") else { return false }
                 let (t, d) = copyTitleAndDesc(el)
                 let lbl = t.isEmpty ? d : t
-                return lbl.contains("+") || lbl.hasSuffix(" folders") || lbl.hasSuffix(" 个文件夹")
+                return lbl.range(of: #"\+\d+\b"#, options: .regularExpression) != nil
+                    || lbl.hasSuffix(" folders")
+                    || lbl.hasSuffix(" 个文件夹")
+                    || lbl.hasSuffix(" 個資料夾")
             }) != nil
             if !st.hasFoldersZero && st.matchesExpected && !hasMulti {
                 alreadyMountedAll = true
             }
         }
         if !alreadyMountedAll {
-            for _ in 0..<4 {
+            for _ in 0..<8 {
                 let rmBtns = findRemoveFolderButtonsAX(in: window)
                 guard let rm = rmBtns.first else { break }
                 _ = AXUIElementPerformAction(rm, "AXPress" as CFString)
                 usleep(120_000)
-                if findFoldersButtonAX(in: window) != nil { break }
             }
         }
     }
 
     if !alreadyMountedAll {
-        guard let initialFolderBtn = findFoldersButtonAX(in: window) else {
+        if let initialFolderBtn = findFoldersButtonAX(in: window) {
+            if !isElementEnabled(initialFolderBtn) {
+                restoreParentIfNeeded()
+                return ["ok": false, "status": "quota_exhausted", "code": "quota_exhausted", "error": "Folders button disabled in Task mode"]
+            }
+        } else if findRemoveFolderButtonsAX(in: window).isEmpty && !hasAllFilesAndFoldersChipAX(in: window) {
             restoreParentIfNeeded()
             return ["ok": false, "status": "failed", "code": "ax_failed", "error": "Folders button not found in Task mode"]
         }
-        if !isElementEnabled(initialFolderBtn) {
-            restoreParentIfNeeded()
-            return ["ok": false, "status": "quota_exhausted", "code": "quota_exhausted", "error": "Folders button disabled in Task mode"]
-        }
 
-        // 3. 逐个挂载所需工作目录（Folders 菜单优先 -> Swift 原生 NSOpenPanel 闭环兜底）
+        // 3. 逐个挂载所需工作目录（ConnectedFolderNSMenu 菜单 & 搜索框优先 -> Swift 原生 NSOpenPanel 闭环兜底）
         let authorizedSet = Set(readAuthorizedConnectedFolders())
         for folder in requiredFolders {
             let mountRes = attachSingleFolderAX(
@@ -7262,6 +8294,79 @@ func runHealthAndMountSelfTest() -> Bool {
     check(computeDesktopRestoreStepsAX(geminiPrevState: "hidden", hasPrevNonGeminiApp: true, hasPrevFocus: false) == ["hide_gemini", "reactivate_prev_app"], "H39 隐藏原态桌面恢复步骤")
     check(computeDesktopRestoreStepsAX(geminiPrevState: "front", hasPrevNonGeminiApp: false, hasPrevFocus: false).isEmpty, "H40 前台原态无需额外恢复步骤")
     check(unwrapSeatbeltHome("/Users/lincoln/.gemini/users/user2") == "/Users/lincoln" && unwrapSeatbeltHome("/tmp/fake_home") == "/tmp/fake_home", "H41 Seatbelt 沙盒 HOME 解包还原真实用户主目录")
+
+    // 6. Gemini 1.156.8.1774+ ConnectedFolderNSMenu / ClosureMenuItemView / 搜索框 / 'Remove %@' / 'All files & folders' / NSOpenPanel 路径框自测
+    check(isAddFolderMenuItemAX(ident: "", title: "", desc: "", value: "", childTexts: ["Add new folder…"]), "H42 ClosureMenuItemView 空标题聚合子节点 'Add new folder…' 识别")
+    check(isAddFolderMenuItemAX(ident: "", title: "", desc: "", value: "", childTexts: ["添加新文件夹…"]) && isAddFolderMenuItemAX(ident: "", title: "", desc: "", value: "", childTexts: ["新增資料夾…"]), "H43 简繁体 ClosureMenuItemView 子节点添加文件夹识别")
+    check(!isAddFolderMenuItemAX(ident: "", title: "关联所有文件夹", desc: "", value: "") && !isAddFolderMenuItemAX(ident: "", title: "Connect all folders", desc: "", value: ""), "H44 排除 '关联所有文件夹' / 'Connect all folders' 避免误触全盘授权弹窗")
+    check(isFolderMenuSearchFieldAX(role: "AXTextField", ident: "", title: "", desc: "", placeholder: "Search folders") && isFolderMenuSearchFieldAX(role: "AXTextField", ident: "", title: "", desc: "", placeholder: "搜索文件夹") && isFolderMenuSearchFieldAX(role: "AXSearchField", ident: "", title: "", desc: "", placeholder: "搜尋資料夾"), "H45 ConnectedFolderNSMenu 搜索框 TransparentSearchTextField 多语言识别")
+    check(!isFolderMenuSearchFieldAX(role: "AXTextField", ident: settingsSearchFieldId, title: "", desc: "搜索设置", placeholder: "搜索"), "H46 设置窗口搜索框绝不误判为目录菜单搜索框")
+
+    let clsExactChild = classifyFolderMenuRowAX(
+        role: "AXGroup",
+        ident: "",
+        title: "",
+        desc: "",
+        rawValue: "",
+        childTexts: ["lincoln"],
+        folderCanon: "/Users/lincoln",
+        folderBase: "lincoln",
+        homeCanon: "/Users/lincoln",
+        authorizedFolders: ["/Users/lincoln"]
+    )
+    check(clsExactChild.kind == .exactFolder && !clsExactChild.isChecked && clsExactChild.displayLabel == "lincoln", "H47 ClosureMenuItemView 空标题聚合子节点 'lincoln' 精确命中")
+
+    let clsCheckedChild = classifyFolderMenuRowAX(
+        role: "AXCheckBox",
+        ident: "",
+        title: "",
+        desc: "",
+        rawValue: "1",
+        childTexts: ["✓", "lincoln"],
+        hasCheckmarkChild: true,
+        folderCanon: "/Users/lincoln",
+        folderBase: "lincoln",
+        homeCanon: "/Users/lincoln",
+        authorizedFolders: []
+    )
+    check(clsCheckedChild.kind == .exactFolder && clsCheckedChild.isChecked, "H48 ClosureMenuItemView 已勾选态 (✓ / AXValue=1) 精确识别")
+
+    let clsParentRow = classifyFolderMenuRowAX(
+        role: "AXGroup",
+        ident: "",
+        title: "",
+        desc: "",
+        rawValue: "",
+        childTexts: ["Develop", "/Users/lincoln/Develop"],
+        folderCanon: "/Users/lincoln/Develop/GitHub/gemini-allow",
+        folderBase: "gemini-allow",
+        homeCanon: "/Users/lincoln",
+        authorizedFolders: ["/Users/lincoln", "/Users/lincoln/Develop"]
+    )
+    check(clsParentRow.kind == .parentFolder("/Users/lincoln/Develop"), "H49 ClosureMenuItemView 子节点路径匹配最长已授权父目录")
+
+    let clsAddChild = classifyFolderMenuRowAX(
+        role: "AXGroup",
+        ident: "",
+        title: "",
+        desc: "",
+        rawValue: "",
+        childTexts: ["Add new folder…"],
+        folderCanon: "/Volumes/ORICO/repo",
+        folderBase: "repo",
+        homeCanon: "/Users/lincoln",
+        authorizedFolders: ["/Users/lincoln"]
+    )
+    check(clsAddChild.kind == .addNewFolder, "H50 ClosureMenuItemView 子节点聚合识别 addNewFolder")
+
+    check(isRemoveConnectedFolderButtonAX(title: "Remove lincoln") && extractRemovedConnectedFolderTargetAX(title: "Remove lincoln") == "lincoln", "H51 1.156.8+ 'Remove lincoln' 芯片移除按钮识别与目录名提取")
+    check(isRemoveConnectedFolderButtonAX(title: "", desc: "移除 lincoln") && isRemoveConnectedFolderButtonAX(title: "移除“gemini-allow”"), "H52 中文 '移除 <name>' 芯片移除按钮识别")
+    check(isRemoveConnectedFolderButtonAX(title: "", help: "Remove this selection") && isRemoveConnectedFolderButtonAX(title: "移除此选择"), "H53 旧版 'Remove this selection' / '移除此选择' 向下兼容")
+    check(!isRemoveConnectedFolderButtonAX(title: "Remove attachment") && !isRemoveConnectedFolderButtonAX(title: "移除附件") && !isRemoveConnectedFolderButtonAX(title: "Remove All") && !isRemoveConnectedFolderButtonAX(ident: "sidebar.conversation.c_1", title: "Remove lincoln"), "H54 严格排除 'Remove attachment' / '移除附件' / 'Remove All' 与侧边栏按钮")
+    check(isAllFilesAndFoldersChipLabelAX(label: "All files & folders") && isAllFilesAndFoldersChipLabelAX(label: "All files and folders") && isAllFilesAndFoldersChipLabelAX(label: "所有文件和文件夹") && isAllFilesAndFoldersChipLabelAX(label: "所有檔案和資料夾") && isAllFilesAndFoldersChipLabelAX(label: "Remove All files & folders"), "H55 全盘授权短标签 'All files & folders' / '所有文件和文件夹' 识别")
+    check(!isAllFilesAndFoldersChipLabelAX(label: "关联所有文件夹") && !isAllFilesAndFoldersChipLabelAX(label: "Allow access to all files and folders"), "H56 菜单动作与设置项不误判为已挂载全盘芯片")
+    check(isValidOpenPanelPathReadbackAX(readBack: "/Users/lincoln", targetFolder: "/Users/lincoln", homeDir: "/Users/lincoln") && isValidOpenPanelPathReadbackAX(readBack: "~/gemini-allow/", targetFolder: "/Users/lincoln/gemini-allow", homeDir: "/Users/lincoln"), "H57 NSOpenPanel PathTextField 合法路径读回校验通过")
+    check(!isValidOpenPanelPathReadbackAX(readBack: "AGENTS.md", targetFolder: "/Users/lincoln", homeDir: "/Users/lincoln") && !isValidOpenPanelPathReadbackAX(readBack: "README.md", targetFolder: "/Users/lincoln/gemini-allow", homeDir: "/Users/lincoln") && !isValidOpenPanelPathReadbackAX(readBack: "/Users/other", targetFolder: "/Users/lincoln", homeDir: "/Users/lincoln"), "H58 NSOpenPanel 严格拒绝文件列表行 'AGENTS.md' 与错误路径读回")
 
     if failures.isEmpty {
         print("selftest-health: \(checks) checks PASSED")

@@ -4914,6 +4914,69 @@ class NativeAXBackendTests(unittest.TestCase):
                 self.assertIsNone(st_c2["allow_cua_fallback"])
                 self.assertFalse(st_c2["effective_allow_cua_fallback"])
 
+    def test_cua_query_term_no_regex_backslash_and_win_rect_flat_geometry(self) -> None:
+        self.assertEqual(q._cua_query_term("lincoln.law"), "lincoln.law")
+        self.assertEqual(q._cua_query_term("pocket-platform|worktrees"), "pocket-platform worktrees")
+        cq = q._composer_query("lincoln.law", "threert-package")
+        self.assertIn("lincoln.law", cq)
+        self.assertNotIn(r"lincoln\.law", cq)
+        self.assertIn("threert-package", cq)
+
+        flat_rect = q._win_rect_dict({"window_id": 107949, "x": 220, "y": 140, "width": 760, "height": 520})
+        self.assertEqual(flat_rect, {"x": 220.0, "y": 140.0, "width": 760.0, "height": 520.0})
+        nested_rect = q._win_rect_dict({"window_id": 107950, "bounds": {"x": 10, "y": 20, "width": 500, "height": 680}})
+        self.assertEqual(nested_rect, {"x": 10.0, "y": 20.0, "width": 500.0, "height": 680.0})
+        self.assertEqual(q._win_rect_dict({"window_id": 9}), {})
+
+    def test_attach_folder_matches_axvalue_and_defers_focus_restore_with_focus_state(self) -> None:
+        calls: list[tuple[str, dict]] = []
+        target_dir = "/Volumes/ORICO/Development/Github/pocket/worktrees/threert-package"
+        attached = {"done": False}
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 20.0):
+            calls.append((tool, dict(payload)))
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 100, "pid": 42, "layer": 0, "x": 0, "y": 0, "width": 1200, "height": 900}]}, ""
+            if tool == "get_window_state":
+                q_str = str(payload.get("query") or "")
+                if "AXMenu|AXMenuItem" in q_str:
+                    # Ensure dotted/hyphenated basename was NOT regex-escaped with backslashes
+                    self.assertNotIn("\\", q_str)
+                    return True, {
+                        "snapshot_id": "s_menu",
+                        "elements": [
+                            {"role": "AXMenuItem", "label": "Recent worktree", "value": target_dir, "element_token": "s_menu:1"},
+                            {"role": "AXMenuItem", "label": "Add new folder…", "identifier": "performAction", "element_token": "s_menu:2"},
+                        ],
+                    }, ""
+                if attached["done"]:
+                    return True, {
+                        "snapshot_id": "s_after",
+                        "elements": [
+                            {"role": "AXButton", "label": "threert-package", "element_token": "s_after:1", "enabled": True},
+                        ],
+                    }, ""
+                return True, {
+                    "snapshot_id": "s_comp",
+                    "elements": [
+                        {"role": "AXButton", "label": "Folders", "element_token": "s_comp:1", "enabled": True},
+                    ],
+                }, ""
+            if tool == "click":
+                if payload.get("element_token") == "s_menu:1":
+                    attached["done"] = True
+                return True, {"ok": True}, ""
+            return True, {"ok": True}, ""
+
+        focus_state = {"prev_front_pid": 999, "brought_front": True}
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q.time, "sleep", return_value=None):
+            ok, reason = q._attach_one_folder_cua(42, 100, target_dir, "sess-1", focus_state=focus_state)
+        self.assertTrue(ok, reason)
+        # Should have clicked recent AXMenuItem via AXValue match without opening NSOpenPanel or restoring prev_front_pid mid-loop
+        self.assertTrue(any(t == "click" and p.get("element_token") == "s_menu:1" for t, p in calls))
+        self.assertFalse(any(t == "bring_to_front" and p.get("pid") == 999 for t, p in calls))
+
 
 class PermissionButtonDualCompatTests(unittest.TestCase):
     """Tests for Gemini 1.156.8.1774+ and legacy permission/folder allow & deny button recognition."""
@@ -5044,6 +5107,430 @@ class PermissionButtonDualCompatTests(unittest.TestCase):
         ]
         for nt in non_targets:
             self.assertFalse(q._is_allow_permission_button_el(nt), f"must not misclick: {nt!r}")
+
+
+class ConnectedFolderMenu1156Tests(unittest.TestCase):
+    """Regression coverage for Gemini.app 1.156.8.1774 ConnectedFolderNSMenu, 'Remove %@', 'All files & folders', NSOpenPanel 'AGENTS.md' guard, and fallback diagnostics."""
+
+    def test_remove_connected_folder_chip_variants_and_exclusions(self) -> None:
+        home_dir = str(Path.home())
+        home_name = Path(home_dir).name
+        sub_dir = str(Path(home_dir) / "gemini-allow")
+
+        valid_removes = [
+            ({"role": "AXButton", "label": f"Remove {home_name}", "element_token": "r1"}, home_name),
+            ({"role": "AXButton", "label": f"移除 {home_name}", "element_token": "r2"}, home_name),
+            ({"role": "AXButton", "label": f"移除“{home_name}”", "element_token": "r3"}, home_name),
+            ({"role": "AXButton", "label": f"移除「{home_name}」", "element_token": "r4"}, home_name),
+            ({"role": "AXButton", "label": "Remove this selection", "element_token": "r5"}, "*"),
+            ({"role": "AXButton", "label": "移除此选择", "element_token": "r6"}, "*"),
+            ({"role": "AXButton", "label": "移除", "help": "移除此选择", "element_token": "r7"}, "*"),
+        ]
+        for el, expected_tgt in valid_removes:
+            self.assertTrue(q._is_remove_connected_folder_button(el), f"should detect remove button: {el!r}")
+            self.assertEqual(q._extract_removed_connected_folder_target(el), expected_tgt)
+
+        excluded_removes = [
+            {"role": "AXButton", "label": "Remove attachment", "element_token": "x1"},
+            {"role": "AXButton", "label": "移除附件", "element_token": "x2"},
+            {"role": "AXButton", "label": "Remove All", "element_token": "x3"},
+            {"role": "AXButton", "label": "Remove all folders", "element_token": "x4"},
+            {"role": "AXButton", "label": "Remove connected folder?", "element_token": "x5"},
+            {"role": "AXButton", "label": "移除关联的文件夹？", "element_token": "x6"},
+            {"role": "AXButton", "label": "Remove skill", "element_token": "x7"},
+            {"role": "AXButton", "identifier": "sidebar.conversation.c_1", "label": f"Remove {home_name}", "element_token": "x8"},
+            {"role": "AXButton", "identifier": "userMessage.1", "label": f"Remove {home_name}", "element_token": "x9"},
+        ]
+        for ex in excluded_removes:
+            self.assertFalse(q._is_remove_connected_folder_button(ex), f"must exclude non-folder remove button: {ex!r}")
+
+        # Composer with only 1.156.8 'Remove <home_name>' + chip trigger button:
+        els_1156 = [
+            {"role": "AXButton", "label": "Attach", "element_token": "t_att"},
+            {"role": "AXButton", "label": f"Remove {home_name}", "element_token": "t_rm"},
+            {"role": "AXButton", "label": "", "children": [{"role": "AXStaticText", "label": home_name}], "element_token": "t_chip"},
+            {"role": "AXButton", "label": "Choose model", "element_token": "t_mod"},
+        ]
+        self.assertTrue(q._folder_chip_attached(els_1156, home_dir))
+        self.assertTrue(q._folder_chip_attached(els_1156, sub_dir))
+        self.assertEqual(q._attached_folder_chip_count(els_1156), 1)
+        btn, is_exact = q._find_folder_menu_button(els_1156)
+        self.assertIsNotNone(btn)
+        assert btn is not None
+        self.assertEqual(btn["element_token"], "t_chip")
+        self.assertFalse(is_exact)
+
+    def test_all_files_and_folders_chip_short_circuit_and_stale_chip_cleanup(self) -> None:
+        for all_lbl in ("All files & folders", "All files and folders", "所有文件和文件夹", "所有檔案和資料夾"):
+            chip_el = {"role": "AXButton", "label": all_lbl, "element_token": "tok_all"}
+            self.assertTrue(q._is_all_files_and_folders_chip_el(chip_el), all_lbl)
+            self.assertTrue(q._folder_chip_attached([chip_el], "/Volumes/ExternalSSD/AnyRepo"))
+            self.assertEqual(q._attached_folder_chip_count([chip_el]), 1)
+
+            with mock.patch.object(q, "_read_elements", return_value=(True, [chip_el], "")), \
+                 mock.patch.object(q, "cua_call", side_effect=AssertionError("cua_call must not open Folders menu when All files & folders is attached")):
+                ok, reason = q._attach_one_folder_cua(123, 1, "/Volumes/ExternalSSD/AnyRepo", "s-all")
+            self.assertTrue(ok, reason)
+
+        # Verify cua_direct_executor removes stale 'Remove old-repo' single chip, but NEVER removes 'All files & folders'
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            prompt_path = base / "p.txt"
+            prompt_path.write_text("do work", encoding="utf-8")
+            job = {
+                "id": "q_stale_1156",
+                "title": "[进行中][Demo]清理旧1156芯片",
+                "dir": str(base),
+                "needs_home": False,
+                "extra_dirs": [],
+                "prompt": "do work",
+            }
+            clicked: list[str] = []
+            state = {"removed_stale": False, "sent": False}
+
+            def fake_cua(tool: str, payload: dict, timeout_s: float = 10.0):
+                if tool == "click":
+                    tok = str(payload.get("element_token") or "")
+                    clicked.append(tok)
+                    if tok == "tok_rm_stale":
+                        state["removed_stale"] = True
+                    elif tok == "tok_send":
+                        state["sent"] = True
+                return True, {}, ""
+
+            def fake_read(pid, wid, session, **kwargs):
+                qry = str(kwargs.get("query") or "")
+                if qry == "sidebar.conversation.":
+                    rows = [{"role": "AXButton", "identifier": "sidebar.conversation.c_mgmt", "label": "[管理] 总控"}]
+                    if state["sent"]:
+                        rows.append({"role": "AXButton", "identifier": "sidebar.conversation.c_new1156", "label": "do work", "selected": True, "element_token": "tok_new"})
+                    return True, rows, ""
+                comp_els = [
+                    {"role": "AXButton", "label": "New chat", "element_token": "tok_new_chat"},
+                    {"role": "AXButton", "identifier": "chat-input-mode-assign", "label": "Task", "value": "Switch to chat (⌘.)", "element_token": "tok_task"},
+                    {"role": "AXTextArea", "identifier": "chat_input_text_field", "element_token": "tok_ta"},
+                    {"role": "AXButton", "identifier": "send_button", "label": "Submit", "enabled": True, "element_token": "tok_send"},
+                ]
+                if not state["removed_stale"]:
+                    comp_els.extend([
+                        {"role": "AXButton", "label": "Attach", "element_token": "tok_att"},
+                        {"role": "AXButton", "label": "old-unrelated-repo", "element_token": "tok_old_chip"},
+                        {"role": "AXButton", "label": "Remove old-unrelated-repo", "element_token": "tok_rm_stale"},
+                    ])
+                else:
+                    comp_els.append({"role": "AXButton", "label": "Folders", "enabled": True, "element_token": "tok_folders"})
+                return True, comp_els, ""
+
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(base / "state")}), \
+                 mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+                 mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+                 mock.patch.object(q, "_attach_one_folder_cua", return_value=(True, "")), \
+                 mock.patch.object(q, "cmd_inject_prompt", return_value=(0, {"ok": True, "send_element_token": "tok_send"})), \
+                 mock.patch.object(q, "_perform_sidebar_row_rename_cua", return_value=(True, "", {})), \
+                 mock.patch.object(q.time, "sleep"):
+                q.ensure_dirs(q.queue_root())
+                rc, out = q.cua_direct_executor(job, prompt_path, q.Options(), {"pid": 123, "window_id": 1, "cua_session": "s-stale"})
+
+            self.assertEqual(rc, 0, out)
+            self.assertIn("tok_rm_stale", clicked)
+
+    def test_connected_folder_nsmenu_closure_row_child_text_aggregation_and_menubar_exclusion(self) -> None:
+        home_dir = str(Path.home())
+        home_name = Path(home_dir).name
+        state = {"attached": False, "clicks": [], "escapes": 0}
+
+        def fake_cua(tool: str, payload: dict, timeout_s: float = 10.0):
+            if tool == "click":
+                tok = str(payload.get("element_token") or "")
+                state["clicks"].append(tok)
+                if tok == "tok_closure_home":
+                    state["attached"] = True
+            elif tool == "press_key" and payload.get("key") == "escape":
+                state["escapes"] += 1
+            elif tool == "list_windows":
+                return True, {"windows": [{"window_id": 210, "pid": 123, "layer": 101, "is_on_screen": True, "bounds": {"width": 340, "height": 420}}]}, ""
+            return True, {}, ""
+
+        def fake_read(pid, wid, session, **kwargs):
+            if wid == 210:
+                return True, [
+                    # Poison AXMenuBarItem carrying home_name -> MUST be ignored!
+                    {"role": "AXMenuBarItem", "label": home_name, "element_token": "tok_poison_menubar"},
+                    # '关联所有文件夹' -> MUST NOT be mistaken for Add new folder!
+                    {"role": "AXGroup", "label": "", "children": [{"role": "AXStaticText", "label": "关联所有文件夹"}], "element_token": "tok_connect_all"},
+                    # Real ClosureMenuItemView with empty label and child AXStaticTexts
+                    {
+                        "role": "AXGroup",
+                        "label": "",
+                        "children": [{"role": "AXStaticText", "label": home_name}],
+                        "element_token": "tok_closure_home",
+                    },
+                    {
+                        "role": "AXGroup",
+                        "label": "",
+                        "children": [{"role": "AXStaticText", "label": "添加新文件夹…"}],
+                        "element_token": "tok_closure_add",
+                    },
+                ], ""
+            if kwargs.get("query") == q.ALLOW_SHEET_QUERY:
+                return True, [], ""
+            comp = [{"role": "AXButton", "label": "Folders", "enabled": True, "element_token": "tok_folders"}]
+            if state["attached"]:
+                comp = [
+                    {"role": "AXButton", "label": f"Remove {home_name}", "element_token": "tok_rm_home"},
+                    {"role": "AXButton", "label": home_name, "enabled": True, "element_token": "tok_chip_home"},
+                ]
+            return True, comp, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q.time, "sleep"):
+            ok, reason = q._attach_one_folder_cua(123, 1, home_dir, "s-closure-1156")
+
+        self.assertTrue(ok, reason)
+        self.assertNotIn("tok_poison_menubar", state["clicks"])
+        self.assertNotIn("tok_connect_all", state["clicks"])
+        self.assertNotIn("tok_closure_add", state["clicks"])
+        self.assertIn("tok_closure_home", state["clicks"])
+
+        # Pre-checked ClosureMenuItemView (child '✓' + home_name) closes menu immediately without clicking row
+        checked_clicks: list[str] = []
+
+        def fake_cua_checked(tool: str, payload: dict, timeout_s: float = 10.0):
+            if tool == "click":
+                checked_clicks.append(str(payload.get("element_token") or ""))
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 211, "pid": 123, "layer": 101, "is_on_screen": True, "bounds": {"width": 340, "height": 420}}]}, ""
+            return True, {}, ""
+
+        def fake_read_checked(pid, wid, session, **kwargs):
+            if wid == 211:
+                return True, [
+                    {
+                        "role": "AXGroup",
+                        "label": "",
+                        "value": "1",
+                        "children": [{"role": "AXStaticText", "label": "✓"}, {"role": "AXStaticText", "label": home_name}],
+                        "element_token": "tok_closure_checked",
+                    }
+                ], ""
+            return True, [{"role": "AXButton", "label": "2 folders", "enabled": True, "element_token": "tok_folders_2"}], ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_checked), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_checked), \
+             mock.patch.object(q.time, "sleep"):
+            ok_chk, reason_chk = q._attach_one_folder_cua(123, 1, home_dir, "s-closure-checked")
+        self.assertTrue(ok_chk, reason_chk)
+        self.assertEqual(checked_clicks, ["tok_folders_2"])
+
+    def test_connected_folder_nsmenu_search_filter_and_nsopenpanel_agents_md_guard(self) -> None:
+        # Subcase A: Long folder menu -> TransparentSearchTextField ('Search folders') filters off-screen target row
+        deep_dir = "/Volumes/WorkSSD/my-deep-repo"
+        st_a = {"filter_query": "", "attached": False, "clicks": []}
+
+        def fake_cua_a(tool: str, payload: dict, timeout_s: float = 10.0):
+            if tool == "set_value" and payload.get("element_token") == "tok_menu_search":
+                st_a["filter_query"] = str(payload.get("value") or "")
+            elif tool == "click":
+                tok = str(payload.get("element_token") or "")
+                st_a["clicks"].append(tok)
+                if tok == "tok_filtered_deep":
+                    st_a["attached"] = True
+            elif tool == "list_windows":
+                return True, {"windows": [{"window_id": 220, "pid": 123, "layer": 101, "is_on_screen": True, "bounds": {"width": 340, "height": 460}}]}, ""
+            return True, {}, ""
+
+        def fake_read_a(pid, wid, session, **kwargs):
+            if wid == 220:
+                els = [
+                    {"role": "AXTextField", "placeholder": "Search folders", "value": st_a["filter_query"], "element_token": "tok_menu_search"},
+                ]
+                if st_a["filter_query"] == "my-deep-repo":
+                    els.append({
+                        "role": "AXButton",
+                        "label": "",
+                        "children": [{"role": "AXStaticText", "label": "my-deep-repo"}],
+                        "element_token": "tok_filtered_deep",
+                    })
+                else:
+                    els.extend([
+                        {"role": "AXButton", "label": "other-repo-1", "element_token": "tok_other_1"},
+                        {"role": "AXButton", "label": "Add new folder…", "element_token": "tok_add"},
+                    ])
+                return True, els, ""
+            if kwargs.get("query") == q.ALLOW_SHEET_QUERY:
+                return True, [], ""
+            comp = [{"role": "AXButton", "label": "Folders", "enabled": True, "element_token": "tok_folders"}]
+            if st_a["attached"]:
+                comp = [{"role": "AXButton", "label": "Remove my-deep-repo", "element_token": "tok_rm_deep"}]
+            return True, comp, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_a), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_a), \
+             mock.patch.object(q.time, "sleep"):
+            ok_a, reason_a = q._attach_one_folder_cua(123, 1, deep_dir, "s-search-hit")
+
+        self.assertTrue(ok_a, reason_a)
+        self.assertEqual(st_a["filter_query"], "my-deep-repo")
+        self.assertIn("tok_filtered_deep", st_a["clicks"])
+        self.assertNotIn("tok_add", st_a["clicks"])
+
+        # Subcase B: Brand-new folder absent after search -> clears search -> Add new folder… -> NSOpenPanel
+        # rejects 'AGENTS.md' file-list cell, writes PathTextField, and clicks 1.156.8 'Select Folder' button!
+        new_dir = "/Volumes/WorkSSD/brand-new-dir"
+        st_b = {
+            "search_writes": [],
+            "open_panel": False,
+            "goto_open": False,
+            "typed_path": "",
+            "attached": False,
+        }
+
+        def fake_cua_b(tool: str, payload: dict, timeout_s: float = 10.0):
+            if tool == "set_value":
+                tok = str(payload.get("element_token") or "")
+                val = str(payload.get("value") or "")
+                if tok == "tok_menu_search_zh":
+                    st_b["search_writes"].append(val)
+                elif tok == "tok_real_path_tf":
+                    st_b["typed_path"] = val
+            elif tool == "click":
+                tok = str(payload.get("element_token") or "")
+                if tok == "tok_add_zh":
+                    st_b["open_panel"] = True
+                elif tok == "tok_select_folder_btn" and st_b["typed_path"] == new_dir:
+                    st_b["open_panel"] = False
+                    st_b["attached"] = True
+            elif tool == "hotkey" and payload.get("keys") == ["cmd", "shift", "g"]:
+                st_b["goto_open"] = True
+            elif tool == "press_key" and payload.get("key") == "return" and st_b["goto_open"]:
+                st_b["goto_open"] = False
+            elif tool == "list_windows":
+                wins = [{"window_id": 1, "pid": 123, "layer": 0, "title": "Gemini", "is_on_screen": True}]
+                if st_b["open_panel"]:
+                    wins.append({"window_id": 901, "pid": 123, "layer": 0, "title": "Open", "identifier": "open-panel", "is_on_screen": True})
+                else:
+                    wins.append({"window_id": 221, "pid": 123, "layer": 101, "is_on_screen": True, "bounds": {"width": 340, "height": 460}})
+                return True, {"windows": wins}, ""
+            return True, {}, ""
+
+        def fake_read_b(pid, wid, session, **kwargs):
+            if wid == 221:
+                cur_q = st_b["search_writes"][-1] if st_b["search_writes"] else ""
+                els = [{"role": "AXTextField", "placeholder": "搜索文件夹", "value": cur_q, "element_token": "tok_menu_search_zh"}]
+                if not cur_q:
+                    els.append({
+                        "role": "AXGroup",
+                        "label": "",
+                        "children": [{"role": "AXStaticText", "label": "添加新文件夹…"}],
+                        "element_token": "tok_add_zh",
+                    })
+                return True, els, ""
+            if wid == 901:
+                # Finder file list has focused 'AGENTS.md' AXTextField + initially disabled 'Select Folder' button
+                els = [
+                    {"role": "AXTextField", "value": "AGENTS.md", "focused": True, "element_token": "tok_poison_agents_md"},
+                    {
+                        "role": "AXButton",
+                        "label": "Select Folder",
+                        "enabled": bool(st_b["typed_path"] == new_dir and not st_b["goto_open"]),
+                        "element_token": "tok_select_folder_btn",
+                    },
+                ]
+                if st_b["goto_open"]:
+                    els.append({
+                        "role": "AXTextField",
+                        "identifier": "PathTextField",
+                        "value": st_b["typed_path"],
+                        "focused": True,
+                        "element_token": "tok_real_path_tf",
+                    })
+                return True, els, ""
+            if kwargs.get("query") == q.ALLOW_SHEET_QUERY:
+                return True, [], ""
+            comp = [{"role": "AXButton", "label": "Folders", "enabled": True, "element_token": "tok_folders"}]
+            if st_b["attached"]:
+                comp = [{"role": "AXButton", "label": "Remove brand-new-dir", "element_token": "tok_rm_new"}]
+            return True, comp, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_b), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_b), \
+             mock.patch.object(q.time, "sleep"):
+            ok_b, reason_b = q._attach_one_folder_cua(123, 1, new_dir, "s-search-miss-openpanel")
+
+        self.assertTrue(ok_b, reason_b)
+        self.assertEqual(st_b["search_writes"], ["brand-new-dir", ""])
+        self.assertEqual(st_b["typed_path"], new_dir)
+
+    def test_fallback_logs_include_code_and_detail_across_dispatch_rename_delete(self) -> None:
+        self.assertEqual(
+            q._format_native_ax_fallback_diag({"code": "ax_failed", "error": "folder_menu_timeout: /Users/lincoln"}),
+            "code=ax_failed detail='folder_menu_timeout: /Users/lincoln'",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            state_dir = base / "state"
+            log_file = base / "queue.log"
+            repo = base / "repo"
+            repo.mkdir(parents=True)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_DISPATCH_QUEUE_LOG": str(log_file),
+                    "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+                    "GEMINI_QUEUE_ALLOW_CUA_FALLBACK": "1",
+                },
+                clear=False,
+            ):
+                root = q.queue_root()
+                q.ensure_dirs(root)
+
+                # 1) dispatch-fallback
+                rc_a, res_a = q.cmd_add(add_args(dir=str(repo), title="[进行中][Demo]回退日志详情", prompt="hi"))
+                self.assertEqual(rc_a, 0)
+                d_job = q.read_json(q.job_file(root, "pending", res_a["id"]))
+                assert d_job is not None
+
+                # 2) rename-fallback
+                rc_r, res_r = q.cmd_rename(rename_args(conversation_id="c_fb_1", title="[已完成][Demo]回退日志详情"))
+                self.assertEqual(rc_r, 0)
+                r_job = q.read_json(q.job_file(root, "pending", res_r["id"]))
+                assert r_job is not None
+
+                # 3) delete-fallback
+                rc_dl, res_dl = q.cmd_delete(q.build_parser().parse_args(["delete", "--conversation-id", "c_fb_1"]))
+                self.assertEqual(rc_dl, 0)
+                dl_job = q.read_json(q.job_file(root, "pending", res_dl["id"]))
+                assert dl_job is not None
+
+                def fake_allow_fail(args, timeout_s=25.0):
+                    if "--ax-dispatch" in args:
+                        return 1, {"ok": False, "code": "ax_failed", "error": "dispatch_folder_menu_empty"}, ""
+                    if "--ax-rename" in args:
+                        return 1, {"ok": False, "code": "ax_failed", "error": "rename_sheet_timeout"}, ""
+                    if "--ax-delete" in args or "--list-sidebar" in args:
+                        return 1, {"ok": False, "code": "ax_failed", "error": "delete_sidebar_unreachable"}, ""
+                    return 1, {"ok": False, "code": "ax_failed", "error": "unknown"}, ""
+
+                with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+                     mock.patch.object(q, "resolve_cua_bin", return_value="/usr/local/bin/cua-driver"), \
+                     mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow_fail), \
+                     mock.patch.object(q, "cua_direct_executor", return_value=(0, json.dumps({"status": "dispatched", "conversation_id": "c_fb_1", "title": d_job["title"]}))), \
+                     mock.patch.object(q, "cua_rename_executor", return_value=(0, json.dumps({"status": "renamed", "conversation_id": "c_fb_1", "title": r_job["title"]}))), \
+                     mock.patch.object(q, "cua_delete_executor", return_value=(0, json.dumps({"status": "deleted", "deleted_count": 1}))), \
+                     mock.patch.object(q, "register_in_tracker", return_value=None):
+                    q.run_job(root, d_job, q.Options(use_guard=False, use_agent_display=False, backend="auto"))
+                    q.run_rename_job(root, r_job, q.Options(use_guard=False, backend="auto"))
+                    q.run_delete_job(root, dl_job, q.Options(use_guard=False, backend="auto"))
+
+                logs = log_file.read_text(encoding="utf-8")
+                self.assertIn("dispatch-fallback", logs)
+                self.assertIn("code=ax_failed detail='dispatch_folder_menu_empty'", logs)
+                self.assertIn("rename-fallback", logs)
+                self.assertIn("code=ax_failed detail='rename_sheet_timeout'", logs)
+                self.assertIn("delete-fallback", logs)
+                self.assertIn("code=ax_failed detail='delete_sidebar_unreachable'", logs)
 
 
 if __name__ == "__main__":
