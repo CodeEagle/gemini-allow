@@ -1,18 +1,19 @@
 ---
 name: gemini-task-dispatch
 description: >-
-  Dispatch tasks, attach local folders or worktrees, monitor progress read-only,
-  and rename or close conversations in macOS Gemini.app (com.google.GeminiMacOS)
-  using cua-driver v0.73.7+ pure-background Computer Use MCP. Works when
-  initiated directly from Gemini Desktop (Gemini.app self-dispatch via
-  client:execute_mcp) as well as from agy, enforcing the canonical
+  Dispatch tasks, attach local folders or worktrees (including native NSOpenPanel
+  mounting), monitor progress read-only, and rename or close conversations in
+  macOS Gemini.app (com.google.GeminiMacOS) via the native Swift AXUIElement
+  engine (`gemini-allow` + `gemini-dispatch-queue`, `--backend auto` 100%
+  closed-loop with zero `cua-driver` runtime dependency). Works when initiated
+  directly from Gemini Desktop as well as from agy, enforcing the canonical
   [状态][项目]<内容> conversation title format with zero focus stealing, zero
   cursor movement, and zero clipboard pollution.
 ---
 
 # Gemini Task Dispatch
 
-Operate `Gemini.app` (`com.google.GeminiMacOS`) via `cua-driver` v0.73.7+ Computer Use MCP in pure background mode - whether initiated **directly inside Gemini Desktop (`Gemini.app` driving itself to open a `New chat`)** or from `agy` - to dispatch tasks, attach local folders/worktrees, patrol progress read-only, and enforce `[状态][项目]<内容>` titles without moving the hardware cursor, stealing focus, or touching the system clipboard.
+Operate `Gemini.app` (`com.google.GeminiMacOS`) via the native Swift `AXUIElement` + `CGEvent` engine (`~/.local/bin/gemini-allow` driven by `gemini-dispatch-queue`, `--backend auto` 100% pure `native-ax` closed loop; explicit `--backend cua` retained only for legacy compatibility) - whether initiated **directly inside Gemini Desktop (`Gemini.app` enqueueing via `gemini-dispatch-queue`)** or from `agy` - to dispatch tasks, attach local folders/worktrees (recent `Folders` menu + native `NSOpenPanel`), patrol progress read-only, capture native `screencapture` failure bundles, and enforce `[状态][项目]<内容>` titles without touching the system clipboard.
 
 ## 1. Conversation Title Specification: `[状态][项目]<内容>` & `[管理]`
 

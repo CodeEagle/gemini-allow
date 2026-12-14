@@ -239,7 +239,13 @@ class UUIDSymbolicator:
                 if u and u not in index:
                     index[u] = (cand, arch or "arm64")
 
-        stale_keys = [k for k in list(cache_entries.keys()) if not Path(k).exists()]
+        def _safe_exists(raw_path: str) -> bool:
+            try:
+                return Path(raw_path).exists()
+            except OSError:
+                return True
+
+        stale_keys = [k for k in list(cache_entries.keys()) if not _safe_exists(k)]
         for k in stale_keys:
             cache_entries.pop(k, None)
             cache_dirty = True

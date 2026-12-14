@@ -57,10 +57,22 @@ EXIT_UNAVAILABLE = 30
 EXIT_REJECTED = 2
 
 
+def _real_user_home() -> Path:
+    raw = str(Path.home())
+    marker = "/.gemini/users/"
+    if marker in raw:
+        prefix = raw.split(marker, 1)[0]
+        if prefix:
+            return Path(prefix)
+    return Path.home()
+
+
 def get_paths() -> dict[str, Path]:
     """Resolve ledger, lock, and optional fixture paths from environment or defaults."""
-    home = Path.home()
-    state_dir = Path(os.environ.get("GEMINI_DISPATCH_STATE_DIR") or (home / ".gemini" / "state")).expanduser()
+    real_home = _real_user_home()
+    local_state = real_home / ".local" / "state" / "gemini-dispatch"
+    default_state = local_state if local_state.exists() else (real_home / ".gemini" / "state")
+    state_dir = Path(os.environ.get("GEMINI_DISPATCH_STATE_DIR") or default_state).expanduser()
     return {
         "state_dir": state_dir,
         "ledger_file": state_dir / "gemini-dispatched-tasks.json",
@@ -407,9 +419,11 @@ def run_cua_call(tool: str, payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _resolve_gemini_allow_bin() -> str | None:
+    real_home = _real_user_home()
     candidates = [
         os.environ.get("GEMINI_ALLOW_BIN") or "",
         shutil.which("gemini-allow") or "",
+        str(real_home / ".local" / "bin" / "gemini-allow"),
         str(Path.home() / ".local" / "bin" / "gemini-allow"),
     ]
     for cand in candidates:
@@ -425,6 +439,9 @@ def probe_sidebar_native_ax() -> dict[str, Any] | None:
     bin_path = _resolve_gemini_allow_bin()
     if not bin_path:
         return None
+    env = os.environ.copy()
+    if "/.gemini/users/" in env.get("HOME", ""):
+        env["HOME"] = str(_real_user_home())
     try:
         proc = subprocess.run(
             [bin_path, "--list-sidebar"],
@@ -432,41 +449,53 @@ def probe_sidebar_native_ax() -> dict[str, Any] | None:
             capture_output=True,
             check=False,
             timeout=6,
+            env=env,
         )
-    except Exception:
+    except Exception as exc:
+        if os.environ.get("GEMINI_TRACKER_ALLOW_CUA_FALLBACK") == "1":
+            return None
+        return {"ok": False, "state": "ax_unavailable", "reason": f"gemini-allow --list-sidebar failed: {exc}", "rows": {}}
+
+    raw_out = (proc.stdout or "").strip()
+    data: dict[str, Any] | None = None
+    if raw_out:
+        with contextlib.suppress(ValueError):
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict):
+                data = parsed
+
+    if isinstance(data, dict) and data.get("ok") and isinstance(data.get("rows"), list):
+        rows: dict[str, dict[str, Any]] = {}
+        for item in data["rows"]:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("conversation_id") or "").strip()
+            if not cid:
+                continue
+            raw_label = str(item.get("raw_label") or item.get("title") or "").strip()
+            title, ui_state, title_status = parse_sidebar_label(raw_label)
+            rows[cid] = {
+                "conversation_id": cid,
+                "raw_label": raw_label,
+                "title": title,
+                "ui_state": ui_state,
+                "title_status": title_status,
+            }
+        return {"ok": True, "state": "ok", "pid": data.get("pid"), "window_id": None, "rows": rows}
+
+    code = str((data or {}).get("code") or "").strip()
+    err_detail = str((data or {}).get("error") or (proc.stderr or "").strip() or code or f"rc={proc.returncode}")
+    if code in ("gemini_not_running", "no_chat_window"):
+        return {"ok": False, "state": "gemini_not_running", "reason": code, "rows": {}}
+    if code == "accessibility_not_trusted":
+        return {"ok": False, "state": "ax_unavailable", "reason": code, "rows": {}}
+    if os.environ.get("GEMINI_TRACKER_ALLOW_CUA_FALLBACK") == "1":
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    try:
-        data = json.loads(proc.stdout.strip())
-    except ValueError:
-        return None
-    if not isinstance(data, dict) or not data.get("ok"):
-        return None
-    raw_rows = data.get("rows")
-    if not isinstance(raw_rows, list):
-        return None
-    rows: dict[str, dict[str, Any]] = {}
-    for item in raw_rows:
-        if not isinstance(item, dict):
-            continue
-        cid = str(item.get("conversation_id") or "").strip()
-        if not cid:
-            continue
-        raw_label = str(item.get("raw_label") or item.get("title") or "").strip()
-        title, ui_state, title_status = parse_sidebar_label(raw_label)
-        rows[cid] = {
-            "conversation_id": cid,
-            "raw_label": raw_label,
-            "title": title,
-            "ui_state": ui_state,
-            "title_status": title_status,
-        }
-    return {"ok": True, "state": "ok", "pid": data.get("pid"), "window_id": None, "rows": rows}
+    return {"ok": False, "state": "ax_error", "reason": err_detail, "rows": {}}
 
 
 def probe_sidebar(fixture_path: str | None = None) -> dict[str, Any]:
-    """Read Gemini.app sidebar rows in read-only mode (native AX first, cua-driver fallback)."""
+    """Read Gemini.app sidebar rows in read-only mode (native AX closed-loop; cua-driver only on explicit opt-in)."""
     resolved_fixture = fixture_path or os.environ.get("GEMINI_PATROL_FIXTURE")
     if resolved_fixture:
         raw = json.loads(Path(resolved_fixture).read_text(encoding="utf-8"))
@@ -489,7 +518,17 @@ def probe_sidebar(fixture_path: str | None = None) -> dict[str, Any]:
     if native is not None:
         return native
 
-    cua_bin = os.environ.get("CUA_DRIVER_BIN") or shutil.which("cua-driver") or str(Path.home() / ".local" / "bin" / "cua-driver")
+    allow_cua = os.environ.get("GEMINI_TRACKER_FORCE_CUA") == "1" or os.environ.get("GEMINI_TRACKER_ALLOW_CUA_FALLBACK") == "1"
+    if not allow_cua:
+        return {"ok": False, "state": "ax_unavailable", "reason": "gemini-allow --list-sidebar unavailable", "rows": {}}
+
+    real_home = _real_user_home()
+    cua_bin = (
+        os.environ.get("CUA_DRIVER_BIN")
+        or shutil.which("cua-driver")
+        or str(real_home / ".local" / "bin" / "cua-driver")
+        or str(Path.home() / ".local" / "bin" / "cua-driver")
+    )
     if not (cua_bin and os.access(cua_bin, os.X_OK)):
         return {"ok": False, "state": "ax_unavailable", "reason": "gemini-allow --list-sidebar unavailable and cua-driver not installed", "rows": {}}
 
