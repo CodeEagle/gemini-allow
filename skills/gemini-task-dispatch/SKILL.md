@@ -256,6 +256,46 @@ GEMINI_DISPATCH_STATE_DIR=/Users/lincoln/.local/state/gemini-dispatch \
 - **Pause / Brake Valve & Wave Cap**: `touch <relay_root>/PAUSE` (global), `touch <relay_root>/<track>/PAUSE` (single track), or `--max-wave <N>` gracefully archives the finishing wave without enqueuing the next wave (`"paused": true`).
 - **Non-Blocking Soft Rename/Delete Dependency**: `relay` auto-fills `conversation_id` from `gemini-task-tracker` when closing the wave so client-translated titles still rename cleanly, and any `rename`/`delete` dependency that enters `failed` is treated as non-blocking so downstream waves never deadlock. Full guide, `base_contract.md` skeleton, and copy-paste `[管理]` setup/pause/resume prompts live in `docs/RELAY.md`.
 
+### Workflow F: Model-Routed Dispatch & `Neon 执行 ⇄ Carbon Review` Auto-Rework Closed Loop
+
+`gemini-allow --ax-dispatch` and `gemini-dispatch-queue` natively drive Gemini.app 1.156.8+'s `ModelSelectorView` (`tab_stop_model_selector` -> `ModelSelectorPopoverContent` Standard List View & Periodic Table View, zero clicks if the requested model is already active, and explicit `quota_exhausted` reporting when a target model hits usage limit and `IGNORE_QUOTA` is off):
+
+1. **One-Click Enqueue (`Neon` Execution + `Carbon` Automated Code Review)**:
+   ```bash
+   PROMPT_B64="$(python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode()).decode())' <<'EOF'
+   <完整自包含开发需求与验收测试标准>
+   EOF
+   )"
+   GEMINI_DISPATCH_STATE_DIR=/Users/lincoln/.local/state/gemini-dispatch \
+   ~/.local/bin/gemini-dispatch-queue add \
+     --title "[进行中][BitDance]核心着色器与阴影管线重构" \
+     --dir "/abs/path/to/worktree" \
+     --branch "feat/shader-pipeline" \
+     --model neon \
+     --review-model carbon \
+     --max-review-rounds 3 \
+     --keep-review-history 1 \
+     --prompt-b64 "$PROMPT_B64"
+   ```
+   - Supported `--model` / `--review-model` values: `neon`, `carbon`, `hydrogen`, `auto` (case-insensitive, also accepts `自动`). `--model` is also supported on `relay` and single non-reviewed `add` tasks.
+   - Optional global defaults in `<state_dir>/queue-config.json`:
+     `gemini-dispatch-queue config --default-model neon --default-review-model carbon` (clear via `--clear-default-model` / `--clear-default-review-model`).
+
+2. **Zero-Pollution State Machine (`<state_dir>/review-chains/<chain_id>.json`)**:
+   - **Round Execution (`Neon`)**: `cmd_add` records baseline `git rev-parse HEAD` and appends **【自动送审协议（Review Handoff Protocol）】** to Neon's prompt. Once Neon finishes coding, passes tests, and commits cleanly (`git status --porcelain` empty), Neon runs:
+     ```bash
+     ~/.local/bin/gemini-dispatch-queue review \
+       --chain-id "<chain_id>" \
+       --phase submit \
+       --current-match-title "[进行中][BitDance]核心着色器与阴影管线重构" \
+       --summary "<本轮改动与实跑测试摘要>"
+     ```
+     This atomically verifies a clean worktree, archives Neon's session to `[已完成][BitDance]... (R1提交送审)`, releases the tracker directory lock immediately, prunes older completed chain windows beyond `--keep-review-history`, and enqueues `[进行中][Review][BitDance]... (R1)` with `--model carbon`.
+   - **Independent Code Review (`Carbon`)**: Carbon automatically receives the full original requirement spec, commit diff range (`base_commit..HEAD` and incremental round diff), and strict live-test review checklist, then executes one of two terminal commands:
+     - **Approve (`--phase approve`)**: Archives Carbon's session to `[已完成][Review][BitDance]... (R<round>通过)`, closes tracker, prunes older completed sessions, and marks the chain `approved`.
+     - **Changes Requested (`--phase rework`)**: Persists concrete file/line issues to `<state_dir>/review-chains/<chain_id>-R<round>-feedback.md` (never polluting the business git repo!), archives Carbon's session to `[已完成][Review][BitDance]... (R<round>打回)`, and automatically dispatches `[进行中][Fix-R<round+1>][BitDance]...` (`--model neon`) carrying original requirements + Carbon's itemized feedback + instructions to re-submit via `--phase submit`. If `round >= max_review_rounds`, the circuit breaker renames the session to `[阻塞][Review][BitDance]... (达到最大打回轮次R<round>)` and preserves the scene for human review.
+   - **Read-Only Chain Inspection & MCP Support**: Inspect chains via `gemini-dispatch-queue review --list` or `gemini-dispatch-queue review --chain-id <chain_id> --phase status` (exposed in `gemini_dispatch_mcp.py` via `dispatch` / `review_task`).
+
 ## 4. Safety Guardrails
 
 1. **Seatbelt Path Requirement for Gemini Desktop**: Physical scripts and state files must reside under `~/.local/share/gemini-task-dispatch/` and `~/.local/state/gemini-dispatch/` (with symlinks at `~/.gemini/...`), because Gemini Desktop's Seatbelt blocks `~/.gemini/**`.

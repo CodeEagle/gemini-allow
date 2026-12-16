@@ -32,7 +32,8 @@ macOS 后台守护进程与 SwiftBar 插件，用于自动确认与批准 Google
 - 🔐 **Seatbelt 沙盒 Git 远程同步工作流 (`sandbox-git-workflow`)**：针对 Gemini Desktop macOS Seatbelt 沙盒拦截 `~/.gitconfig`、`osxkeychain (-50)` 与 `~/.ssh/config` 的限制，沉淀 `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1` 全局配置隔离与 `ssh.github.com:443` 按组织显式密钥路由规范，确保沙盒内 `fetch` / `pull` / `merge` / `rebase` / `commit` / `push` 可靠执行。
 - 📂 **静默多账号授权目录解析与入队预检**：通过读取 `account_config`（protobuf field 4）与 `com.google.GeminiMacOS.plist` Security-Scoped Bookmarks，零 UI 探测当前活跃账号已挂载目录（`gemini-allow --authorized-folders` / `--resolve-mount <dir>`），并在 `gemini-dispatch-queue add` 阶段提前预警或按需拦截未授权目录（`--require-authorized`）。
 - 🛡️ **备份上限卡片自动放行 & 性能退化自愈重启**：自动识别「无法完成备份 / Backup can’t be completed」阻断卡片并点击「继续」（`AUTO_DISMISS_BACKUP_LIMIT=1`）；新增 `AppHealthMonitor` 监控窗口扫描中位数延迟与连续 AX 超时，空闲且异常变慢时礼让队列后后台静默重启恢复（`AUTO_RESTART_ON_SLOW=1`）；支持原生 `AXVerticalScrollBar` 精确侧边栏滚动（`--sidebar-scroll`）。
-- 🔌 **零依赖 Stdio MCP 服务与一键多宿主接入**：内置纯标准库 `gemini_dispatch_mcp.py`（Python 3.9+，提供 `dispatch` / `status` / `patrol` / `rename` / `delete` / `resolve_mount`），配合 `scripts/setup-agent.sh` 一键接入 Antigravity、Codex、Claude Code 与 Cursor，以及 `scripts/doctor.sh` 全链路体检与 macOS CI 校验。
+- 🧪 **原生 AX 模型选择器切换 &「Neon 执行 ⇄ Carbon 自动 Code Review」打回闭环**：原生适配 Gemini 1.156.8+ `ModelSelectorView`（标准列表视图 `ServerModelRow` + 元素周期表视图 + 用量限额精准检出，已命中目标模型时零点击直通，右侧控件扫描跳过左侧长 `AXOutline` 杜绝 30~50+ 会话节点预算截断）；支持 `--model neon --review-model carbon` 一键开启「Neon 开发自测送审 → Carbon 独立实跑审查 → 不通过自动携带逐条反馈打回给 Neon 修复（超最大轮次自动转 `[阻塞][Review]` 熔断）→ 通过自动归档收口」，审查元数据与打回意见全程落盘于 `<state_dir>/review-chains/`，零污染业务 Git 工作区。
+- 🔌 **零依赖 Stdio MCP 服务与一键多宿主接入**：内置纯标准库 `gemini_dispatch_mcp.py`（Python 3.9+，提供 `dispatch` / `review_task` / `status` / `patrol` / `rename` / `delete` / `resolve_mount`），配合 `scripts/setup-agent.sh` 一键接入 Antigravity、Codex、Claude Code 与 Cursor，以及 `scripts/doctor.sh` 全链路体检与 macOS CI 校验。
 - ⚙️ **外部配置解耦**：匹配规则、会话重试间隔、心跳频率与远程重连策略均保存在 `~/.gemini-allow.conf`，热修改免重编译。
 
 ---
@@ -211,6 +212,40 @@ HEARTBEAT_TICKS=25
 ## 开源协议
 
 本项目基于 [MIT 协议](LICENSE) 开源。
+
+## 指定模型派发与「Neon 执行 ⇄ Carbon Review」自动打回闭环
+
+支持在派发或接力时显式指定执行模型（`--model {neon,carbon,hydrogen,auto}`，兼容中文 `自动`），并可一键开启 **Neon 执行 → Carbon 自动 Code Review → 不通过自动打回给 Neon 重修** 全自动闭环（状态与反馈文件全部保存在 `~/.local/state/gemini-dispatch/review-chains/`，绝不污染业务 Git 仓库）：
+
+```bash
+# 1) 一键派发：Neon 负责编码与自测，完成后自动唤起 Carbon 进行独立 Code Review（最多打回 3 轮，侧边栏仅保留最近 1 条归档记录）
+PROMPT_B64="$(python3 -c 'import base64,sys; print(base64.b64encode(sys.stdin.read().encode()).decode())' <<'EOF'
+请完成目标模块重构、补充单元测试并确保全部通过。
+EOF
+)"
+~/.local/bin/gemini-dispatch-queue add \
+  --title "[进行中][MyProj]核心状态机重构" \
+  --dir "/abs/path/to/MyProj" \
+  --branch "feat/state-machine" \
+  --model neon \
+  --review-model carbon \
+  --max-review-rounds 3 \
+  --keep-review-history 1 \
+  --prompt-b64 "$PROMPT_B64"
+
+# 2) 可选配置全局默认执行模型 / 默认审查模型（写入 queue-config.json，热生效）
+~/.local/bin/gemini-dispatch-queue config --default-model neon --default-review-model carbon
+~/.local/bin/gemini-dispatch-queue config --clear-default-review-model
+
+# 3) 查看所有审查链或单条审查链进度（执行端与审查端会自动调用 --phase submit / rework / approve 完成交接）
+~/.local/bin/gemini-dispatch-queue review --list
+~/.local/bin/gemini-dispatch-queue review --chain-id "<chain_id>" --phase status
+```
+
+- **闭环状态流转**：
+  1. **送审（`--phase submit`）**：`Neon` 完成编码与本地 `git commit`（校验工作区干净）后调用 `submit`，自动归档为 `[已完成][项目]<标题> (R1提交送审)` 释放目录锁，并自动派发 `[进行中][Review][项目]<标题> (R1)`（`--model carbon`）。
+  2. **打回重修（`--phase rework`）**：若 `Carbon` 实跑测试或代码审查发现问题，将具体文件行号与修复要求写入 `<state_dir>/review-chains/<chain_id>-R1-feedback.md`，自动归档当前审查窗为 `[已完成][Review][项目]<标题> (R1打回)` 并派发 `[进行中][Fix-R2][项目]<标题>`（`--model neon`）；若达到 `--max-review-rounds` 仍未通过，自动重命名为 `[阻塞][Review][项目]<标题> (达到最大打回轮次R<N>)` 熔断保留现场。
+  3. **验收通过（`--phase approve`）**：`Carbon` 审查全绿通过后自动归档为 `[已完成][Review][项目]<标题> (R<N>通过)` 并清理更早轮次已完成旧会话。
 
 ## 单轮零历史原子接力（`gemini-dispatch-queue relay`）
 

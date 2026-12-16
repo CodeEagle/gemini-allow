@@ -168,6 +168,28 @@ DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_EXEC_TIMEOUT_SEC = 900
 DEFAULT_BACKEND = os.environ.get("GEMINI_QUEUE_BACKEND", "auto")
 DEFAULT_AGY_MODEL = os.environ.get("GEMINI_QUEUE_AGY_MODEL", "gemini-4-carbon-low")
+VALID_GEMINI_MODELS = ("neon", "carbon", "hydrogen", "auto")
+GEMINI_MODEL_ALIASES: dict[str, str] = {
+    "neon": "neon",
+    "carbon": "carbon",
+    "hydrogen": "hydrogen",
+    "auto": "auto",
+    "自动": "auto",
+    "自動": "auto",
+    "auto mode": "auto",
+    "自动模式": "auto",
+    "自動模式": "auto",
+}
+DEFAULT_MAX_REVIEW_ROUNDS = 3
+DEFAULT_KEEP_REVIEW_HISTORY = 1
+REVIEW_CHAIN_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+PROJECT_TITLE_PARSE_RE = re.compile(
+    r"^\[(?:进行中|待开始|已完成|已完结|阻塞|已废弃)\](?:\[(?:Review|Relay|Fix-R\d+)\])?\[([^\]]+)\](.+)$"
+)
+MODEL_QUOTA_HINT_RE = re.compile(
+    r"(usage limit reached|limit reached|已达到用量限额|已达到上限|已達到用量限額|已達到上限|用量已达上限)",
+    re.IGNORECASE,
+)
 DEDUPE_DONE_WINDOW_SEC = 24 * 3600
 LAUNCHD_LABEL = "local.gemini-dispatch-queue"
 DEFAULT_DELETE_PRIORITY = -100
@@ -251,6 +273,38 @@ def failures_dir_path() -> Path:
 
 def queue_config_path() -> Path:
     return _diag_base_dir() / QUEUE_CONFIG_FILENAME
+
+
+def review_chains_dir_path() -> Path:
+    return _diag_base_dir() / "review-chains"
+
+
+def review_chain_file_path(chain_id: str) -> Path:
+    cid = str(chain_id or "").strip()
+    if not cid or not REVIEW_CHAIN_ID_RE.match(cid):
+        raise ValueError(f"invalid review chain_id: {chain_id!r}")
+    return review_chains_dir_path() / f"{cid}.json"
+
+
+def review_feedback_file_path(chain_id: str, round_num: int) -> Path:
+    cid = str(chain_id or "").strip()
+    if not cid or not REVIEW_CHAIN_ID_RE.match(cid):
+        raise ValueError(f"invalid review chain_id: {chain_id!r}")
+    return review_chains_dir_path() / f"{cid}-R{int(round_num)}-feedback.md"
+
+
+def normalize_gemini_model(raw: Optional[str]) -> str:
+    if raw is None:
+        return ""
+    cleaned = str(raw).strip().strip("\"'“”‘’").strip().lower()
+    if not cleaned:
+        return ""
+    canonical = GEMINI_MODEL_ALIASES.get(cleaned)
+    if canonical is None:
+        raise ValueError(
+            f"invalid Gemini model {raw!r}; expected one of: {', '.join(VALID_GEMINI_MODELS)} (or '自动')"
+        )
+    return canonical
 
 
 def ensure_dirs(root: Path) -> None:
@@ -497,7 +551,47 @@ def load_runtime_config() -> dict[str, Any]:
             out.pop("backend", None)
     if "allow_cua_fallback" in out and not isinstance(out.get("allow_cua_fallback"), bool):
         out.pop("allow_cua_fallback", None)
+    for mkey in ("default_model", "default_review_model"):
+        if mkey in out:
+            try:
+                norm_m = normalize_gemini_model(str(out.get(mkey) or ""))
+            except ValueError:
+                norm_m = ""
+            if norm_m:
+                out[mkey] = norm_m
+            else:
+                out.pop(mkey, None)
     return out
+
+
+def resolve_effective_task_model(
+    explicit_model: Optional[str] = None,
+    *,
+    ignore_runtime_config: bool = False,
+) -> tuple[str, str]:
+    norm_exp = normalize_gemini_model(explicit_model)
+    if norm_exp:
+        return norm_exp, "cli"
+    if not ignore_runtime_config:
+        cfg_m = str(load_runtime_config().get("default_model") or "").strip()
+        if cfg_m in VALID_GEMINI_MODELS:
+            return cfg_m, "queue_config"
+    return "", "default"
+
+
+def resolve_effective_review_model(
+    explicit_review_model: Optional[str] = None,
+    *,
+    ignore_runtime_config: bool = False,
+) -> tuple[str, str]:
+    norm_exp = normalize_gemini_model(explicit_review_model)
+    if norm_exp:
+        return norm_exp, "cli"
+    if not ignore_runtime_config:
+        cfg_rm = str(load_runtime_config().get("default_review_model") or "").strip()
+        if cfg_rm in VALID_GEMINI_MODELS:
+            return cfg_rm, "queue_config"
+    return "", "default"
 
 
 def resolve_effective_ignore_quota(*, ignore_runtime_config: bool = False) -> tuple[bool, str]:
@@ -2915,6 +3009,243 @@ def _infer_and_validate_job_dirs(
     return None, merged_extra, inferred
 
 
+def _parse_project_and_base_title(title: str) -> tuple[str, str]:
+    t = str(title or "").strip()
+    m = PROJECT_TITLE_PARSE_RE.match(t)
+    if m:
+        proj = m.group(1).strip()
+        rest = re.sub(r"\s*\(R\d+(?:提交送审|通过|打回)?\)\s*$", "", m.group(2).strip()).strip()
+        return proj, (rest or m.group(2).strip())
+    m2 = re.match(r"^\[[^\]]+\]\[([^\]]+)\](.+)$", t)
+    if m2:
+        return m2.group(1).strip(), m2.group(2).strip()
+    return "通用", t
+
+
+def _git_isolated_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    return env
+
+
+def _git_head_commit(directory: str) -> str:
+    if not directory or not Path(directory).is_dir():
+        return ""
+    try:
+        res = subprocess.run(
+            ["git", "-C", directory, "rev-parse", "HEAD"],
+            env=_git_isolated_env(),
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if res.returncode == 0:
+            return (res.stdout or "").strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _check_git_worktree_clean(directory: str) -> tuple[bool, str, list[str]]:
+    try:
+        git_res = subprocess.run(
+            ["git", "-C", directory, "status", "--porcelain"],
+            env=_git_isolated_env(),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"dirty_worktree_refused: git status error: {exc}", []
+    if git_res.returncode != 0:
+        err_tail = (git_res.stderr or git_res.stdout or "").strip()[:200]
+        return False, f"dirty_worktree_refused: git status exited {git_res.returncode}: {err_tail}", []
+    if git_res.stdout.strip():
+        dirty_lines = [ln.rstrip() for ln in git_res.stdout.strip().splitlines() if ln.strip()]
+        preview = " | ".join(dirty_lines[:8])
+        return False, f"dirty_worktree_refused: {preview}", dirty_lines
+    return True, "", []
+
+
+def _queue_cli_invocation_str() -> str:
+    return f'python3 "{Path(__file__).resolve()}"'
+
+
+def _append_exec_review_protocol(
+    *,
+    original_prompt: str,
+    chain_id: str,
+    round_num: int,
+    max_review_rounds: int,
+    exec_model: str,
+    review_model: str,
+    active_title: str,
+    directory: str,
+    project: str,
+    base_title: str,
+    rework_feedback: str = "",
+    rework_feedback_file: str = "",
+) -> str:
+    state_dir_str = str(_diag_base_dir())
+    cli_cmd = _queue_cli_invocation_str()
+    exec_label = (exec_model or "default").upper()
+    rev_label = review_model.upper()
+    archived_preview = f"[已完成][{project}]{base_title} (R{round_num}提交送审)"
+    review_preview = f"[进行中][Review][{project}]{base_title} (R{round_num})"
+
+    parts: list[str] = []
+    if round_num > 1 and rework_feedback:
+        parts.append(
+            f"# 【第 R{round_num}/{max_review_rounds} 轮修复任务（{rev_label} Code Review 打回重修）】\n\n"
+            f"上一轮（R{round_num - 1}）由 `{rev_label}` 执行的严格代码审查未通过。"
+            f"请结合下方【原始任务需求规格】与【{rev_label} 打回修改意见】逐条完成修复、补充回归测试并实跑全绿后再次提交复审。\n"
+        )
+        parts.append(f"## 一、原始任务完整需求规格\n\n{original_prompt.strip()}\n")
+        fb_ref = f"（反馈归档：`{rework_feedback_file}`）" if rework_feedback_file else ""
+        parts.append(f"## 二、{rev_label} 第 R{round_num - 1} 轮打回修改意见{fb_ref}\n\n{rework_feedback.strip()}\n")
+    else:
+        parts.append(original_prompt.strip())
+
+    protocol = f"""
+
+================================================================
+【自动送审协议（Review Handoff Protocol — Round R{round_num}/{max_review_rounds}）】
+================================================================
+本任务已启用「{exec_label} 执行 ⇄ {rev_label} 自动 Code Review」闭环（Chain ID: `{chain_id}`，目标目录: `{directory}`）。
+当你完成全部代码开发、补充单测并本地实跑验证 100% 通过后，请严格按以下步骤交接送审：
+
+1. **保持工作区干净并完成本地 Git Commit**：
+   - 将所有有效业务代码与测试修改在 `{directory}` 目标分支上执行 `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "{directory}" commit ...`。
+   - 严禁在业务仓库内遗留任何临时文件或未提交改动（确保 `git -C "{directory}" status --porcelain` 输出为空）。
+   - 不要提前手动改名当前会话，也不要在未过审前执行最终破坏性发布操作（原任务收尾动作将在 `{rev_label}` 验收通过时收口）。
+
+2. **执行单条原子送审命令（自动释放目录锁并唤起 `{rev_label}` Code Review）**：
+   ```bash
+   GEMINI_DISPATCH_STATE_DIR="{state_dir_str}" \\
+   {cli_cmd} review \\
+     --chain-id "{chain_id}" \\
+     --phase submit \\
+     --current-match-title "{active_title}" \\
+     --summary "<一句话概括本轮改动文件、核心逻辑与实跑测试结果>"
+   ```
+   （该命令会自动将当前会话归档为 `{archived_preview}`、释放目录锁，并自动派发 `{review_preview}` 交由 `{rev_label}` 严格审查。）
+"""
+    return "\n\n".join(parts) + protocol
+
+
+def _build_carbon_review_prompt(chain: dict[str, Any], round_num: int, submit_summary: str, submitted_commit: str) -> str:
+    chain_id = str(chain["chain_id"])
+    max_rounds = int(chain.get("max_review_rounds") or DEFAULT_MAX_REVIEW_ROUNDS)
+    exec_label = str(chain.get("exec_model") or "default").upper()
+    rev_label = str(chain.get("review_model") or "carbon").upper()
+    project = str(chain.get("project") or "通用")
+    base_title = str(chain.get("base_title") or "")
+    directory = str(chain.get("dir") or "")
+    branch = str(chain.get("branch") or "")
+    base_commit = str(chain.get("base_commit") or "")
+    last_rev_commit = str(chain.get("last_reviewed_commit") or "")
+    review_title = f"[进行中][Review][{project}]{base_title} (R{round_num})"
+    state_dir_str = str(_diag_base_dir())
+    cli_cmd = _queue_cli_invocation_str()
+    fb_path = str(review_feedback_file_path(chain_id, round_num))
+
+    history_lines: list[str] = []
+    for r_item in chain.get("rounds") or []:
+        if not isinstance(r_item, dict):
+            continue
+        rn = int(r_item.get("round") or 0)
+        if rn <= 0 or rn >= round_num:
+            continue
+        history_lines.append(
+            f"- **R{rn}**: 提交摘要={r_item.get('submit_summary') or '-'} | "
+            f"Commit={r_item.get('submitted_commit') or '-'} | "
+            f"结论={r_item.get('verdict') or '-'} | "
+            f"审查备注={r_item.get('review_summary') or '-'}"
+        )
+    history_block = "\n".join(history_lines) if history_lines else "- 当前为首轮送审（R1）。"
+
+    if base_commit and submitted_commit and base_commit != submitted_commit:
+        diff_cmds = (
+            f'GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "{directory}" log --stat {base_commit}..{submitted_commit}\n'
+            f'GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "{directory}" diff {base_commit}..{submitted_commit}'
+        )
+        if last_rev_commit and last_rev_commit not in (base_commit, submitted_commit):
+            diff_cmds += (
+                f'\n# 本轮增量修复 diff (R{round_num}):\n'
+                f'GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "{directory}" diff {last_rev_commit}..{submitted_commit}'
+            )
+    else:
+        diff_cmds = (
+            f'GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "{directory}" log -n 5 --stat\n'
+            f'GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "{directory}" show --stat HEAD'
+        )
+
+    return f"""# 【{rev_label} 独立代码审查（Code Review — Round R{round_num}/{max_rounds}）】
+
+你是 `{rev_label}` 独立审查员，正在验收 `{exec_label}` 提交的第 **R{round_num}/{max_rounds}** 轮代码改动（Chain ID: `{chain_id}`，目标目录: `{directory}`{f"，分支: `{branch}`" if branch else ""}）。
+
+## 一、原始任务完整需求规格（验收唯一准绳）
+
+{str(chain.get("original_prompt") or "").strip()}
+
+## 二、历史轮次与本轮送审摘要 & Git Diff 审查范围
+
+### 历史轮次记录
+{history_block}
+
+### 本轮（R{round_num}）`{exec_label}` 送审摘要
+- **送审摘要**：{submit_summary or "（未提供文字摘要，请直接核查 Git 提交与源码）"}
+- **基准 Commit**：`{base_commit or "N/A"}`
+- **本轮送审 HEAD**：`{submitted_commit or "HEAD"}`
+
+请首先在 `{directory}` 执行以下只读 Git 审查命令核对完整改动：
+```bash
+{diff_cmds}
+```
+
+## 三、强制严格审查清单（严禁走过场或仅看摘要放行）
+
+1. **功能完整性**：逐项对照【原始任务完整需求规格】，检查是否有遗漏需求、半成品逻辑、硬编码假数据或未接线分支。
+2. **边界条件与并发/状态安全**：核查异常路径、空输入、跨进程锁/状态一致性、资源泄漏及潜在死锁风险。
+3. **性能、安全与工作区洁净度**：检查是否存在性能退化、命令注入/越权风险，以及业务 Git 仓库是否混入无关临时文件（`git status --porcelain` 必须干净）。
+4. **测试覆盖与实跑验证**：必须**亲自运行**相关单元测试 / 自检命令核验 100% 绿灯，并检查新增测试是否真正覆盖核心逻辑与边界场景。
+
+## 四、审查终态裁决命令（二选一原子执行）
+
+> **注意**：你在审查过程中**切勿修改业务代码替执行者修 Bug**（除非是原需求明确要求在最终验收通过后执行的 git push / merge 收尾动作），保持工作区 `git status --porcelain` 干净，然后严格按审查结论二选一执行：
+
+### 路径 A：审查全部通过（Pass -> `approve` 完结任务链）
+若所有需求、代码质量与实跑测试 100% 达标，请完成原任务要求的最终收尾动作（如原需求要求 push / merge 则执行，否则保持分支干净就绪），然后运行：
+```bash
+GEMINI_DISPATCH_STATE_DIR="{state_dir_str}" \\
+{cli_cmd} review \\
+  --chain-id "{chain_id}" \\
+  --phase approve \\
+  --current-match-title "{review_title}" \\
+  --summary "<验收通过结论：已核验改动点、实跑测试结果与最终 commit>"
+```
+
+### 路径 B：发现问题不通过（Changes Requested -> `rework` 自动打回给 `{exec_label}` 修复）
+若存在任何功能缺失、Bug、边界隐患或测试未覆盖/失败，请将**具体问题清单、文件路径与行号、复现方式及明确修复要求**写入状态目录反馈文件（绝不污染业务 git 工作区！），并执行原子打回命令：
+```bash
+cat <<'EOF_FEEDBACK' > "{fb_path}"
+# R{round_num} Code Review 打回意见
+1. [问题级别] `<文件路径>:<行号>` — 问题描述、根因分析与必须满足的修复验收标准
+2. ...
+EOF_FEEDBACK
+
+GEMINI_DISPATCH_STATE_DIR="{state_dir_str}" \\
+{cli_cmd} review \\
+  --chain-id "{chain_id}" \\
+  --phase rework \\
+  --current-match-title "{review_title}" \\
+  --feedback-file "{fb_path}" \\
+  --summary "<一句话打回原因摘要>"
+```
+"""
+
+
 def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     root = queue_root()
     try:
@@ -2930,9 +3261,50 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             return 2, {"ok": False, "action": "add", "error": "title with --allow-mgmt-title must match ^\\[管理\\]\\s*\\S.* or ^\\[进行中\\]\\[项目\\]<内容>", "title": title}
     elif not TITLE_RE.match(title):
         return 2, {"ok": False, "action": "add", "error": "title must match ^\\[进行中\\]\\[项目\\]<内容>", "title": title}
+
+    try:
+        eff_model, model_source = resolve_effective_task_model(getattr(args, "model", None))
+    except ValueError as exc:
+        return 2, {"ok": False, "action": "add", "error": str(exc)}
+
+    raw_rev_arg = getattr(args, "review_model", None)
+    try:
+        if allow_mgmt_title and not str(raw_rev_arg or "").strip():
+            eff_review_model, review_model_source = "", "disabled_for_mgmt"
+        else:
+            eff_review_model, review_model_source = resolve_effective_review_model(raw_rev_arg)
+    except ValueError as exc:
+        return 2, {"ok": False, "action": "add", "error": str(exc)}
+
+    max_review_rounds = int(
+        getattr(args, "max_review_rounds", DEFAULT_MAX_REVIEW_ROUNDS)
+        if getattr(args, "max_review_rounds", None) is not None
+        else DEFAULT_MAX_REVIEW_ROUNDS
+    )
+    if max_review_rounds < 1:
+        return 2, {"ok": False, "action": "add", "error": "--max-review-rounds must be >= 1"}
+
+    keep_review_history = int(
+        getattr(args, "keep_review_history", DEFAULT_KEEP_REVIEW_HISTORY)
+        if getattr(args, "keep_review_history", None) is not None
+        else DEFAULT_KEEP_REVIEW_HISTORY
+    )
+    if keep_review_history < 0:
+        return 2, {"ok": False, "action": "add", "error": "--keep-review-history must be >= 0"}
+
+    raw_chain_id = str(getattr(args, "review_chain_id", "") or "").strip()
+    if raw_chain_id and not REVIEW_CHAIN_ID_RE.match(raw_chain_id):
+        return 2, {"ok": False, "action": "add", "error": f"invalid --review-chain-id: {raw_chain_id!r}"}
+
     directory = norm_dir(args.dir)
     no_home = bool(getattr(args, "no_home", False))
     needs_home = not no_home
+    if eff_review_model and not needs_home:
+        return 2, {
+            "ok": False,
+            "action": "add",
+            "error": "--review-model requires home directory (~) mounted so the worker can invoke gemini-dispatch-queue review",
+        }
     preflight_err, merged_extra_dirs, inferred_extra_dirs = _infer_and_validate_job_dirs(
         prompt=prompt,
         directory=directory,
@@ -2961,7 +3333,18 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "mount_check": mount_check,
             }
         log(f"QUEUE add mount_check warning: uncovered_dirs={uncovered} alias={mount_check.get('active_user_alias') or '-'}")
-    dedupe_key = args.dedupe_key or hashlib.sha1(f"{directory}\0{title}\0{prompt}".encode("utf-8")).hexdigest()[:16]
+
+    if args.dedupe_key:
+        dedupe_key = args.dedupe_key
+    elif eff_model or eff_review_model:
+        dedupe_key = hashlib.sha1(
+            f"{directory}\0{title}\0{prompt}\0{eff_model}\0{eff_review_model}".encode("utf-8")
+        ).hexdigest()[:16]
+    else:
+        dedupe_key = hashlib.sha1(f"{directory}\0{title}\0{prompt}".encode("utf-8")).hexdigest()[:16]
+
+    review_chain_id = ""
+    review_chain_path_str = ""
 
     with queue_lock(root):
         if not args.force:
@@ -2972,14 +3355,91 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         continue
                     if state == "done" and now - float(j.get("finished_at", 0) or 0) > DEDUPE_DONE_WINDOW_SEC:
                         continue
-                    return 0, {"ok": True, "action": "add", "duplicate": True, "id": j["id"], "state": state}
-        job_id = f"q_{int(time.time() * 1000)}_{secrets.token_hex(2)}"
+                    dup_resp: dict[str, Any] = {
+                        "ok": True,
+                        "action": "add",
+                        "duplicate": True,
+                        "id": j["id"],
+                        "state": state,
+                    }
+                    if j.get("review_chain_id"):
+                        dup_resp["review_chain_id"] = j["review_chain_id"]
+                    return 0, dup_resp
+
+        now_ts = time.time()
+        job_id = f"q_{int(now_ts * 1000)}_{secrets.token_hex(2)}"
         caller_origin = args.owner or ("gemini-desktop" if ".gemini/users/" in str(Path.cwd()) else "")
-        job = {
+        dispatched_prompt = prompt
+
+        if eff_review_model:
+            review_chain_id = raw_chain_id or f"rc_{int(now_ts * 1000)}_{secrets.token_hex(2)}"
+            cfile = review_chain_file_path(review_chain_id)
+            if cfile.exists() and not args.force:
+                return 2, {"ok": False, "action": "add", "error": f"review chain already exists: {review_chain_id}"}
+            project, base_title = _parse_project_and_base_title(title)
+            base_commit = _git_head_commit(directory)
+            dispatched_prompt = _append_exec_review_protocol(
+                original_prompt=prompt,
+                chain_id=review_chain_id,
+                round_num=1,
+                max_review_rounds=max_review_rounds,
+                exec_model=eff_model,
+                review_model=eff_review_model,
+                active_title=title,
+                directory=directory,
+                project=project,
+                base_title=base_title,
+            )
+            chain_state: dict[str, Any] = {
+                "version": 1,
+                "chain_id": review_chain_id,
+                "status": "executing",
+                "round": 1,
+                "max_review_rounds": max_review_rounds,
+                "keep_review_history": keep_review_history,
+                "exec_model": eff_model,
+                "review_model": eff_review_model,
+                "project": project,
+                "base_title": base_title,
+                "initial_title": title,
+                "active_title": title,
+                "dir": directory,
+                "branch": args.branch or "",
+                "extra_dirs": merged_extra_dirs,
+                "needs_home": needs_home,
+                "owner": caller_origin,
+                "priority": int(args.priority),
+                "base_commit": base_commit,
+                "last_reviewed_commit": "",
+                "original_prompt": prompt,
+                "rounds": [
+                    {
+                        "round": 1,
+                        "exec_job_id": job_id,
+                        "exec_title": title,
+                        "exec_enqueued_at": now_ts,
+                        "submit_summary": "",
+                        "submitted_commit": "",
+                        "review_job_id": "",
+                        "review_title": "",
+                        "verdict": "",
+                        "review_summary": "",
+                        "feedback_file": "",
+                    }
+                ],
+                "completed_history": [],
+                "created_at": now_ts,
+                "updated_at": now_ts,
+            }
+            cfile.parent.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(cfile, chain_state)
+            review_chain_path_str = str(cfile)
+
+        job: dict[str, Any] = {
             "version": 1,
             "kind": "dispatch",
             "id": job_id,
-            "created_at": time.time(),
+            "created_at": now_ts,
             "priority": int(args.priority),
             "urgent": bool(args.urgent),
             "title": title,
@@ -2991,28 +3451,51 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "owner": caller_origin,
             "depends_on": list(args.depends_on or []),
             "dedupe_key": dedupe_key,
-            "prompt": prompt,
+            "prompt": dispatched_prompt,
             "attempts": 0,
             "max_attempts": int(args.max_attempts),
             "not_before": 0,
             "history": [],
         }
-        add_history(job, "added", f"owner={job['owner']}")
+        if eff_model:
+            job["model"] = eff_model
+        if review_chain_id:
+            job["review_chain_id"] = review_chain_id
+            job["review_model"] = eff_review_model
+            job["review_round"] = 1
+            job["review_role"] = "exec"
+
+        add_history(job, "added", f"owner={job['owner']}" + (f" model={eff_model}" if eff_model else "") + (f" review={eff_review_model}({review_chain_id})" if review_chain_id else ""))
         write_json_atomic(job_file(root, "pending", job_id), job)
         position = len(list_jobs(root, "pending"))
+
     attached_dirs = _required_folders(job)
-    log(f"QUEUE add {job_id} title={title!r} dir={directory} owner={caller_origin or '-'} position={position} attached={attached_dirs}")
-    return 0, {
+    log(
+        f"QUEUE add {job_id} title={title!r} dir={directory} model={eff_model or '-'} "
+        f"review={eff_review_model or '-'} chain={review_chain_id or '-'} owner={caller_origin or '-'} "
+        f"position={position} attached={attached_dirs}"
+    )
+    resp: dict[str, Any] = {
         "ok": True,
         "action": "add",
         "kind": "dispatch",
         "duplicate": False,
         "id": job_id,
         "position": position,
+        "model": eff_model,
+        "model_source": model_source,
         "attached_dirs": attached_dirs,
         "auto_inferred_extra_dirs": inferred_extra_dirs,
         "mount_check": mount_check,
     }
+    if review_chain_id:
+        resp["review_chain_id"] = review_chain_id
+        resp["review_model"] = eff_review_model
+        resp["review_model_source"] = review_model_source
+        resp["max_review_rounds"] = max_review_rounds
+        resp["keep_review_history"] = keep_review_history
+        resp["review_chain_file"] = review_chain_path_str
+    return 0, resp
 
 
 def cmd_resolve_mount(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -3393,6 +3876,10 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     owner = str(getattr(args, "owner", "") or "").strip() or f"relay:{track}"
     branch = str(getattr(args, "branch", "") or "").strip()
     allow_dirty = bool(getattr(args, "allow_dirty", False))
+    try:
+        eff_relay_model, _ = resolve_effective_task_model(getattr(args, "model", None))
+    except ValueError as exc:
+        return 2, {"ok": False, "action": "relay", "error": str(exc)}
 
     raw_dir = str(getattr(args, "dir", "") or "").strip()
     if not raw_dir:
@@ -3695,7 +4182,9 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "not_before": now + delay_sec + 4.0,
             "history": [],
         }
-        add_history(next_job, "added", f"relay {track} W{wave}->W{wave + 1}")
+        if eff_relay_model:
+            next_job["model"] = eff_relay_model
+        add_history(next_job, "added", f"relay {track} W{wave}->W{wave + 1}" + (f" model={eff_relay_model}" if eff_relay_model else ""))
         write_json_atomic(job_file(root, "pending", next_job_id), next_job)
 
         attached_dirs = _required_folders(next_job)
@@ -3711,6 +4200,7 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "next_job_id": next_job_id,
             "completed_title": completed_title,
             "next_title": next_title,
+            "model": eff_relay_model,
             "dir": directory,
             "branch": branch,
             "closed_tracker_ids": closed_tracker_ids,
@@ -3719,7 +4209,7 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         }
         write_json_atomic(state_file, active_state)
     log(
-        f"QUEUE relay {track} W{wave}->W{wave + 1} closed={closed_tracker_ids} "
+        f"QUEUE relay {track} W{wave}->W{wave + 1} model={eff_relay_model or '-'} closed={closed_tracker_ids} "
         f"rename={rename_job_id} delete={delete_job_ids} next={next_job_id}"
     )
     return 0, {
@@ -3729,6 +4219,7 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "track": track,
         "wave": wave,
         "next_wave": wave + 1,
+        "model": eff_relay_model,
         "closed_tracker_ids": closed_tracker_ids,
         "rename_job_id": rename_job_id,
         "delete_job_ids": delete_job_ids,
@@ -3738,6 +4229,572 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "prompt_chars": len(assembled_prompt),
         "state_file": str(state_file),
     }
+
+
+def _close_open_tracker_for_worktree_or_conv(
+    directory: str,
+    current_conv_id: str,
+    *,
+    close_status: str,
+    summary: str,
+) -> tuple[list[str], str]:
+    closed_tracker_ids: list[str] = []
+    resolved_conv = current_conv_id
+    if tracker is None:
+        return closed_tracker_ids, resolved_conv
+    with contextlib.suppress(Exception), _with_tracker_state_dir():
+        t_paths = tracker.get_paths()
+        ledger = tracker.load_ledger(t_paths["ledger_file"])
+        to_close: list[str] = []
+        for entry in ledger.get("tasks", []):
+            if not isinstance(entry, dict) or entry.get("closed"):
+                continue
+            eid = str(entry.get("conversation_id") or entry.get("id") or "").strip()
+            ewt = norm_dir(str(entry.get("worktree") or "").strip()) if entry.get("worktree") else ""
+            match_conv = bool(
+                resolved_conv
+                and (entry.get("id") == resolved_conv or entry.get("conversation_id") == resolved_conv)
+            )
+            match_wt = bool(ewt and directory and ewt == directory)
+            if (match_conv or match_wt) and eid and eid not in to_close:
+                to_close.append(eid)
+        for cid in to_close:
+            rc_c, _ = tracker.cmd_close(
+                argparse.Namespace(
+                    id=cid,
+                    status=close_status,
+                    summary=summary,
+                    verify_sidebar=False,
+                    fixture=None,
+                )
+            )
+            if rc_c == 0:
+                closed_tracker_ids.append(cid)
+        if not resolved_conv:
+            for cid in closed_tracker_ids:
+                raw_cid = cid.split("sidebar.conversation.", 1)[-1]
+                if raw_cid.startswith("c_"):
+                    resolved_conv = raw_cid
+                    break
+    return closed_tracker_ids, resolved_conv
+
+
+def _enqueue_review_history_prunes(
+    *,
+    root: Path,
+    chain_id: str,
+    completed_history: list[dict[str, Any]],
+    keep_history: int,
+    current_rename_job_id: str,
+    reserved_ids: set[str],
+    owner: str,
+    now: float,
+    delay_sec: float,
+) -> list[str]:
+    delete_job_ids: list[str] = []
+    retained = [
+        it
+        for it in completed_history
+        if not it.get("delete_job_id")
+        and DELETABLE_TERMINAL_RE.match(str(it.get("title") or "").strip())
+    ]
+    prune_count = max(0, len(retained) - max(0, int(keep_history)))
+    for old_item in retained[:prune_count]:
+        old_title = str(old_item.get("title") or "").strip()
+        if not old_title or not DELETABLE_TERMINAL_RE.match(old_title) or _is_protected_mgmt_label(old_title):
+            continue
+        del_job_id = _new_unique_job_id(reserved_ids)
+        del_deps: list[str] = []
+        old_ren_id = str(old_item.get("rename_job_id") or "").strip()
+        if old_ren_id and (old_ren_id == current_rename_job_id or job_file(root, "pending", old_ren_id).exists()):
+            del_deps.append(old_ren_id)
+        del_dedupe = hashlib.sha1(
+            f"review-delete\0{chain_id}\0{old_item.get('step_tag')}\0{old_title}".encode("utf-8")
+        ).hexdigest()[:16]
+        del_job: dict[str, Any] = {
+            "version": 1,
+            "kind": "delete",
+            "id": del_job_id,
+            "created_at": now,
+            "priority": DEFAULT_DELETE_PRIORITY,
+            "urgent": False,
+            "title": f"delete:{old_title}",
+            "conversation_id": str(old_item.get("conv_id") or "").strip(),
+            "match_title": old_title,
+            "prefix": "",
+            "prefixes": [],
+            "max_delete": 1,
+            "allow_global_prefix": False,
+            "allow_untagged": False,
+            "close_tracker": True,
+            "summary": f"review-chain {chain_id} auto-prune {old_item.get('step_tag')}",
+            "dir": "",
+            "owner": owner,
+            "depends_on": del_deps,
+            "dedupe_key": del_dedupe,
+            "attempts": 0,
+            "max_attempts": DEFAULT_MAX_ATTEMPTS,
+            "not_before": now + delay_sec + 10.0,
+            "history": [],
+        }
+        add_history(del_job, "added", f"review {chain_id} prune {old_item.get('step_tag')}")
+        write_json_atomic(job_file(root, "pending", del_job_id), del_job)
+        old_item["delete_job_id"] = del_job_id
+        old_item["pruned_at"] = now
+        delete_job_ids.append(del_job_id)
+    return delete_job_ids
+
+
+def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """Atomic Execution ⇄ Code Review closed-loop handoff (submit -> review -> approve | rework | max-rounds block)."""
+    root = queue_root()
+    if bool(getattr(args, "list_chains", False)):
+        cdir = review_chains_dir_path()
+        chains: list[dict[str, Any]] = []
+        if cdir.is_dir():
+            for p in sorted(cdir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+                obj = read_json(p)
+                if isinstance(obj, dict) and obj.get("chain_id"):
+                    chains.append(
+                        {
+                            "chain_id": obj.get("chain_id"),
+                            "status": obj.get("status"),
+                            "round": obj.get("round"),
+                            "max_review_rounds": obj.get("max_review_rounds"),
+                            "exec_model": obj.get("exec_model"),
+                            "review_model": obj.get("review_model"),
+                            "project": obj.get("project"),
+                            "base_title": obj.get("base_title"),
+                            "active_title": obj.get("active_title"),
+                            "dir": obj.get("dir"),
+                            "updated_at": obj.get("updated_at"),
+                        }
+                    )
+        return 0, {"ok": True, "action": "review", "phase": "list", "count": len(chains), "chains": chains}
+
+    chain_id = str(getattr(args, "chain_id", "") or "").strip()
+    if not chain_id:
+        return 2, {"ok": False, "action": "review", "error": "--chain-id is required (or pass --list)"}
+    try:
+        chain_path = review_chain_file_path(chain_id)
+    except ValueError as exc:
+        return 2, {"ok": False, "action": "review", "error": str(exc)}
+
+    chain = read_json(chain_path)
+    if not isinstance(chain, dict):
+        return 2, {"ok": False, "action": "review", "error": f"review chain not found: {chain_id}"}
+
+    phase = str(getattr(args, "phase", "status") or "status").strip().lower()
+    if phase == "status":
+        return 0, {
+            "ok": True,
+            "action": "review",
+            "phase": "status",
+            "chain_id": chain_id,
+            "chain_file": str(chain_path),
+            "chain": chain,
+        }
+
+    cur_status = str(chain.get("status") or "")
+    if cur_status in ("approved", "blocked_max_rounds"):
+        return 2, {
+            "ok": False,
+            "action": "review",
+            "error": f"review chain {chain_id} is already in terminal status {cur_status!r}",
+            "status": cur_status,
+        }
+    if phase == "submit" and cur_status != "executing":
+        return 2, {
+            "ok": False,
+            "action": "review",
+            "error": f"--phase submit requires chain status 'executing' (current={cur_status!r})",
+            "status": cur_status,
+        }
+    if phase in ("approve", "rework") and cur_status != "reviewing":
+        return 2, {
+            "ok": False,
+            "action": "review",
+            "error": f"--phase {phase} requires chain status 'reviewing' (current={cur_status!r})",
+            "status": cur_status,
+        }
+
+    directory = norm_dir(str(chain.get("dir") or ""))
+    if not directory or not Path(directory).is_dir():
+        return 2, {"ok": False, "action": "review", "error": f"target dir not found: {directory}"}
+
+    round_num = int(chain.get("round") or 1)
+    max_rounds = int(chain.get("max_review_rounds") or DEFAULT_MAX_REVIEW_ROUNDS)
+    keep_history_arg = getattr(args, "keep_review_history", None)
+    keep_history = (
+        int(keep_history_arg)
+        if keep_history_arg is not None
+        else int(chain.get("keep_review_history", DEFAULT_KEEP_REVIEW_HISTORY))
+    )
+    if keep_history < 0:
+        return 2, {"ok": False, "action": "review", "error": "--keep-review-history must be >= 0"}
+
+    delay_sec = max(
+        0.0,
+        float(getattr(args, "delay_sec", 12.0) if getattr(args, "delay_sec", None) is not None else 12.0),
+    )
+    base_prio = int(chain.get("priority") or 0)
+    priority = (
+        int(args.priority)
+        if getattr(args, "priority", None) is not None
+        else max(20, base_prio + 10)
+    )
+    allow_dirty = bool(getattr(args, "allow_dirty", False))
+    summary = str(getattr(args, "summary", "") or "").strip()
+
+    current_conv_id = str(getattr(args, "current_conv_id", "") or "").strip()
+    if current_conv_id.startswith("sidebar.conversation."):
+        current_conv_id = current_conv_id.replace("sidebar.conversation.", "", 1)
+    current_match_title = (
+        str(getattr(args, "current_match_title", "") or "").strip()
+        or str(chain.get("active_title") or "").strip()
+    )
+    if not current_conv_id and not current_match_title:
+        return 2, {
+            "ok": False,
+            "action": "review",
+            "error": "at least one of --current-conv-id or --current-match-title is required",
+        }
+
+    # Resolve rework feedback BEFORE git clean check in case caller passed a feedback file
+    feedback_text = ""
+    canonical_fb_path = review_feedback_file_path(chain_id, round_num)
+    if phase == "rework":
+        inline_fb = str(getattr(args, "feedback", "") or "").strip()
+        raw_fb_file = str(getattr(args, "feedback_file", "") or "").strip()
+        file_fb = ""
+        if raw_fb_file:
+            fb_src_path = _expand_user_path(raw_fb_file)
+            if not fb_src_path.is_file():
+                return 2, {"ok": False, "action": "review", "error": f"feedback_file not found: {fb_src_path}"}
+            try:
+                file_fb = fb_src_path.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                return 2, {"ok": False, "action": "review", "error": f"failed reading feedback_file: {exc}"}
+        if inline_fb and file_fb and inline_fb != file_fb:
+            feedback_text = f"{inline_fb}\n\n{file_fb}"
+        else:
+            feedback_text = file_fb or inline_fb
+        if not feedback_text:
+            return 2, {
+                "ok": False,
+                "action": "review",
+                "error": "--phase rework requires non-empty --feedback or readable --feedback-file",
+            }
+
+    # Step 1: Verify git worktree is clean (unless --allow-dirty)
+    if not allow_dirty:
+        clean_ok, dirty_err, dirty_files = _check_git_worktree_clean(directory)
+        if not clean_ok:
+            resp_dirty: dict[str, Any] = {"ok": False, "action": "review", "phase": phase, "error": dirty_err}
+            if dirty_files:
+                resp_dirty["dirty_files"] = dirty_files
+            return 2, resp_dirty
+
+    head_commit = _git_head_commit(directory)
+    project = str(chain.get("project") or "通用")
+    base_title = str(chain.get("base_title") or "")
+    exec_model = str(chain.get("exec_model") or "")
+    review_model = str(chain.get("review_model") or "carbon")
+    owner = str(chain.get("owner") or "").strip() or f"review:{chain_id}"
+    branch = str(chain.get("branch") or "")
+    extra_dirs = [str(d) for d in (chain.get("extra_dirs") or []) if str(d).strip()]
+    needs_home = bool(chain.get("needs_home", True))
+
+    is_max_round_block = bool(phase == "rework" and round_num >= max_rounds)
+    close_tracker_status = "阻塞" if is_max_round_block else "已完成"
+
+    # Step 2: Pre-emptive atomic tracker close so worktree_busy & open_cap release immediately
+    closed_tracker_ids, current_conv_id = _close_open_tracker_for_worktree_or_conv(
+        directory,
+        current_conv_id,
+        close_status=close_tracker_status,
+        summary=summary or f"review {chain_id} R{round_num} {phase}",
+    )
+
+    now = time.time()
+    reserved_ids: set[str] = set()
+    delete_job_ids: list[str] = []
+    next_job_id: Optional[str] = None
+    next_title = ""
+
+    with queue_lock(root):
+        # Reload latest chain inside lock
+        latest_chain = read_json(chain_path)
+        if isinstance(latest_chain, dict):
+            chain = latest_chain
+        raw_hist = chain.get("completed_history")
+        completed_history: list[dict[str, Any]] = [
+            dict(it) for it in (raw_hist if isinstance(raw_hist, list) else []) if isinstance(it, dict)
+        ]
+        rounds_list: list[dict[str, Any]] = [
+            dict(r) for r in (chain.get("rounds") or []) if isinstance(r, dict)
+        ]
+        cur_round_rec = next((r for r in rounds_list if int(r.get("round") or 0) == round_num), None)
+        if cur_round_rec is None:
+            cur_round_rec = {"round": round_num}
+            rounds_list.append(cur_round_rec)
+
+        for st_name in STATES:
+            for existing_j in list_jobs(root, st_name):
+                reserved_ids.add(str(existing_j["id"]))
+
+        if phase == "submit":
+            archive_title = f"[已完成][{project}]{base_title} (R{round_num}提交送审)"
+            step_tag = f"R{round_num}-submit"
+        elif phase == "approve":
+            archive_title = f"[已完成][Review][{project}]{base_title} (R{round_num}通过)"
+            step_tag = f"R{round_num}-approve"
+        elif is_max_round_block:
+            archive_title = f"[阻塞][Review][{project}]{base_title} (达到最大打回轮次R{round_num})"
+            step_tag = f"R{round_num}-blocked"
+        else:
+            archive_title = f"[已完成][Review][{project}]{base_title} (R{round_num}打回)"
+            step_tag = f"R{round_num}-rework"
+
+        # Persist rework feedback under <state_dir>/review-chains/ (never inside business git repo)
+        if phase == "rework":
+            canonical_fb_path.parent.mkdir(parents=True, exist_ok=True)
+            canonical_fb_path.write_text(feedback_text + "\n", encoding="utf-8")
+
+        # Enqueue archive/status rename job
+        rename_job_id = _new_unique_job_id(reserved_ids)
+        rename_dedupe = hashlib.sha1(
+            f"review-rename\0{chain_id}\0{step_tag}\0{current_conv_id}\0{archive_title}".encode("utf-8")
+        ).hexdigest()[:16]
+        rename_job: dict[str, Any] = {
+            "version": 1,
+            "kind": "rename",
+            "id": rename_job_id,
+            "created_at": now,
+            "priority": 88,
+            "urgent": True,
+            "title": archive_title,
+            "conversation_id": current_conv_id,
+            "match_title": current_match_title,
+            "allow_mgmt_rename": False,
+            "close_tracker": True,
+            "summary": summary or f"review {chain_id} {step_tag}",
+            "dir": "",
+            "owner": owner,
+            "depends_on": [],
+            "dedupe_key": rename_dedupe,
+            "attempts": 0,
+            "max_attempts": DEFAULT_MAX_ATTEMPTS,
+            "not_before": now + delay_sec,
+            "history": [],
+        }
+        add_history(rename_job, "added", f"review {chain_id} {step_tag} rename")
+        write_json_atomic(job_file(root, "pending", rename_job_id), rename_job)
+
+        if not is_max_round_block:
+            completed_history.append(
+                {
+                    "round": round_num,
+                    "step_tag": step_tag,
+                    "title": archive_title,
+                    "conv_id": current_conv_id,
+                    "rename_job_id": rename_job_id,
+                    "recorded_at": now,
+                }
+            )
+            delete_job_ids = _enqueue_review_history_prunes(
+                root=root,
+                chain_id=chain_id,
+                completed_history=completed_history,
+                keep_history=keep_history,
+                current_rename_job_id=rename_job_id,
+                reserved_ids=reserved_ids,
+                owner=owner,
+                now=now,
+                delay_sec=delay_sec,
+            )
+
+        if phase == "submit":
+            next_title = f"[进行中][Review][{project}]{base_title} (R{round_num})"
+            review_prompt = _build_carbon_review_prompt(chain, round_num, summary, head_commit)
+            next_job_id = _new_unique_job_id(reserved_ids)
+            next_dedupe = hashlib.sha1(
+                f"review-dispatch\0{chain_id}\0R{round_num}\0review\0{next_title}".encode("utf-8")
+            ).hexdigest()[:16]
+            review_job: dict[str, Any] = {
+                "version": 1,
+                "kind": "dispatch",
+                "id": next_job_id,
+                "created_at": now,
+                "priority": priority,
+                "urgent": False,
+                "title": next_title,
+                "dir": directory,
+                "branch": branch,
+                "extra_dirs": extra_dirs,
+                "needs_home": needs_home,
+                "owner": owner,
+                "depends_on": [rename_job_id],
+                "dedupe_key": next_dedupe,
+                "prompt": review_prompt,
+                "model": review_model,
+                "review_chain_id": chain_id,
+                "review_model": review_model,
+                "review_round": round_num,
+                "review_role": "review",
+                "attempts": 0,
+                "max_attempts": DEFAULT_MAX_ATTEMPTS,
+                "not_before": now + delay_sec + 4.0,
+                "history": [],
+            }
+            add_history(review_job, "added", f"review {chain_id} R{round_num} dispatch ({review_model})")
+            write_json_atomic(job_file(root, "pending", next_job_id), review_job)
+
+            cur_round_rec["submit_summary"] = summary
+            cur_round_rec["submitted_commit"] = head_commit
+            cur_round_rec["submitted_at"] = now
+            cur_round_rec["exec_rename_job_id"] = rename_job_id
+            cur_round_rec["review_job_id"] = next_job_id
+            cur_round_rec["review_title"] = next_title
+            chain["status"] = "reviewing"
+            chain["active_title"] = next_title
+
+        elif phase == "approve":
+            cur_round_rec["verdict"] = "approved"
+            cur_round_rec["review_summary"] = summary
+            cur_round_rec["reviewed_commit"] = head_commit
+            cur_round_rec["reviewed_at"] = now
+            cur_round_rec["review_rename_job_id"] = rename_job_id
+            chain["status"] = "approved"
+            chain["active_title"] = archive_title
+            chain["approved_at"] = now
+            chain["approved_commit"] = head_commit
+
+        elif is_max_round_block:
+            cur_round_rec["verdict"] = "blocked_max_rounds"
+            cur_round_rec["review_summary"] = summary
+            cur_round_rec["feedback_file"] = str(canonical_fb_path)
+            cur_round_rec["reviewed_commit"] = head_commit
+            cur_round_rec["reviewed_at"] = now
+            cur_round_rec["review_rename_job_id"] = rename_job_id
+            chain["status"] = "blocked_max_rounds"
+            chain["active_title"] = archive_title
+            chain["blocked_at"] = now
+
+        else:
+            # phase == "rework" and round_num < max_rounds -> bounce back to exec_model!
+            next_round = round_num + 1
+            next_title = f"[进行中][Fix-R{next_round}][{project}]{base_title}"
+            fix_prompt = _append_exec_review_protocol(
+                original_prompt=str(chain.get("original_prompt") or ""),
+                chain_id=chain_id,
+                round_num=next_round,
+                max_review_rounds=max_rounds,
+                exec_model=exec_model,
+                review_model=review_model,
+                active_title=next_title,
+                directory=directory,
+                project=project,
+                base_title=base_title,
+                rework_feedback=feedback_text,
+                rework_feedback_file=str(canonical_fb_path),
+            )
+            next_job_id = _new_unique_job_id(reserved_ids)
+            next_dedupe = hashlib.sha1(
+                f"review-dispatch\0{chain_id}\0R{next_round}\0fix\0{next_title}".encode("utf-8")
+            ).hexdigest()[:16]
+            fix_job: dict[str, Any] = {
+                "version": 1,
+                "kind": "dispatch",
+                "id": next_job_id,
+                "created_at": now,
+                "priority": priority,
+                "urgent": False,
+                "title": next_title,
+                "dir": directory,
+                "branch": branch,
+                "extra_dirs": extra_dirs,
+                "needs_home": needs_home,
+                "owner": owner,
+                "depends_on": [rename_job_id],
+                "dedupe_key": next_dedupe,
+                "prompt": fix_prompt,
+                "review_chain_id": chain_id,
+                "review_model": review_model,
+                "review_round": next_round,
+                "review_role": "exec",
+                "attempts": 0,
+                "max_attempts": DEFAULT_MAX_ATTEMPTS,
+                "not_before": now + delay_sec + 4.0,
+                "history": [],
+            }
+            if exec_model:
+                fix_job["model"] = exec_model
+            add_history(fix_job, "added", f"review {chain_id} R{round_num}->Fix-R{next_round} ({exec_model or 'default'})")
+            write_json_atomic(job_file(root, "pending", next_job_id), fix_job)
+
+            cur_round_rec["verdict"] = "rework"
+            cur_round_rec["review_summary"] = summary
+            cur_round_rec["feedback_file"] = str(canonical_fb_path)
+            cur_round_rec["reviewed_commit"] = head_commit
+            cur_round_rec["reviewed_at"] = now
+            cur_round_rec["review_rename_job_id"] = rename_job_id
+
+            rounds_list.append(
+                {
+                    "round": next_round,
+                    "exec_job_id": next_job_id,
+                    "exec_title": next_title,
+                    "exec_enqueued_at": now,
+                    "submit_summary": "",
+                    "submitted_commit": "",
+                    "review_job_id": "",
+                    "review_title": "",
+                    "verdict": "",
+                    "review_summary": "",
+                    "feedback_file": "",
+                }
+            )
+            chain["round"] = next_round
+            chain["status"] = "executing"
+            chain["active_title"] = next_title
+            chain["last_reviewed_commit"] = head_commit or str(cur_round_rec.get("submitted_commit") or "")
+
+        chain["keep_review_history"] = keep_history
+        chain["rounds"] = rounds_list
+        chain["completed_history"] = completed_history
+        chain["updated_at"] = now
+        chain_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(chain_path, chain)
+
+    wake_pending_dir(root)
+    log(
+        f"QUEUE review chain={chain_id} phase={phase} round={round_num} status={chain['status']} "
+        f"closed={closed_tracker_ids} rename={rename_job_id} delete={delete_job_ids} next={next_job_id or '-'}"
+    )
+    out_res: dict[str, Any] = {
+        "ok": True,
+        "action": "review",
+        "phase": phase,
+        "chain_id": chain_id,
+        "status": chain["status"],
+        "round": round_num,
+        "current_round": int(chain.get("round") or round_num),
+        "max_review_rounds": max_rounds,
+        "blocked": is_max_round_block,
+        "exec_model": exec_model,
+        "review_model": review_model,
+        "archived_title": archive_title,
+        "next_title": next_title or None,
+        "closed_tracker_ids": closed_tracker_ids,
+        "rename_job_id": rename_job_id,
+        "delete_job_ids": delete_job_ids,
+        "next_job_id": next_job_id,
+        "chain_file": str(chain_path),
+    }
+    if phase == "rework":
+        out_res["feedback_file"] = str(canonical_fb_path)
+    return 0, out_res
 
 
 def _summarize_job(j: dict[str, Any], *, state: Optional[str] = None) -> dict[str, Any]:
@@ -3757,6 +4814,13 @@ def _summarize_job(j: dict[str, Any], *, state: Optional[str] = None) -> dict[st
     }
     if state is not None:
         item["state"] = state
+    if kind == "dispatch":
+        item["model"] = j.get("model") or ""
+        if j.get("review_chain_id"):
+            item["review_chain_id"] = j.get("review_chain_id")
+            item["review_model"] = j.get("review_model") or ""
+            item["review_round"] = j.get("review_round")
+            item["review_role"] = j.get("review_role") or ""
     if kind == "rename":
         item["conversation_id"] = j.get("conversation_id") or ""
         item["match_title"] = j.get("match_title") or ""
@@ -4034,6 +5098,10 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     clear_ignore_quota = bool(getattr(args, "clear_ignore_quota", False))
     set_allow_cua_fb = getattr(args, "allow_cua_fallback", None)
     clear_allow_cua_fb = bool(getattr(args, "clear_allow_cua_fallback", False))
+    set_default_model = getattr(args, "default_model", None)
+    clear_default_model = bool(getattr(args, "clear_default_model", False))
+    set_default_review_model = getattr(args, "default_review_model", None)
+    clear_default_review_model = bool(getattr(args, "clear_default_review_model", False))
     set_relay = getattr(args, "relay", None)
     show_flag = bool(getattr(args, "show", False))
     if set_max_open is not None and clear_max_open:
@@ -4042,9 +5110,29 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --ignore-quota and --clear-ignore-quota"}
     if set_allow_cua_fb is not None and clear_allow_cua_fb:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --allow-cua-fallback and --clear-allow-cua-fallback"}
+    if set_default_model is not None and clear_default_model:
+        return 2, {"ok": False, "action": "config", "error": "cannot combine --default-model and --clear-default-model"}
+    if set_default_review_model is not None and clear_default_review_model:
+        return 2, {"ok": False, "action": "config", "error": "cannot combine --default-review-model and --clear-default-review-model"}
     if set_max_open is not None:
         if isinstance(set_max_open, bool) or int(set_max_open) < 1:
             return 2, {"ok": False, "action": "config", "error": "--max-open must be >= 1"}
+    norm_def_model = ""
+    if set_default_model is not None:
+        try:
+            norm_def_model = normalize_gemini_model(set_default_model)
+        except ValueError as exc:
+            return 2, {"ok": False, "action": "config", "error": str(exc)}
+        if not norm_def_model:
+            return 2, {"ok": False, "action": "config", "error": "--default-model cannot be empty"}
+    norm_def_rev_model = ""
+    if set_default_review_model is not None:
+        try:
+            norm_def_rev_model = normalize_gemini_model(set_default_review_model)
+        except ValueError as exc:
+            return 2, {"ok": False, "action": "config", "error": str(exc)}
+        if not norm_def_rev_model:
+            return 2, {"ok": False, "action": "config", "error": "--default-review-model cannot be empty"}
 
     cfg_path = queue_config_path()
     root = queue_root()
@@ -4059,6 +5147,10 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         or clear_ignore_quota
         or set_allow_cua_fb is not None
         or clear_allow_cua_fb
+        or set_default_model is not None
+        or clear_default_model
+        or set_default_review_model is not None
+        or clear_default_review_model
     ):
         new_iq_bool: Optional[bool] = None
         with queue_lock(root):
@@ -4088,6 +5180,14 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     data["allow_cua_fallback"] = fb_mode in ("on", "1", "true", "yes")
             elif clear_allow_cua_fb:
                 data.pop("allow_cua_fallback", None)
+            if set_default_model is not None:
+                data["default_model"] = norm_def_model
+            elif clear_default_model:
+                data.pop("default_model", None)
+            if set_default_review_model is not None:
+                data["default_review_model"] = norm_def_rev_model
+            elif clear_default_review_model:
+                data.pop("default_review_model", None)
             if data:
                 cfg_path.parent.mkdir(parents=True, exist_ok=True)
                 write_json_atomic(cfg_path, data)
@@ -4135,6 +5235,8 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "allow_cua_fallback": cfg.get("allow_cua_fallback"),
         "effective_allow_cua_fallback": eff_allow_cua_fb,
         "allow_cua_fallback_source": allow_cua_fb_src,
+        "default_model": cfg.get("default_model"),
+        "default_review_model": cfg.get("default_review_model"),
         "gemini_allow_supports_window_ids": gemini_allow_supports_window_ids(),
         "relay": relay_state,
     }
@@ -4187,35 +5289,58 @@ def _is_ignore_quota_enabled() -> bool:
     return resolve_effective_ignore_quota()[0]
 
 
-def _ensure_hydrogen_model_cua(
+def _parse_active_model_from_cua_label(label: str) -> str:
+    raw = str(label or "").strip()
+    if not raw:
+        return ""
+    stripped = re.sub(r"(?:[,，\s]+)?(?:choose\s+model|选择模型|選擇模型)\s*$", "", raw, flags=re.IGNORECASE).strip()
+    low = stripped.lower()
+    for m in ("neon", "carbon", "hydrogen"):
+        if low == m or low.startswith(m + " ") or low.startswith(m + ",") or low.startswith(m + "，") or low.startswith(m + "("):
+            return m
+    if low == "auto" or low.startswith("auto ") or stripped.startswith("自动") or stripped.startswith("自動"):
+        return "auto"
+    return ""
+
+
+def _ensure_requested_model_cua(
     pid: int,
     win_id: int,
     session: str,
+    requested_model: str,
     els: list[dict[str, Any]],
 ) -> tuple[bool, list[dict[str, Any]], str]:
-    """When Carbon/Pro quota is exhausted and ignore_quota is enabled, switch Choose model picker to Hydrogen."""
+    """Switch Gemini.app's Choose model picker to requested_model (neon|carbon|hydrogen|auto) via CUA."""
+    target = normalize_gemini_model(requested_model)
+    if not target:
+        return True, els, "no_model_requested"
+
     def _find_model_btn(items: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
         for e in items:
             if _is_sidebar_el(e) or _el_role(e) not in FOLDER_BTN_ROLES:
                 continue
+            ident = _el_ident(e)
             lbl = _el_label(e)
             low = lbl.lower()
-            if ("choose model" in low or "选择模型" in lbl) and e.get("element_token"):
+            if (ident == "tab_stop_model_selector" or "choose model" in low or "选择模型" in lbl or "選擇模型" in lbl) and e.get("element_token"):
                 return e
         return None
 
     model_btn = _find_model_btn(els)
     if model_btn is None:
-        ok_m, m_els, _ = _read_elements(pid, win_id, session, query="Choose model|选择模型", max_elements=160, timeout_ms=30000, max_depth=13)
+        ok_m, m_els, _ = _read_elements(
+            pid, win_id, session, query="tab_stop_model_selector|Choose model|选择模型", max_elements=160, timeout_ms=30000, max_depth=13
+        )
         if ok_m and m_els:
             model_btn = _find_model_btn(m_els)
     if model_btn is None:
         return False, els, "choose_model_button_not_found"
-    cur_lbl = _el_label(model_btn)
-    if "hydrogen" in cur_lbl.lower():
-        return True, els, f"already_hydrogen:{cur_lbl}"
 
-    _trace_step("hydrogen_switch_click_picker", current_model_btn=cur_lbl)
+    cur_lbl = _el_label(model_btn)
+    if _parse_active_model_from_cua_label(cur_lbl) == target:
+        return True, els, f"already_{target}:{cur_lbl}"
+
+    _trace_step("model_switch_click_picker", requested_model=target, current_model_btn=cur_lbl)
     cua_call(
         "click",
         {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": str(model_btn["element_token"]), "session": session},
@@ -4223,7 +5348,9 @@ def _ensure_hydrogen_model_cua(
     )
     time.sleep(0.25)
 
-    def _pick_hydrogen_item(items: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    match_terms = ("auto", "自动", "自動") if target == "auto" else (target,)
+
+    def _pick_model_item(items: list[dict[str, Any]]) -> tuple[Optional[dict[str, Any]], bool]:
         btn_tok = str(model_btn.get("element_token") or "")
         for pref_roles in (
             ("menuitem", "axmenuitem", "button", "axbutton", "radio", "axradiobutton", "checkbox", "axcheckbox"),
@@ -4235,13 +5362,28 @@ def _ensure_hydrogen_model_cua(
                 role = _el_role(e)
                 if role not in pref_roles and "menuitem" not in role:
                     continue
-                txt = f"{_el_label(e)} {e.get('value') or ''}".lower()
-                if "hydrogen" in txt and "choose model" not in txt and "选择模型" not in txt and e.get("element_token"):
-                    return e
-        return None
+                raw_txt = f"{_el_label(e)} {e.get('value') or ''}".strip()
+                low_txt = raw_txt.lower()
+                if "choose model" in low_txt or "选择模型" in raw_txt or "選擇模型" in raw_txt:
+                    continue
+                if any(term in low_txt or term in raw_txt for term in match_terms) and e.get("element_token"):
+                    other_models = [m for m in ("neon", "carbon", "hydrogen") if m != target and m in low_txt]
+                    if other_models:
+                        continue
+                    is_already = (
+                        f"using {target}" in low_txt
+                        or f"正在使用“{target}”" in low_txt
+                        or (target == "auto" and ("auto mode active" in low_txt or "已启用自动模式" in raw_txt))
+                    )
+                    quota_hit = (not is_already) and (
+                        bool(MODEL_QUOTA_HINT_RE.search(raw_txt)) or (e.get("enabled") is False)
+                    )
+                    return e, quota_hit
+        return None, False
 
     target_wid = win_id
-    hyd_item: Optional[dict[str, Any]] = None
+    picked_item: Optional[dict[str, Any]] = None
+    picked_quota = False
     ok_lw, lw_data, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=5.0)
     if ok_lw and isinstance(lw_data.get("windows"), list):
         for w in lw_data["windows"]:
@@ -4257,34 +5399,48 @@ def _ensure_hydrogen_model_cua(
             ctitle = str(w.get("title") or "").strip()
             if clayer == 0 or ctitle in ("Open", "打开") or w.get("identifier") == "open-panel":
                 continue
-            ok_pw, pw_els, _ = _read_elements(pid, cwid, session, max_elements=160, timeout_ms=500, max_depth=10)
+            ok_pw, pw_els, _ = _read_elements(pid, cwid, session, max_elements=180, timeout_ms=500, max_depth=10)
             if ok_pw and pw_els:
-                cand = _pick_hydrogen_item(pw_els)
+                cand, qhit = _pick_model_item(pw_els)
                 if cand is not None:
-                    hyd_item = cand
+                    picked_item, picked_quota = cand, qhit
                     target_wid = cwid
                     break
 
-    if hyd_item is None:
-        ok_in, in_els, _ = _read_elements(pid, win_id, session, query="Hydrogen|hydrogen", max_elements=200, timeout_ms=1000, max_depth=13)
+    if picked_item is None:
+        q_str = "Auto|自动|自動" if target == "auto" else f"{target.capitalize()}|{target}"
+        ok_in, in_els, _ = _read_elements(pid, win_id, session, query=q_str, max_elements=220, timeout_ms=1000, max_depth=13)
         if ok_in and in_els:
-            hyd_item = _pick_hydrogen_item(in_els)
+            picked_item, picked_quota = _pick_model_item(in_els)
             target_wid = win_id
 
-    if hyd_item is None:
+    if picked_item is None:
         cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=4.0)
-        return False, els, "hydrogen_item_not_found"
+        return False, els, f"{target}_item_not_found"
 
-    ok_hc, _, err_hc = cua_call(
+    if picked_quota and not _is_ignore_quota_enabled():
+        cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=4.0)
+        return False, els, f"quota_exhausted:model {target} usage limit reached"
+
+    ok_mc, _, err_mc = cua_call(
         "click",
-        {"target": {"kind": "window", "pid": pid, "window_id": target_wid}, "element_token": str(hyd_item["element_token"]), "session": session},
+        {"target": {"kind": "window", "pid": pid, "window_id": target_wid}, "element_token": str(picked_item["element_token"]), "session": session},
         timeout_s=8.0,
     )
     time.sleep(0.28)
     ok_rf, rf_els, _ = _read_elements(pid, win_id, session, query=_composer_query(include_sidebar=False), max_elements=800, timeout_ms=45000, max_depth=13)
-    _trace_step("hydrogen_switch_done", ok_click=ok_hc, err=err_hc, target_wid=target_wid, item_label=_el_label(hyd_item))
-    return bool(ok_hc), (rf_els if ok_rf and rf_els else els), ("switched" if ok_hc else f"click_failed:{err_hc}")
+    _trace_step("model_switch_done", requested_model=target, ok_click=ok_mc, err=err_mc, target_wid=target_wid, item_label=_el_label(picked_item))
+    return bool(ok_mc), (rf_els if ok_rf and rf_els else els), ("switched" if ok_mc else f"click_failed:{err_mc}")
 
+
+def _ensure_hydrogen_model_cua(
+    pid: int,
+    win_id: int,
+    session: str,
+    els: list[dict[str, Any]],
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """When Carbon/Pro quota is exhausted and ignore_quota is enabled, switch Choose model picker to Hydrogen."""
+    return _ensure_requested_model_cua(pid, win_id, session, "hydrogen", els)
 
 def _find_quota_banner(els: list[dict[str, Any]], md: str = "") -> str:
     for el in els:
@@ -6892,6 +8048,31 @@ def cua_direct_executor(
                 cua_call("bring_to_front", {"pid": prev_pid_restore, "session": session}, timeout_s=4.0)
     write_phase_atomic(root, jid, "folder_attached")
 
+    # 3.5) Select requested model in Choose model picker if specified on job or runtime config
+    req_cua_model, _ = resolve_effective_task_model(
+        str(job.get("model") or ""),
+        ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False)),
+    )
+    if req_cua_model:
+        ok_msw, els2, detail_msw = _ensure_requested_model_cua(pid, win_id, session, req_cua_model, els2)
+        if not ok_msw:
+            if detail_msw.startswith("quota_exhausted:"):
+                hint_m = detail_msw.split(":", 1)[1].strip()
+                return 0, json.dumps(
+                    {
+                        "status": "quota_exhausted",
+                        "code": "quota_exhausted",
+                        "model": req_cua_model,
+                        "reset_hint": hint_m,
+                        "detail": hint_m,
+                    },
+                    ensure_ascii=False,
+                )
+            return 1, json.dumps(
+                {"status": "failed", "detail": f"model switch to {req_cua_model} failed: {detail_msw}"},
+                ensure_ascii=False,
+            )
+
     # Refresh top sidebar snapshot BEFORE Step 4 inject-prompt so we don't invalidate send_tok
     ok_sb_pre, sb_pre_els, _ = _read_elements(
         pid, win_id, session, query="sidebar.conversation.", max_elements=220, timeout_ms=25000, max_depth=13
@@ -6967,16 +8148,16 @@ def cua_direct_executor(
     if ok_ren:
         write_phase_atomic(root, jid, "renamed")
 
-    return 0, json.dumps(
-        {
-            "status": "dispatched",
-            "conversation_id": conv_id,
-            "title": job["title"],
-            "reset_hint": "",
-            "detail": f"cua pure-background dispatched ({ren_detail})",
-        },
-        ensure_ascii=False,
-    )
+    cua_out: dict[str, Any] = {
+        "status": "dispatched",
+        "conversation_id": conv_id,
+        "title": job["title"],
+        "reset_hint": "",
+        "detail": f"cua pure-background dispatched ({ren_detail})",
+    }
+    if req_cua_model:
+        cua_out["model"] = req_cua_model
+    return 0, json.dumps(cua_out, ensure_ascii=False)
 
 
 EXECUTOR_PROMPT = """你是 Gemini.app 纯后台派发执行器（基于 cua-driver v0.73.7+）。你的唯一任务：在不抢占用户前台焦点、不移动物理鼠标、不触碰系统剪贴板的前提下，把下面这个已经写好的任务【原样】派发到 Gemini.app，然后只返回一行 JSON 结果。
@@ -7183,10 +8364,13 @@ def native_ax_dispatch_executor(
     prompt_path: Path,
     opts: Options,
 ) -> tuple[int, str]:
-    _ = opts
     req_folders = _required_folders(job)
     primary_norm = norm_dir(str(job["dir"]))
     home_norm = norm_dir(str(_real_user_home()))
+    req_model, _ = resolve_effective_task_model(
+        str(job.get("model") or ""),
+        ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False)),
+    )
     args = [
         "--ax-dispatch",
         "--dir",
@@ -7196,6 +8380,8 @@ def native_ax_dispatch_executor(
         "--prompt-file",
         str(prompt_path),
     ]
+    if req_model:
+        args.extend(["--model", req_model])
     if not bool(job.get("needs_home", True)):
         args.append("--no-home")
     for rf in req_folders:
@@ -7205,22 +8391,28 @@ def native_ax_dispatch_executor(
         args.extend(["--extra-dir", rf_norm])
     rc, data, err = _run_gemini_allow_json(args, timeout_s=55.0)
     status = str(data.get("status") or "")
+    eff_model_out = str(data.get("model") or req_model or "").strip()
     if rc == 0 and status == "dispatched":
-        return 0, json.dumps(
-            {
-                "status": "dispatched",
-                "conversation_id": str(data.get("conversation_id") or ""),
-                "title": str(data.get("title") or job["title"]),
-                "backend": "native-ax",
-            },
-            ensure_ascii=False,
-        )
+        out_payload: dict[str, Any] = {
+            "status": "dispatched",
+            "conversation_id": str(data.get("conversation_id") or ""),
+            "title": str(data.get("title") or job["title"]),
+            "backend": "native-ax",
+        }
+        if eff_model_out:
+            out_payload["model"] = eff_model_out
+        return 0, json.dumps(out_payload, ensure_ascii=False)
     nat_err = str(data.get("detail") or data.get("error") or err or "").strip()
     if status == "quota_exhausted" or data.get("code") == "quota_exhausted":
-        return 1, json.dumps(
-            {"status": "quota_exhausted", "code": "quota_exhausted", "detail": nat_err or "quota exhausted"},
-            ensure_ascii=False,
-        )
+        q_payload: dict[str, Any] = {
+            "status": "quota_exhausted",
+            "code": "quota_exhausted",
+            "reset_hint": nat_err or "quota exhausted",
+            "detail": nat_err or "quota exhausted",
+        }
+        if eff_model_out:
+            q_payload["model"] = eff_model_out
+        return 1, json.dumps(q_payload, ensure_ascii=False)
     if status == "deferred_user_draft" or data.get("code") == "deferred_user_draft":
         return 1, json.dumps(
             {"status": "deferred_user_draft", "code": "deferred_user_draft", "detail": nat_err or "unsent user draft"},
@@ -7490,7 +8682,7 @@ def parse_executor_output(stdout: str) -> Optional[dict[str, Any]]:
     top = _first_json_object(text)
     if top is None:
         return None
-    valid = ("dispatched", "renamed", "deleted", "yielded", "quota_exhausted", "failed")
+    valid = ("dispatched", "renamed", "deleted", "yielded", "quota_exhausted", "deferred_user_draft", "failed")
     if "status" in top and top.get("status") in valid:
         return top
     structured = top.get("structured_output")
@@ -9864,9 +11056,16 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
             except Exception as exc:  # keep the job done: it IS dispatched
                 tracker_error = str(exc)
                 log(f"QUEUE tracker-register-failed {jid}: {exc}")
+        eff_dispatched_model = str((result or {}).get("model") or job.get("model") or "").strip()
         job["finished_at"] = time.time()
-        job["result"] = {"conversation_id": conv, "title": final_title, "tracker_error": tracker_error}
-        add_history(job, "dispatched", conv)
+        job["result"] = {
+            "conversation_id": conv,
+            "title": final_title,
+            "tracker_error": tracker_error,
+        }
+        if eff_dispatched_model:
+            job["result"]["model"] = eff_dispatched_model
+        add_history(job, "dispatched", conv + (f" model={eff_dispatched_model}" if eff_dispatched_model else ""))
         move_job(root, job, "running", "done")
         cleanup_sidecars(root, jid)
         log(f"QUEUE done {jid} conversation={conv}")
@@ -10217,6 +11416,11 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     a.add_argument("--allow-missing-dir", action="store_true")
     a.add_argument("--allow-mgmt-title", action="store_true", help="Allow [管理] <Title> for management orchestrator handoff (skips task tracker).")
+    a.add_argument("--model", default="", help="Target Gemini.app execution model: neon, carbon, hydrogen, or auto (also supports '自动').")
+    a.add_argument("--review-model", default="", help="Enable automated Code Review closed-loop with specified review model (e.g. carbon).")
+    a.add_argument("--max-review-rounds", type=int, default=DEFAULT_MAX_REVIEW_ROUNDS, help=f"Max review/rework rounds before marking [阻塞][Review]... (default {DEFAULT_MAX_REVIEW_ROUNDS}).")
+    a.add_argument("--keep-review-history", type=int, default=DEFAULT_KEEP_REVIEW_HISTORY, help=f"Keep at most K completed review-chain sessions in sidebar (default {DEFAULT_KEEP_REVIEW_HISTORY}).")
+    a.add_argument("--review-chain-id", default="", help="Optional custom review chain slug (auto-generated rc_<ts>_<hex> if omitted).")
     a.add_argument("--require-authorized", action="store_true", help="Reject enqueue if target dirs are not under Gemini authorized folders.")
     a.add_argument("--force", action="store_true", help="Skip duplicate detection.")
 
@@ -10282,8 +11486,26 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--keep-history", type=int, default=1, help="Keep at most N recent completed conversations in sidebar (default 1; 0 also deletes current after rename).")
     rl.add_argument("--delay-sec", type=float, default=20.0, help="Seconds before rename runs (default 20.0; next dispatch at +4s, old delete at +10s).")
     rl.add_argument("--priority", type=int, default=20, help="Priority for next-wave dispatch job (default 20).")
+    rl.add_argument("--model", default="", help="Optional Gemini.app model for next wave: neon, carbon, hydrogen, or auto.")
     rl.add_argument("--owner", default="", help="Owner label (default relay:<track>).")
     rl.add_argument("--allow-dirty", action="store_true", default=False, help="Bypass git status --porcelain clean check (tests/emergency only).")
+
+    rv = sub.add_parser(
+        "review",
+        help="Atomic Execution ⇄ Code Review handoff: submit for review, approve & close, or bounce rework back to execution model.",
+    )
+    rv.add_argument("--chain-id", default="", help="Review chain ID (from add --review-model or <state_dir>/review-chains/<chain_id>.json).")
+    rv.add_argument("--list", dest="list_chains", action="store_true", help="List persisted review chains in <state_dir>/review-chains/.")
+    rv.add_argument("--phase", default="status", choices=["status", "submit", "approve", "rework"], help="Handoff phase: submit (exec->review), approve (pass), rework (changes requested->fix), or status.")
+    rv.add_argument("--current-conv-id", default="", help="Current conversation ID (e.g. c_...; auto-resolved from tracker if omitted).")
+    rv.add_argument("--current-match-title", default="", help="Current sidebar conversation title (defaults to chain active_title).")
+    rv.add_argument("--summary", default="", help="Concise submission, approval, or rework summary.")
+    rv.add_argument("--feedback", default="", help="Inline Code Review rework issues & fix instructions (for --phase rework).")
+    rv.add_argument("--feedback-file", default="", help="Path to Markdown/text file with rework issues (copied to <state_dir>/review-chains/<chain_id>-R<round>-feedback.md).")
+    rv.add_argument("--keep-review-history", type=int, default=None, help="Override max completed chain conversations retained in sidebar.")
+    rv.add_argument("--delay-sec", type=float, default=12.0, help="Seconds before archiving current session (default 12.0; next dispatch at +4s).")
+    rv.add_argument("--priority", type=int, default=None, help="Priority for enqueued review/fix job (default max(20, initial_priority + 10)).")
+    rv.add_argument("--allow-dirty", action="store_true", default=False, help="Bypass git status --porcelain clean check (emergency/tests only).")
 
     l = sub.add_parser("list", help="List queued jobs.")
     l.add_argument("--all", action="store_true", help="Include done/failed.")
@@ -10360,6 +11582,28 @@ def build_parser() -> argparse.ArgumentParser:
         "--clear-allow-cua-fallback",
         action="store_true",
         help="Clear dynamic allow_cua_fallback override from <state_dir>/queue-config.json.",
+    )
+    cfg_dm_grp = cfg_p.add_mutually_exclusive_group()
+    cfg_dm_grp.add_argument(
+        "--default-model",
+        default=None,
+        help="Set global default Gemini.app execution model (neon, carbon, hydrogen, auto) in <state_dir>/queue-config.json.",
+    )
+    cfg_dm_grp.add_argument(
+        "--clear-default-model",
+        action="store_true",
+        help="Clear global default_model from <state_dir>/queue-config.json.",
+    )
+    cfg_drm_grp = cfg_p.add_mutually_exclusive_group()
+    cfg_drm_grp.add_argument(
+        "--default-review-model",
+        default=None,
+        help="Set global default automated Code Review model (carbon, neon, hydrogen, auto) in <state_dir>/queue-config.json.",
+    )
+    cfg_drm_grp.add_argument(
+        "--clear-default-review-model",
+        action="store_true",
+        help="Clear global default_review_model from <state_dir>/queue-config.json.",
     )
     cfg_p.add_argument(
         "--relay",
@@ -10454,6 +11698,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[int, dict[str, Any]]]] 
     "rename": cmd_rename,
     "delete": cmd_delete,
     "relay": cmd_relay,
+    "review": cmd_review,
     "list": cmd_list,
     "show": cmd_show,
     "cancel": cmd_cancel,

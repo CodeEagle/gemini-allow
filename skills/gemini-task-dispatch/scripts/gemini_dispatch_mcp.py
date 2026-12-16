@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-SERVER_INFO = {"name": "gemini-dispatch", "version": "1.0.0"}
+SERVER_INFO = {"name": "gemini-dispatch", "version": "1.1.0"}
 PROTOCOL_VERSION = "2024-11-05"
 
 _STANDARD_PATHS = [
@@ -66,13 +66,33 @@ def _subprocess_env() -> dict[str, str]:
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "dispatch",
-        "description": "向本机 Gemini.app 派发后台任务（入队 FIFO 队列，自动挂载 ~ 与目标目录并遵守四层隔离规则）。",
+        "description": "向本机 Gemini.app 派发后台任务（支持指定执行模型如 neon、自动挂载目录，并可选开启 carbon 自动 Code Review 与打回重修闭环）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "dir": {"type": "string", "description": "目标仓库或 worktree 的绝对路径"},
                 "title": {"type": "string", "description": "规范标题，格式必须为 [进行中][项目]<内容>"},
                 "prompt": {"type": "string", "description": "完整自包含任务提示词"},
+                "model": {
+                    "type": "string",
+                    "enum": ["neon", "carbon", "hydrogen", "auto"],
+                    "description": "可选指定执行模型（neon / carbon / hydrogen / auto；不传则保持当前默认模型）",
+                },
+                "review_model": {
+                    "type": "string",
+                    "enum": ["carbon", "neon", "hydrogen", "auto"],
+                    "description": "可选启用自动 Code Review 闭环并指定审查模型（例如 model='neon', review_model='carbon'）",
+                },
+                "max_review_rounds": {
+                    "type": "integer",
+                    "description": "最大自动审查打回轮次（默认 3，超限仍不通过自动转为 [阻塞][Review]...）",
+                    "default": 3,
+                },
+                "keep_review_history": {
+                    "type": "integer",
+                    "description": "侧边栏最多保留最近几轮已归档的审查链会话（默认 1，自动清理更早轮次）",
+                    "default": 1,
+                },
                 "branch": {"type": "string", "description": "可选 Git 分支名"},
                 "priority": {"type": "integer", "description": "优先级（数值越大越先执行，默认 0）", "default": 0},
                 "urgent": {"type": "boolean", "description": "是否绕过用户空闲门禁立即派发", "default": False},
@@ -85,6 +105,31 @@ TOOLS: list[dict[str, Any]] = [
                 "require_authorized": {"type": "boolean", "description": "若目录不在 Gemini 已授权目录内则拒绝入队", "default": False},
             },
             "required": ["dir", "title", "prompt"],
+        },
+    },
+    {
+        "name": "review_task",
+        "description": "查询或推进「执行 ⇄ 自动 Code Review」任务链状态（支持 list / status 只读查询，以及 submit 送审、approve 验收通过、rework 打回重修原子交接）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "chain_id": {"type": "string", "description": "审查链 ID（如 rc_...；list_chains=true 时可省略）"},
+                "list_chains": {"type": "boolean", "description": "列出所有已持久化的审查链摘要", "default": False},
+                "phase": {
+                    "type": "string",
+                    "enum": ["status", "submit", "approve", "rework"],
+                    "description": "阶段：status（查询状态）、submit（执行完送审）、approve（审查通过收口）、rework（审查不通过打回重修）",
+                    "default": "status",
+                },
+                "current_conv_id": {"type": "string", "description": "可选当前会话 ID（c_...）"},
+                "current_match_title": {"type": "string", "description": "可选当前会话标题（不传默认取链上 active_title）"},
+                "summary": {"type": "string", "description": "本轮改动摘要、验收结论或打回摘要"},
+                "feedback": {"type": "string", "description": "phase='rework' 时的具体问题清单与修改要求文本"},
+                "feedback_file": {"type": "string", "description": "phase='rework' 时的问题清单文件路径"},
+                "keep_review_history": {"type": "integer", "description": "可选覆盖侧边栏保留历史会话数"},
+                "delay_sec": {"type": "number", "description": "延迟归档秒数（默认 12.0）"},
+                "allow_dirty": {"type": "boolean", "description": "紧急跳过 git 工作区干净检查", "default": False},
+            },
         },
     },
     {
@@ -183,6 +228,14 @@ def _call_dispatch(args: dict[str, Any]) -> dict[str, Any]:
         "--prompt-b64",
         prompt_b64,
     ]
+    if args.get("model"):
+        cmd.extend(["--model", str(args["model"])])
+    if args.get("review_model"):
+        cmd.extend(["--review-model", str(args["review_model"])])
+    if args.get("max_review_rounds") is not None:
+        cmd.extend(["--max-review-rounds", str(int(args["max_review_rounds"]))])
+    if args.get("keep_review_history") is not None:
+        cmd.extend(["--keep-review-history", str(int(args["keep_review_history"]))])
     if args.get("branch"):
         cmd.extend(["--branch", str(args["branch"])])
     if args.get("priority") is not None:
@@ -196,6 +249,36 @@ def _call_dispatch(args: dict[str, Any]) -> dict[str, Any]:
         cmd.append("--no-home")
     if args.get("require_authorized"):
         cmd.append("--require-authorized")
+    return _run_json_cmd(cmd)
+
+
+def _call_review_task(args: dict[str, Any]) -> dict[str, Any]:
+    cmd = [sys.executable, str(_queue_bin()), "review"]
+    if args.get("list_chains"):
+        cmd.append("--list")
+        return _run_json_cmd(cmd)
+    chain_id = str(args.get("chain_id") or "").strip()
+    if not chain_id:
+        raise KeyError("chain_id")
+    cmd.extend(["--chain-id", chain_id])
+    phase = str(args.get("phase") or "status").strip()
+    cmd.extend(["--phase", phase])
+    if args.get("current_conv_id"):
+        cmd.extend(["--current-conv-id", str(args["current_conv_id"])])
+    if args.get("current_match_title"):
+        cmd.extend(["--current-match-title", str(args["current_match_title"])])
+    if args.get("summary"):
+        cmd.extend(["--summary", str(args["summary"])])
+    if args.get("feedback"):
+        cmd.extend(["--feedback", str(args["feedback"])])
+    if args.get("feedback_file"):
+        cmd.extend(["--feedback-file", str(args["feedback_file"])])
+    if args.get("keep_review_history") is not None:
+        cmd.extend(["--keep-review-history", str(int(args["keep_review_history"]))])
+    if args.get("delay_sec") is not None:
+        cmd.extend(["--delay-sec", str(float(args["delay_sec"]))])
+    if args.get("allow_dirty"):
+        cmd.append("--allow-dirty")
     return _run_json_cmd(cmd)
 
 
@@ -289,6 +372,9 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
         args = params.get("arguments") or {}
         handlers = {
             "dispatch": _call_dispatch,
+            "dispatch_task": _call_dispatch,
+            "review_task": _call_review_task,
+            "review": _call_review_task,
             "status": _call_status,
             "patrol": _call_patrol,
             "rename": _call_rename,

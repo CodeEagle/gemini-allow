@@ -5533,6 +5533,456 @@ class ConnectedFolderMenu1156Tests(unittest.TestCase):
                 self.assertIn("code=ax_failed detail='delete_sidebar_unreachable'", logs)
 
 
+
+class ModelAndReviewChainTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="gemini-review-chain-test-")
+        self.base = Path(self.tmp.name).resolve()
+        self.workdir = self.base / "repo"
+        self.workdir.mkdir()
+        self.workdir2 = self.base / "repo2"
+        self.workdir2.mkdir()
+        self.env = mock.patch.dict(
+            os.environ,
+            {
+                "GEMINI_DISPATCH_STATE_DIR": str(self.base / "state"),
+                "GEMINI_DISPATCH_QUEUE_LOG": str(self.base / "queue.log"),
+                "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+                "GEMINI_ALLOW_STOP_FILE": str(self.base / "STOP"),
+                "GEMINI_ALLOW_LOG_FILE": str(self.base / "allow.log"),
+                "GEMINI_ALLOW_CHECK_PROC": "0",
+            },
+        )
+        self.env.start()
+        self.root = q.queue_root()
+        q.ensure_dirs(self.root)
+
+    def tearDown(self) -> None:
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _init_temp_git_repo(self, repo_path: Path) -> str:
+        import subprocess
+        repo_path.mkdir(parents=True, exist_ok=True)
+        git_env = dict(os.environ)
+        git_env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+        git_env["GIT_CONFIG_NOSYSTEM"] = "1"
+        subprocess.run(["git", "-C", str(repo_path), "init"], env=git_env, check=True, capture_output=True)
+        (repo_path / "app.py").write_text("def run():\n    return 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_path), "add", "app.py"], env=git_env, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-C", str(repo_path), "commit", "-m", "init"],
+            env=git_env,
+            check=True,
+            capture_output=True,
+        )
+        head = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+            env=git_env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return head.stdout.strip()
+
+    def test_model_normalization_config_defaults_and_native_ax_passthrough(self) -> None:
+        self.assertEqual(q.normalize_gemini_model("neon"), "neon")
+        self.assertEqual(q.normalize_gemini_model("CARBON"), "carbon")
+        self.assertEqual(q.normalize_gemini_model("Hydrogen"), "hydrogen")
+        self.assertEqual(q.normalize_gemini_model("auto"), "auto")
+        self.assertEqual(q.normalize_gemini_model("自动"), "auto")
+        self.assertEqual(q.normalize_gemini_model("自动模式"), "auto")
+        self.assertEqual(q.normalize_gemini_model(""), "")
+        with self.assertRaises(ValueError):
+            q.normalize_gemini_model("gpt-4o")
+
+        # Invalid --model rejected on add and config
+        rc_bad, res_bad = q.cmd_add(
+            q.build_parser().parse_args([
+                "add", "--title", "[进行中][Demo]非法模型", "--dir", str(self.workdir), "--prompt", "hi", "--model", "badmodel"
+            ])
+        )
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("invalid Gemini model", res_bad["error"])
+
+        rc_cfg_bad, _ = q.cmd_config(q.build_parser().parse_args(["config", "--default-model", "badmodel"]))
+        self.assertEqual(rc_cfg_bad, 2)
+
+        # Configure global default_model=neon, default_review_model=carbon
+        rc_cfg, res_cfg = q.cmd_config(
+            q.build_parser().parse_args(["config", "--default-model", "NEON", "--default-review-model", "Carbon"])
+        )
+        self.assertEqual(rc_cfg, 0)
+        self.assertEqual(res_cfg["default_model"], "neon")
+        self.assertEqual(res_cfg["default_review_model"], "carbon")
+
+        # Clear default_review_model while keeping default_model=neon
+        rc_cfg2, res_cfg2 = q.cmd_config(q.build_parser().parse_args(["config", "--clear-default-review-model"]))
+        self.assertEqual(rc_cfg2, 0)
+        self.assertEqual(res_cfg2["default_model"], "neon")
+        self.assertIsNone(res_cfg2["default_review_model"])
+
+        # Add task inheriting default_model=neon and verify native_ax_dispatch_executor passes --model neon
+        rc_a, res_a = q.cmd_add(
+            q.build_parser().parse_args([
+                "add", "--title", "[进行中][Demo]默认Neon执行", "--dir", str(self.workdir), "--prompt", "task body"
+            ])
+        )
+        self.assertEqual(rc_a, 0)
+        self.assertEqual(res_a["model"], "neon")
+        self.assertEqual(res_a["model_source"], "queue_config")
+        job_neon = q.read_json(q.job_file(self.root, "pending", res_a["id"]))
+        assert job_neon is not None
+        self.assertEqual(job_neon["model"], "neon")
+
+        seen_allow_args: list[list[str]] = []
+
+        def fake_allow_ok(args, timeout_s=25.0):
+            seen_allow_args.append(list(args))
+            return 0, {
+                "ok": True,
+                "status": "dispatched",
+                "conversation_id": "c_neon_101",
+                "title": job_neon["title"],
+                "model": "neon",
+            }, ""
+
+        with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+             mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow_ok), \
+             mock.patch.object(q, "register_in_tracker", return_value=None):
+            out_run = q.run_job(self.root, job_neon, q.Options(use_guard=False, use_agent_display=False, backend="native-ax"))
+
+        self.assertEqual(out_run["outcome"], "dispatched")
+        self.assertEqual(len(seen_allow_args), 1)
+        self.assertIn("--ax-dispatch", seen_allow_args[0])
+        self.assertIn("--model", seen_allow_args[0])
+        self.assertEqual(seen_allow_args[0][seen_allow_args[0].index("--model") + 1], "neon")
+        done_job = q.read_json(q.job_file(self.root, "done", res_a["id"]))
+        assert done_job is not None
+        self.assertEqual(done_job["result"]["model"], "neon")
+
+        # Verify explicit --model carbon override and model quota_exhausted propagation from native-ax
+        rc_c, res_c = q.cmd_add(
+            q.build_parser().parse_args([
+                "add", "--title", "[进行中][Demo]显式Carbon限额测试", "--dir", str(self.workdir2), "--prompt", "carbon check", "--model", "carbon"
+            ])
+        )
+        self.assertEqual(rc_c, 0)
+        self.assertEqual(res_c["model"], "carbon")
+        job_carbon = q.read_json(q.job_file(self.root, "pending", res_c["id"]))
+        assert job_carbon is not None
+
+        def fake_allow_quota(args, timeout_s=25.0):
+            seen_allow_args.append(list(args))
+            return 1, {
+                "ok": False,
+                "status": "quota_exhausted",
+                "code": "quota_exhausted",
+                "model": "carbon",
+                "error": "model carbon usage limit reached",
+            }, "model carbon usage limit reached"
+
+        with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+             mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow_quota), \
+             mock.patch.object(q, "mark_quota") as mk_quota:
+            out_q = q.run_job(self.root, job_carbon, q.Options(use_guard=False, use_agent_display=False, backend="native-ax"))
+
+        self.assertEqual(out_q["outcome"], "quota")
+        self.assertEqual(seen_allow_args[-1][seen_allow_args[-1].index("--model") + 1], "carbon")
+        mk_quota.assert_called_once()
+        # Job stays safely in pending/ (never lost on quota exhaustion)
+        self.assertTrue(q.job_file(self.root, "pending", res_c["id"]).exists())
+
+    def test_cua_requested_model_selection_and_quota_exhausted(self) -> None:
+        # 1) Zero-click fast path when toolbar button already shows 'Neon, Choose model'
+        els_already = [
+            {"role": "AXButton", "identifier": "tab_stop_model_selector", "label": "Neon, Choose model", "element_token": "tok_ms"}
+        ]
+        with mock.patch.object(q, "cua_call") as m_cua:
+            ok_fast, _, detail_fast = q._ensure_requested_model_cua(100, 1, "s1", "neon", els_already)
+        self.assertTrue(ok_fast)
+        self.assertTrue(detail_fast.startswith("already_neon:"))
+        m_cua.assert_not_called()
+
+        # 2) Quota-limited target model in popup returns quota_exhausted when ignore_quota is off
+        els_carbon = [
+            {"role": "AXButton", "identifier": "tab_stop_model_selector", "label": "Auto，选择模型", "element_token": "tok_ms"}
+        ]
+
+        def fake_cua(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 99, "layer": 101, "is_on_screen": True, "title": ""}]}, ""
+            return True, {}, ""
+
+        def fake_read(pid, wid, session, **kwargs):
+            if wid == 99:
+                return True, [
+                    {"role": "AXButton", "label": "Carbon — Usage limit reached", "enabled": True, "element_token": "tok_carbon_lim"}
+                ], ""
+            return True, els_carbon, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+             mock.patch.object(q, "_is_ignore_quota_enabled", return_value=False), \
+             mock.patch.object(q.time, "sleep"):
+            ok_lim, _, detail_lim = q._ensure_requested_model_cua(100, 1, "s2", "carbon", els_carbon)
+        self.assertFalse(ok_lim)
+        self.assertEqual(detail_lim, "quota_exhausted:model carbon usage limit reached")
+
+    def test_review_chain_full_lifecycle_submit_rework_approve_and_history_pruning(self) -> None:
+        import subprocess
+        git_repo = self.base / "review_repo"
+        base_commit = self._init_temp_git_repo(git_repo)
+        git_env = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
+
+        # 1) Enqueue with --model neon --review-model carbon --max-review-rounds 3 --keep-review-history 1
+        rc_add, res_add = q.cmd_add(
+            q.build_parser().parse_args([
+                "add",
+                "--title", "[进行中][Demo]核心渲染管线",
+                "--dir", str(git_repo),
+                "--branch", "feat/render",
+                "--prompt", "请实现 run() 返回 42 并补齐单元测试。",
+                "--model", "neon",
+                "--review-model", "carbon",
+                "--max-review-rounds", "3",
+                "--keep-review-history", "1",
+            ])
+        )
+        self.assertEqual(rc_add, 0, res_add)
+        chain_id = res_add["review_chain_id"]
+        self.assertTrue(chain_id.startswith("rc_"))
+        self.assertEqual(res_add["model"], "neon")
+        self.assertEqual(res_add["review_model"], "carbon")
+
+        chain_file = Path(res_add["review_chain_file"])
+        self.assertTrue(chain_file.is_file())
+        # Verify zero pollution in business git working tree
+        st_init = subprocess.run(["git", "-C", str(git_repo), "status", "--porcelain"], env=git_env, capture_output=True, text=True)
+        self.assertEqual(st_init.stdout.strip(), "")
+
+        chain_data = q.read_json(chain_file)
+        assert chain_data is not None
+        self.assertEqual(chain_data["status"], "executing")
+        self.assertEqual(chain_data["round"], 1)
+        self.assertEqual(chain_data["base_commit"], base_commit)
+        self.assertEqual(chain_data["exec_model"], "neon")
+        self.assertEqual(chain_data["review_model"], "carbon")
+
+        r1_exec_job = q.read_json(q.job_file(self.root, "pending", res_add["id"]))
+        assert r1_exec_job is not None
+        self.assertEqual(r1_exec_job["model"], "neon")
+        self.assertIn("【自动送审协议（Review Handoff Protocol — Round R1/3）】", r1_exec_job["prompt"])
+        self.assertIn(f'--chain-id "{chain_id}"', r1_exec_job["prompt"])
+        self.assertIn("--phase submit", r1_exec_job["prompt"])
+
+        # Simulate R1 Neon dispatched and registered in tracker
+        q.move_job(self.root, r1_exec_job, "pending", "done")
+        q.register_in_tracker(r1_exec_job, "c_neon_r1", r1_exec_job["title"])
+
+        # Dirty worktree before git commit must be refused by --phase submit
+        (git_repo / "app.py").write_text("def run():\n    return 41  # off by one\n", encoding="utf-8")
+        rc_dirty, res_dirty = q.cmd_review(
+            q.build_parser().parse_args([
+                "review", "--chain-id", chain_id, "--phase", "submit",
+                "--current-match-title", "[进行中][Demo]核心渲染管线",
+                "--summary", "R1 初版实现",
+            ])
+        )
+        self.assertEqual(rc_dirty, 2)
+        self.assertIn("dirty_worktree_refused", res_dirty["error"])
+
+        # Commit R1 changes cleanly, then submit to Carbon Review
+        subprocess.run(["git", "-C", str(git_repo), "add", "app.py"], env=git_env, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Neon", "-c", "user.email=neon@example.com", "-C", str(git_repo), "commit", "-m", "feat: r1 attempt"],
+            env=git_env, check=True, capture_output=True,
+        )
+        commit_r1 = q._git_head_commit(str(git_repo))
+
+        rc_sub1, res_sub1 = q.cmd_review(
+            q.build_parser().parse_args([
+                "review", "--chain-id", chain_id, "--phase", "submit",
+                "--current-match-title", "[进行中][Demo]核心渲染管线",
+                "--summary", "R1 完成 run() 初版",
+                "--delay-sec", "0",
+            ])
+        )
+        self.assertEqual(rc_sub1, 0, res_sub1)
+        self.assertEqual(res_sub1["status"], "reviewing")
+        self.assertIn("c_neon_r1", res_sub1["closed_tracker_ids"])
+        self.assertEqual(res_sub1["archived_title"], "[已完成][Demo]核心渲染管线 (R1提交送审)")
+        self.assertEqual(res_sub1["next_title"], "[进行中][Review][Demo]核心渲染管线 (R1)")
+
+        # Verify worktree lock is released immediately so Carbon Review is eligible once rename finishes
+        open_cnt, open_dirs = q.open_task_worktrees()
+        self.assertEqual(open_cnt, 0)
+        self.assertNotIn(q.norm_dir(str(git_repo)), open_dirs)
+
+        ren1_job = q.read_json(q.job_file(self.root, "pending", res_sub1["rename_job_id"]))
+        rev1_job = q.read_json(q.job_file(self.root, "pending", res_sub1["next_job_id"]))
+        assert ren1_job is not None and rev1_job is not None
+        self.assertEqual(ren1_job["title"], "[已完成][Demo]核心渲染管线 (R1提交送审)")
+        self.assertEqual(ren1_job["conversation_id"], "c_neon_r1")
+        self.assertEqual(rev1_job["model"], "carbon")
+        self.assertEqual(rev1_job["depends_on"], [res_sub1["rename_job_id"]])
+        self.assertIn(f"{base_commit}..{commit_r1}", rev1_job["prompt"])
+        self.assertIn("--phase approve", rev1_job["prompt"])
+        self.assertIn("--phase rework", rev1_job["prompt"])
+
+        # Simulate R1 rename + Carbon Review R1 dispatched
+        q.move_job(self.root, ren1_job, "pending", "done")
+        q.move_job(self.root, rev1_job, "pending", "done")
+        q.register_in_tracker(rev1_job, "c_carbon_r1", rev1_job["title"])
+
+        # 2) Carbon Review R1 finds off-by-one bug and bounces rework back to Neon!
+        ext_fb_src = self.base / "carbon_r1_notes.md"
+        ext_fb_src.write_text("1. [High] `app.py:2` — `run()` 返回了 41 而非需求规定的 42，请修复并补单测。", encoding="utf-8")
+        rc_rw1, res_rw1 = q.cmd_review(
+            q.build_parser().parse_args([
+                "review", "--chain-id", chain_id, "--phase", "rework",
+                "--current-match-title", "[进行中][Review][Demo]核心渲染管线 (R1)",
+                "--feedback-file", str(ext_fb_src),
+                "--summary", "返回值 41 与规格 42 不符",
+                "--delay-sec", "0",
+            ])
+        )
+        self.assertEqual(rc_rw1, 0, res_rw1)
+        self.assertFalse(res_rw1["blocked"])
+        self.assertEqual(res_rw1["status"], "executing")
+        self.assertEqual(res_rw1["current_round"], 2)
+        self.assertEqual(res_rw1["archived_title"], "[已完成][Review][Demo]核心渲染管线 (R1打回)")
+        self.assertEqual(res_rw1["next_title"], "[进行中][Fix-R2][Demo]核心渲染管线")
+        # Feedback persisted in <state_dir>/review-chains/<chain_id>-R1-feedback.md, git repo still clean
+        saved_fb = Path(res_rw1["feedback_file"])
+        self.assertTrue(saved_fb.is_file())
+        self.assertEqual(saved_fb.parent, q.review_chains_dir_path())
+        st_after_rw = subprocess.run(["git", "-C", str(git_repo), "status", "--porcelain"], env=git_env, capture_output=True, text=True)
+        self.assertEqual(st_after_rw.stdout.strip(), "")
+
+        # With keep_review_history=1 and 2 completed items now (R1提交送审 + R1打回), R1提交送审 is scheduled for delete!
+        self.assertEqual(len(res_rw1["delete_job_ids"]), 1)
+        del1_job = q.read_json(q.job_file(self.root, "pending", res_rw1["delete_job_ids"][0]))
+        assert del1_job is not None
+        self.assertEqual(del1_job["match_title"], "[已完成][Demo]核心渲染管线 (R1提交送审)")
+
+        fix_r2_job = q.read_json(q.job_file(self.root, "pending", res_rw1["next_job_id"]))
+        assert fix_r2_job is not None
+        self.assertEqual(fix_r2_job["model"], "neon")
+        self.assertEqual(fix_r2_job["review_round"], 2)
+        self.assertIn("返回了 41 而非需求规定的 42", fix_r2_job["prompt"])
+        self.assertIn("--phase submit", fix_r2_job["prompt"])
+
+        # Simulate Neon Fix-R2 executing, fixing bug, committing, and re-submitting to Carbon Review R2
+        q.move_job(self.root, q.read_json(q.job_file(self.root, "pending", res_rw1["rename_job_id"])), "pending", "done")
+        q.move_job(self.root, fix_r2_job, "pending", "done")
+        q.register_in_tracker(fix_r2_job, "c_neon_r2", fix_r2_job["title"])
+
+        (git_repo / "app.py").write_text("def run():\n    return 42\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(git_repo), "add", "app.py"], env=git_env, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "-c", "user.name=Neon", "-c", "user.email=neon@example.com", "-C", str(git_repo), "commit", "-m", "fix: return 42"],
+            env=git_env, check=True, capture_output=True,
+        )
+        commit_r2 = q._git_head_commit(str(git_repo))
+
+        rc_sub2, res_sub2 = q.cmd_review(
+            q.build_parser().parse_args([
+                "review", "--chain-id", chain_id, "--phase", "submit",
+                "--current-match-title", "[进行中][Fix-R2][Demo]核心渲染管线",
+                "--summary", "R2 修复返回值为 42 并通过单测",
+                "--delay-sec", "0",
+            ])
+        )
+        self.assertEqual(rc_sub2, 0, res_sub2)
+        self.assertEqual(res_sub2["next_title"], "[进行中][Review][Demo]核心渲染管线 (R2)")
+        rev2_job = q.read_json(q.job_file(self.root, "pending", res_sub2["next_job_id"]))
+        assert rev2_job is not None
+        self.assertEqual(rev2_job["model"], "carbon")
+        # Incremental diff commit_r1..commit_r2 is injected for R2 reviewer!
+        self.assertIn(f"{commit_r1}..{commit_r2}", rev2_job["prompt"])
+
+        # Simulate Carbon Review R2 approving!
+        q.move_job(self.root, q.read_json(q.job_file(self.root, "pending", res_sub2["rename_job_id"])), "pending", "done")
+        q.move_job(self.root, rev2_job, "pending", "done")
+        q.register_in_tracker(rev2_job, "c_carbon_r2", rev2_job["title"])
+
+        rc_app, res_app = q.cmd_review(
+            q.build_parser().parse_args([
+                "review", "--chain-id", chain_id, "--phase", "approve",
+                "--current-match-title", "[进行中][Review][Demo]核心渲染管线 (R2)",
+                "--summary", "R2 验收全绿通过",
+                "--delay-sec", "0",
+            ])
+        )
+        self.assertEqual(rc_app, 0, res_app)
+        self.assertEqual(res_app["status"], "approved")
+        self.assertEqual(res_app["archived_title"], "[已完成][Review][Demo]核心渲染管线 (R2通过)")
+        self.assertIsNone(res_app["next_job_id"])
+        self.assertIn("c_carbon_r2", res_app["closed_tracker_ids"])
+
+        # Querying status & list reflects approved chain
+        rc_st, res_st = q.cmd_review(q.build_parser().parse_args(["review", "--chain-id", chain_id, "--phase", "status"]))
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(res_st["chain"]["status"], "approved")
+        self.assertEqual(res_st["chain"]["approved_commit"], commit_r2)
+
+        rc_ls, res_ls = q.cmd_review(q.build_parser().parse_args(["review", "--list"]))
+        self.assertEqual(rc_ls, 0)
+        self.assertTrue(any(c["chain_id"] == chain_id and c["status"] == "approved" for c in res_ls["chains"]))
+
+    def test_review_chain_max_rounds_circuit_breaker_marks_blocked(self) -> None:
+        git_repo = self.base / "circuit_repo"
+        self._init_temp_git_repo(git_repo)
+
+        rc_add, res_add = q.cmd_add(
+            q.build_parser().parse_args([
+                "add",
+                "--title", "[进行中][Demo]边界熔断测试",
+                "--dir", str(git_repo),
+                "--prompt", "实现严格算法并过审。",
+                "--model", "neon",
+                "--review-model", "carbon",
+                "--max-review-rounds", "2",
+            ])
+        )
+        self.assertEqual(rc_add, 0)
+        cid = res_add["review_chain_id"]
+
+        # R1 submit -> R1 rework (advances to R2)
+        rc_s1, _ = q.cmd_review(q.build_parser().parse_args(["review", "--chain-id", cid, "--phase", "submit", "--summary", "R1", "--delay-sec", "0"]))
+        self.assertEqual(rc_s1, 0)
+        rc_w1, res_w1 = q.cmd_review(q.build_parser().parse_args(["review", "--chain-id", cid, "--phase", "rework", "--feedback", "R1 仍有缺陷", "--delay-sec", "0"]))
+        self.assertEqual(rc_w1, 0)
+        self.assertFalse(res_w1["blocked"])
+        self.assertEqual(res_w1["current_round"], 2)
+
+        # R2 submit -> R2 rework (hits max_review_rounds=2 -> transitions to [阻塞][Review]...)
+        rc_s2, _ = q.cmd_review(q.build_parser().parse_args(["review", "--chain-id", cid, "--phase", "submit", "--summary", "R2", "--delay-sec", "0"]))
+        self.assertEqual(rc_s2, 0)
+        rc_w2, res_w2 = q.cmd_review(
+            q.build_parser().parse_args([
+                "review", "--chain-id", cid, "--phase", "rework",
+                "--feedback", "R2 核心并发竞态仍未消除",
+                "--delay-sec", "0",
+            ])
+        )
+        self.assertEqual(rc_w2, 0, res_w2)
+        self.assertTrue(res_w2["blocked"])
+        self.assertEqual(res_w2["status"], "blocked_max_rounds")
+        self.assertIsNone(res_w2["next_job_id"])
+        self.assertEqual(res_w2["delete_job_ids"], [])
+        self.assertEqual(res_w2["archived_title"], "[阻塞][Review][Demo]边界熔断测试 (达到最大打回轮次R2)")
+
+        ren_blk = q.read_json(q.job_file(self.root, "pending", res_w2["rename_job_id"]))
+        assert ren_blk is not None
+        self.assertEqual(ren_blk["title"], "[阻塞][Review][Demo]边界熔断测试 (达到最大打回轮次R2)")
+
+        # Further transitions on blocked chain are rejected
+        rc_again, res_again = q.cmd_review(q.build_parser().parse_args(["review", "--chain-id", cid, "--phase", "submit"]))
+        self.assertEqual(rc_again, 2)
+        self.assertIn("terminal status", res_again["error"])
+
 if __name__ == "__main__":
     unittest.main()
 

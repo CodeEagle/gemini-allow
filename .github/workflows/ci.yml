@@ -25,6 +25,7 @@ jobs:
           /tmp/gemini-allow-ci --selftest-quota
           /tmp/gemini-allow-ci --selftest-events
           /tmp/gemini-allow-ci --selftest-health
+          /tmp/gemini-allow-ci --selftest-model
           /tmp/gemini-allow-ci --authorized-folders
           /tmp/gemini-allow-ci --resolve-mount "$PWD"
           rm -f /tmp/gemini-allow-ci

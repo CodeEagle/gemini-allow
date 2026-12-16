@@ -38,12 +38,13 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
       --list-sidebar        List sidebar conversations as JSON and exit (native AX, no cua-driver; add --ensure-window to wake window).
       --ax-rename           Rename a sidebar conversation via native AX (requires --title and --conv-id or --match-title).
       --ax-delete           Delete a terminal sidebar conversation via native AX with 4-layer safety firewall.
-      --ax-dispatch         Dispatch a new Task conversation via native AX (--dir, --title, --prompt-file, native NSOpenPanel mount).
+      --ax-dispatch         Dispatch a new Task conversation via native AX (--dir, --title, --prompt-file, [--model neon|carbon|hydrogen|auto], native NSOpenPanel mount).
       --probe               Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
       --probe-chat <id>     Switch to sidebar conversation <id>, inspect latest rows and exit.
       --selftest-quota      Run offline self-tests for the quota limit/recovery detector and exit.
       --selftest-events     Run offline self-tests for SQLite watermarks, any-chat reconnect & event dedup.
       --selftest-health     Run offline self-tests for authorized folder resolution, backup-limit card & app health monitor.
+      --selftest-model      Run offline self-tests for native AX ModelSelectorView parsing, matching & quota detection.
       -h, --help            Show this help message.
 
     Control:
@@ -3107,7 +3108,7 @@ func findBackupLimitContinueButton(in window: AXUIElement, maxNodes: Int = 220, 
         if err == .cannotComplete { timeouts += 1; return nil }
         if err != .success { return nil }
         timeouts = 0
-        if (depth > 0 && role == "AXApplication") || leafRoles.contains(role) { return nil }
+        if (depth > 0 && (role == "AXApplication" || role == "AXOutline")) || leafRoles.contains(role) { return nil }
         if role == "AXGroup" && groupHasBackupSignal(el) {
             if let btn = findContinueInGroup(el, 0) {
                 return btn
@@ -3292,6 +3293,7 @@ func axFindFirst(
     maxDepth: Int = 18,
     maxNodes: Int = 4000,
     skipLargeMessageScroll: Bool = false,
+    skipSidebarOutline: Bool = false,
     pred: (AXUIElement, String, String) -> Bool
 ) -> AXUIElement? {
     var visited = 0
@@ -3301,6 +3303,9 @@ func axFindFirst(
         let (role, ident, err) = copyRoleAndId(el)
         if err != .success { return nil }
         if d > 0 && role == "AXApplication" { return nil }
+        if skipSidebarOutline && d > 0 && (role == "AXOutline" || ident.hasPrefix("sidebar.conversation.")) {
+            return nil
+        }
         if pred(el, role, ident) { return el }
         if d > 0 && nativeAXLeafRoles.contains(role) { return nil }
         if skipLargeMessageScroll && d > 0 && role == "AXScrollArea",
@@ -3321,6 +3326,7 @@ func axFindAllMatching(
     maxDepth: Int = 16,
     maxNodes: Int = 4000,
     skipLargeMessageScroll: Bool = false,
+    skipSidebarOutline: Bool = false,
     pred: (AXUIElement, String, String) -> Bool
 ) -> [AXUIElement] {
     var out: [AXUIElement] = []
@@ -3331,6 +3337,9 @@ func axFindAllMatching(
         let (role, ident, err) = copyRoleAndId(el)
         if err != .success { return }
         if d > 0 && role == "AXApplication" { return }
+        if skipSidebarOutline && d > 0 && (role == "AXOutline" || ident.hasPrefix("sidebar.conversation.")) {
+            return
+        }
         if pred(el, role, ident) { out.append(el) }
         if d > 0 && nativeAXLeafRoles.contains(role) { return }
         if skipLargeMessageScroll && d > 0 && role == "AXScrollArea",
@@ -4806,7 +4815,7 @@ private let exactZeroFoldersButtonLabels: Set<String> = [
 ]
 
 func findFoldersButtonAX(in window: AXUIElement) -> AXUIElement? {
-    return axFindFirst(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, ident in
+    return axFindFirst(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
         guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else { return false }
         guard !ident.hasPrefix("sidebar.") else { return false }
         let (t, d) = copyTitleAndDesc(el)
@@ -4827,7 +4836,7 @@ func findFoldersButtonAX(in window: AXUIElement) -> AXUIElement? {
 }
 
 func hasAllFilesAndFoldersChipAX(in window: AXUIElement) -> Bool {
-    return axFindFirst(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, ident in
+    return axFindFirst(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
         guard !ident.hasPrefix("sidebar."), role != "AXOutline" else { return false }
         guard role == "AXButton" || role == "AXStaticText" || role == "AXGroup" else { return false }
         if role == "AXStaticText" {
@@ -4847,7 +4856,7 @@ func hasAllFilesAndFoldersChipAX(in window: AXUIElement) -> Bool {
 }
 
 func findRemoveFolderButtonsAX(in window: AXUIElement) -> [AXUIElement] {
-    return axFindAllMatching(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, ident in
+    return axFindAllMatching(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
         guard role == "AXButton" && !ident.hasPrefix("sidebar.") else { return false }
         var (t, d) = copyTitleAndDesc(el)
         let h = str(el, "AXHelp")
@@ -4863,7 +4872,7 @@ func findFolderChipCountAX(in window: AXUIElement, expectedBasename: String) -> 
     if hasAllFilesAndFoldersChipAX(in: window) {
         return (false, true)
     }
-    let btns = axFindAllMatching(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { _, role, ident in
+    let btns = axFindAllMatching(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { _, role, ident in
         (role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton") && !ident.hasPrefix("sidebar.")
     })
     var hasZero = false
@@ -4912,7 +4921,7 @@ func findFolderChipCountAX(in window: AXUIElement, expectedBasename: String) -> 
             matched = true
         } else if !hasZero {
             // 兼容 ConnectedFolderInputChip 将文件夹短名渲染在芯片 AXStaticText 而非 AXButton 标题的场景
-            let chipTextHit = axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, pred: { el, role, ident in
+            let chipTextHit = axFindFirst(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
                 guard role == "AXStaticText", !ident.hasPrefix("sidebar.") else { return false }
                 let txt = copyStaticText(el).trimmingCharacters(in: .whitespacesAndNewlines)
                 return txt == expectedBasename || txt.hasPrefix("\(expectedBasename) +")
@@ -4929,12 +4938,12 @@ func findFolderChipCountAX(in window: AXUIElement, expectedBasename: String) -> 
 }
 
 func findComposerTextAreaAX(in window: AXUIElement) -> AXUIElement? {
-    if let exact = axFindFirst(window, maxDepth: 18, maxNodes: 1500, skipLargeMessageScroll: true, pred: { _, _, ident in
+    if let exact = axFindFirst(window, maxDepth: 18, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { _, _, ident in
         ident == composerInputId
     }) {
         return exact
     }
-    return axFindFirst(window, maxDepth: 18, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, _ in
+    return axFindFirst(window, maxDepth: 18, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, _ in
         guard role == "AXTextArea" && isAttributeSettable(el, "AXValue") else { return false }
         let desc = str(el, "AXDescription")
         let help = str(el, "AXHelp")
@@ -4944,7 +4953,7 @@ func findComposerTextAreaAX(in window: AXUIElement) -> AXUIElement? {
             || desc.localizedCaseInsensitiveContains("what's next")
             || help.contains("Gemini")
             || !desc.isEmpty
-    }) ?? axFindFirst(window, maxDepth: 18, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, _ in
+    }) ?? axFindFirst(window, maxDepth: 18, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, _ in
         role == "AXTextArea" && isAttributeSettable(el, "AXValue")
     })
 }
@@ -4959,7 +4968,7 @@ func isInTaskModeAX(in window: AXUIElement) -> Bool {
             return true
         }
     }
-    if let modeBtn = axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, pred: { _, _, ident in
+    if let modeBtn = axFindFirst(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { _, _, ident in
         ident == "chat-input-mode-assign"
     }) {
         let h = str(modeBtn, "AXHelp")
@@ -4979,7 +4988,7 @@ func hasComposerDraftAX(in window: AXUIElement) -> Bool {
 
 func hasQuotaBannerAX(in window: AXUIElement) -> Bool {
     if isIgnoreQuotaRuntimeEnabled() { return false }
-    return axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, pred: { el, role, _ in
+    return axFindFirst(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, _ in
         guard role == "AXStaticText" || role == "AXHeading" else { return false }
         let txt = copyStaticText(el)
         let desc = str(el, "AXDescription")
@@ -5785,7 +5794,7 @@ func attachSingleFolderAX(
     let preChip = findFolderChipCountAX(in: window, expectedBasename: folderBase)
     if !preChip.hasFoldersZero && preChip.matchesExpected && !folderBase.isEmpty {
         // 仅当芯片明确命中该目录名（而非折叠的 '2 folders'）时免开菜单短路
-        let explicitNamedChip = axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, pred: { el, role, ident in
+        let explicitNamedChip = axFindFirst(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
             guard !ident.hasPrefix("sidebar.") else { return false }
             if role == "AXButton" {
                 let (t, d) = copyTitleAndDesc(el)
@@ -5818,7 +5827,7 @@ func attachSingleFolderAX(
                 attachedNames.insert(target)
             }
         }
-        return axFindFirst(window, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { el, role, ident in
+        return axFindFirst(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
             guard (role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton"),
                   !ident.hasPrefix("sidebar.") else { return false }
             let (t, d) = copyTitleAndDesc(el)
@@ -6370,6 +6379,802 @@ func attachSingleFolderAX(
     return (false, "ax_failed", "folder '\(folderCanon)' missing in Folders menu and Add new folder item unavailable")
 }
 
+// ---- 原生 AX 模型选择器切换（Gemini 1.156.8+ ModelSelectorView / ModelSelectorPopoverContent） ----
+
+enum GeminiModelKindAX: String, CaseIterable {
+    case neon = "neon"
+    case carbon = "carbon"
+    case hydrogen = "hydrogen"
+    case auto = "auto"
+
+    var canonicalEnglishTitle: String {
+        switch self {
+        case .neon: return "Neon"
+        case .carbon: return "Carbon"
+        case .hydrogen: return "Hydrogen"
+        case .auto: return "Auto"
+        }
+    }
+}
+
+func parseRequestedGeminiModelAX(_ raw: String?) -> GeminiModelKindAX? {
+    guard let raw = raw else { return nil }
+    let trimmed = raw
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .trimmingCharacters(in: CharacterSet(charactersIn: "\"\u{201C}\u{201D}'\u{2018}\u{2019}"))
+        .lowercased()
+    if trimmed.isEmpty { return nil }
+    switch trimmed {
+    case "neon":
+        return .neon
+    case "carbon":
+        return .carbon
+    case "hydrogen":
+        return .hydrogen
+    case "auto", "自动", "自動", "auto mode", "自动模式", "自動模式":
+        return .auto
+    default:
+        return nil
+    }
+}
+
+func textIndicatesModelQuotaReachedAX(_ text: String) -> Bool {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return false }
+    let lower = trimmed.lowercased()
+    if lower.contains("usage limit reached")
+        || lower.contains("limit reached")
+        || lower.contains("reached your usage limit")
+        || lower.contains("reached your current usage limit") {
+        return true
+    }
+    return trimmed.contains("已达到用量限额")
+        || trimmed.contains("已达到上限")
+        || trimmed.contains("已達到用量限額")
+        || trimmed.contains("已達到上限")
+        || trimmed.contains("用量已达上限")
+        || trimmed.contains("达到使用上限")
+}
+
+private func isModelWordBoundaryTailAX(_ tail: Substring) -> Bool {
+    guard let first = tail.first else { return true }
+    if first.isASCII && first.isLetter {
+        return false
+    }
+    return true
+}
+
+func extractLeadingGeminiModelTokenAX(_ raw: String) -> GeminiModelKindAX? {
+    let cleaned = raw
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .trimmingCharacters(in: CharacterSet(charactersIn: "\"\u{201C}\u{201D}'\u{2018}\u{2019}•·"))
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleaned.isEmpty { return nil }
+    let lower = cleaned.lowercased()
+    for candidate in [GeminiModelKindAX.neon, .carbon, .hydrogen] {
+        let key = candidate.rawValue
+        if lower.hasPrefix(key) {
+            let tail = lower.dropFirst(key.count)
+            if isModelWordBoundaryTailAX(tail) {
+                return candidate
+            }
+        }
+    }
+    if lower.hasPrefix("auto") {
+        let tail = lower.dropFirst(4)
+        if isModelWordBoundaryTailAX(tail) {
+            return .auto
+        }
+    }
+    if cleaned.hasPrefix("自动") || cleaned.hasPrefix("自動") {
+        return .auto
+    }
+    return nil
+}
+
+func isModelSelectorToolbarButtonAX(
+    role: String,
+    ident: String,
+    title: String,
+    desc: String,
+    help: String = "",
+    childTexts: [String] = []
+) -> Bool {
+    guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else {
+        return false
+    }
+    if ident.hasPrefix("sidebar.") { return false }
+    if ident == "tab_stop_model_selector" {
+        return true
+    }
+    let idLower = ident.lowercased()
+    if idLower.contains("model_selector") || idLower.contains("modelselector") {
+        return true
+    }
+    let candidates = [title, desc, help, childTexts.joined(separator: " ")]
+    for cand in candidates {
+        let t = cand.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty || t.count > 120 { continue }
+        let lower = t.lowercased()
+        if lower.contains("choose model") || t.contains("选择模型") || t.contains("選擇模型") {
+            return true
+        }
+    }
+    return false
+}
+
+func parseActiveModelFromSelectorLabelAX(_ rawLabel: String) -> GeminiModelKindAX? {
+    var s = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.isEmpty { return nil }
+    // Strip MODEL_SELECTOR_CHOOSE_MODEL suffix: '%@, Choose model' / '%@，选择模型' / '%@，選擇模型'
+    if let rg = s.range(of: #"(?:[,，\s]+)?(?:choose\s+model|选择模型|選擇模型)\s*$"#, options: [.regularExpression, .caseInsensitive]) {
+        s = String(s[..<rg.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if let direct = extractLeadingGeminiModelTokenAX(s) {
+        return direct
+    }
+    for part in s.components(separatedBy: CharacterSet(charactersIn: "\n,，|")) {
+        if let hit = extractLeadingGeminiModelTokenAX(part) {
+            return hit
+        }
+    }
+    return nil
+}
+
+enum ModelPopoverNodeKindAX: Equatable {
+    case none
+    case listViewSwitch
+    case listRow
+    case periodicTile
+    case switchAction
+    case alreadyActive
+}
+
+struct ModelPopoverNodeClassificationAX: Equatable {
+    let kind: ModelPopoverNodeKindAX
+    let matchedModel: GeminiModelKindAX?
+    let isQuotaLimited: Bool
+}
+
+private func isDecorativeElementBadgeTokenAX(_ token: String) -> Bool {
+    let t = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if t.isEmpty { return true }
+    if Int(t) != nil && t.count <= 3 { return true }
+    return t == "h" || t == "c" || t == "ne" || t == "✓" || t == "✔"
+}
+
+private func parsePeriodicTableTileModelAX(_ text: String) -> GeminiModelKindAX? {
+    let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if t.isEmpty { return nil }
+    let lower = t.lowercased()
+    let hasPeriodicSignal = (lower.contains("atomic number") && lower.contains("gemini model"))
+        || ((t.contains("原子序数") || t.contains("原子序數")) && (lower.contains("gemini") && (t.contains("模型") || lower.contains("model"))))
+    guard hasPeriodicSignal else { return nil }
+    return extractLeadingGeminiModelTokenAX(t)
+}
+
+private func parsePeriodicTableActionButtonAX(_ text: String) -> (model: GeminiModelKindAX, isAlreadyActive: Bool)? {
+    let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if t.isEmpty || t.count > 80 { return nil }
+    let lower = t.lowercased()
+
+    // Auto mode special labels: 'Switch to Auto mode' / '切换到自动模式' / 'Auto mode active' / '已启用自动模式'
+    if lower == "switch to auto mode"
+        || lower == "switch to auto"
+        || lower == "use auto mode"
+        || lower == "use auto"
+        || t == "切换到自动模式"
+        || t == "切換到自動模式"
+        || t == "使用自动模式"
+        || t == "使用“自动”"
+        || t == "使用自动" {
+        return (.auto, false)
+    }
+    if lower == "auto mode active"
+        || lower == "using auto mode"
+        || lower == "using auto"
+        || t == "已启用自动模式"
+        || t == "已啟用自動模式"
+        || t == "正在使用自动模式"
+        || t == "正在使用“自动”" {
+        return (.auto, true)
+    }
+
+    let quoteChars = CharacterSet(charactersIn: "\"\u{201C}\u{201D}'\u{2018}\u{2019} ")
+    for prefix in ["switch to ", "use "] {
+        if lower.hasPrefix(prefix) {
+            let rest = String(t.dropFirst(prefix.count)).trimmingCharacters(in: quoteChars)
+            if let m = parseRequestedGeminiModelAX(rest) {
+                return (m, false)
+            }
+        }
+    }
+    if lower.hasPrefix("using ") {
+        let rest = String(t.dropFirst("using ".count)).trimmingCharacters(in: quoteChars)
+        if let m = parseRequestedGeminiModelAX(rest) {
+            return (m, true)
+        }
+    }
+    for zhPrefix in ["切换到", "切換到", "使用"] {
+        if t.hasPrefix(zhPrefix) {
+            let rest = String(t.dropFirst(zhPrefix.count)).trimmingCharacters(in: quoteChars)
+            if let m = parseRequestedGeminiModelAX(rest) {
+                return (m, false)
+            }
+        }
+    }
+    for zhActivePrefix in ["正在使用", "已启用", "已啟用"] {
+        if t.hasPrefix(zhActivePrefix) {
+            let rest = String(t.dropFirst(zhActivePrefix.count)).trimmingCharacters(in: quoteChars)
+            if let m = parseRequestedGeminiModelAX(rest) {
+                return (m, true)
+            }
+        }
+    }
+    return nil
+}
+
+private func isExactOrHeaderModelSegmentAX(_ segment: String) -> GeminiModelKindAX? {
+    let t = segment
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .trimmingCharacters(in: CharacterSet(charactersIn: "\"\u{201C}\u{201D}'\u{2018}\u{2019}"))
+    if t.isEmpty || isDecorativeElementBadgeTokenAX(t) { return nil }
+    let lower = t.lowercased()
+    if lower.contains("choose model") || t.contains("选择模型") || t.contains("選擇模型") {
+        return nil
+    }
+    if let direct = parseRequestedGeminiModelAX(t) {
+        return direct
+    }
+    // Match 'Neon, ...' / 'Neon — ...' / 'Carbon (Pro)' / '自动 - ...'
+    // Avoid matching mid-sentence prose descriptions over 64 chars unless separated by comma/newline
+    let firstLine = t.components(separatedBy: CharacterSet.newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? t
+    let headClause = firstLine.components(separatedBy: CharacterSet(charactersIn: ",，—–-·:：")).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? firstLine
+    if let exactHead = parseRequestedGeminiModelAX(headClause) {
+        return exactHead
+    }
+    if headClause.count <= 28, let tok = extractLeadingGeminiModelTokenAX(headClause) {
+        return tok
+    }
+    return nil
+}
+
+func classifyModelPopoverNodeAX(
+    role: String,
+    ident: String,
+    title: String,
+    desc: String,
+    help: String = "",
+    rawValue: String = "",
+    enabled: Bool = true,
+    childTexts: [String] = [],
+    targetModel: GeminiModelKindAX
+) -> ModelPopoverNodeClassificationAX {
+    if role == "AXApplication" || role == "AXMenuBar" || role == "AXMenuBarItem" || role == "AXScrollBar" || ident.hasPrefix("sidebar.") {
+        return ModelPopoverNodeClassificationAX(kind: .none, matchedModel: nil, isQuotaLimited: false)
+    }
+    // Exclude toolbar trigger button itself
+    if isModelSelectorToolbarButtonAX(role: role, ident: ident, title: title, desc: desc, help: help, childTexts: []) {
+        return ModelPopoverNodeClassificationAX(kind: .none, matchedModel: nil, isQuotaLimited: false)
+    }
+
+    var allSegments: [String] = []
+    for raw in [title, desc, help, rawValue] + childTexts {
+        for line in raw.components(separatedBy: CharacterSet.newlines) {
+            let s = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !s.isEmpty && !allSegments.contains(s) {
+                allSegments.append(s)
+            }
+        }
+    }
+    let fullBlob = ([ident] + allSegments).joined(separator: " ")
+    let hasQuotaSignal = textIndicatesModelQuotaReachedAX(fullBlob)
+
+    // 1. Periodic Table -> List View toggle button ('List view' / '列表视图' / PERIODIC_TABLE_COMPACT_LIST_VIEW)
+    let idLower = ident.lowercased()
+    if idLower.contains("periodic_table_compact_list_view") || idLower.contains("compact_list_view") {
+        return ModelPopoverNodeClassificationAX(kind: .listViewSwitch, matchedModel: nil, isQuotaLimited: false)
+    }
+    for seg in allSegments {
+        let low = seg.lowercased()
+        if low == "list view" || seg == "列表视图" || seg == "清單檢視" {
+            if allSegments.count <= 3 {
+                return ModelPopoverNodeClassificationAX(kind: .listViewSwitch, matchedModel: nil, isQuotaLimited: false)
+            }
+        }
+    }
+
+    // 2. Periodic Table explicit action buttons ('Switch to %@' / '切换到 %@' / 'Use %@' / 'Using %@' / 'Auto mode active')
+    for seg in allSegments {
+        if let act = parsePeriodicTableActionButtonAX(seg) {
+            guard act.model == targetModel else {
+                return ModelPopoverNodeClassificationAX(kind: .none, matchedModel: act.model, isQuotaLimited: false)
+            }
+            if act.isAlreadyActive {
+                return ModelPopoverNodeClassificationAX(kind: .alreadyActive, matchedModel: act.model, isQuotaLimited: false)
+            }
+            let quotaLimited = hasQuotaSignal || !enabled
+            return ModelPopoverNodeClassificationAX(kind: .switchAction, matchedModel: act.model, isQuotaLimited: quotaLimited)
+        }
+    }
+
+    // 3. Periodic Table element tile ('%1$@, atomic number %2$d, Gemini model' / '%1$@，原子序数 %2$d，Gemini 模型')
+    for seg in [title, desc, allSegments.joined(separator: ", ")] + allSegments {
+        if let tileModel = parsePeriodicTableTileModelAX(seg) {
+            guard tileModel == targetModel else {
+                return ModelPopoverNodeClassificationAX(kind: .none, matchedModel: tileModel, isQuotaLimited: false)
+            }
+            let quotaLimited = hasQuotaSignal || !enabled
+            return ModelPopoverNodeClassificationAX(kind: .periodicTile, matchedModel: tileModel, isQuotaLimited: quotaLimited)
+        }
+    }
+
+    // 4. Standard List View row (ServerModelRow / ModelPickerRowButtonStyle)
+    // Reject outer multi-model container groups that aggregate >= 2 distinct models!
+    var detectedModels: Set<GeminiModelKindAX> = []
+    var firstPrimaryModel: GeminiModelKindAX? = nil
+    for seg in allSegments {
+        if isDecorativeElementBadgeTokenAX(seg) { continue }
+        if let m = isExactOrHeaderModelSegmentAX(seg) {
+            detectedModels.insert(m)
+            if firstPrimaryModel == nil {
+                firstPrimaryModel = m
+            }
+        }
+    }
+    if detectedModels.count >= 2 {
+        return ModelPopoverNodeClassificationAX(kind: .none, matchedModel: nil, isQuotaLimited: false)
+    }
+    guard let rowModel = firstPrimaryModel, rowModel == targetModel else {
+        return ModelPopoverNodeClassificationAX(kind: .none, matchedModel: firstPrimaryModel, isQuotaLimited: false)
+    }
+
+    let interactiveRoles: Set<String> = ["AXButton", "AXMenuItem", "AXRadioButton", "AXCheckBox", "AXCell", "AXRow", "AXGroup"]
+    guard interactiveRoles.contains(role) else {
+        return ModelPopoverNodeClassificationAX(kind: .none, matchedModel: rowModel, isQuotaLimited: false)
+    }
+    let isDisabledInteractive = !enabled && (role == "AXButton" || role == "AXMenuItem" || role == "AXRadioButton" || role == "AXCheckBox")
+    let quotaLimited = hasQuotaSignal || isDisabledInteractive
+    return ModelPopoverNodeClassificationAX(kind: .listRow, matchedModel: rowModel, isQuotaLimited: quotaLimited)
+}
+
+func findModelSelectorButtonAX(in window: AXUIElement) -> (button: AXUIElement, label: String, activeModel: GeminiModelKindAX?)? {
+    guard let btn = axFindFirst(
+        window,
+        maxDepth: 18,
+        maxNodes: 4000,
+        skipLargeMessageScroll: true,
+        skipSidebarOutline: true,
+        pred: { el, role, ident in
+            guard role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton" else { return false }
+            guard !ident.hasPrefix("sidebar.") else { return false }
+            let (t, d) = copyTitleAndDesc(el)
+            let h = str(el, "AXHelp")
+            if isModelSelectorToolbarButtonAX(role: role, ident: ident, title: t, desc: d, help: h) {
+                return true
+            }
+            if t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && d.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let kidsTxt = collectDescendantStaticTextsAX(el, maxDepth: 3, maxNodes: 8)
+                return isModelSelectorToolbarButtonAX(role: role, ident: ident, title: t, desc: d, help: h, childTexts: kidsTxt)
+            }
+            return false
+        }
+    ) else {
+        return nil
+    }
+    let (t, d) = copyTitleAndDesc(btn)
+    let h = str(btn, "AXHelp").trimmingCharacters(in: .whitespacesAndNewlines)
+    let kidsTxt = collectDescendantStaticTextsAX(btn, maxDepth: 3, maxNodes: 8)
+    let candidates = [t, d, kidsTxt.joined(separator: " "), h]
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    for c in candidates {
+        if let parsed = parseActiveModelFromSelectorLabelAX(c) {
+            return (btn, c, parsed)
+        }
+    }
+    let fallbackLabel = candidates.first ?? ""
+    return (btn, fallbackLabel, nil)
+}
+
+func selectModelNativeAX(
+    in window: AXUIElement,
+    axApp: AXUIElement,
+    app: NSRunningApplication,
+    requestedModel: GeminiModelKindAX,
+    snapshot: inout DesktopSnapshotAX?,
+    didElevateFocus: inout Bool
+) -> (ok: Bool, code: String, effectiveModel: String?, error: String?) {
+    // a) 先读取当前工具栏模型选择按钮：若已是目标模型，零点击直接返回成功！
+    guard let initialBtnInfo = findModelSelectorButtonAX(in: window) else {
+        return (false, "ax_failed", nil, "model selector button not found in Task mode")
+    }
+    if initialBtnInfo.activeModel == requestedModel {
+        return (true, "ok", requestedModel.rawValue, nil)
+    }
+
+    struct ModelPopupRowHitAX {
+        let pressEl: AXUIElement
+        let classification: ModelPopoverNodeClassificationAX
+        let label: String
+    }
+
+    struct ModelPopupScanAX {
+        var listViewSwitchEl: AXUIElement? = nil
+        var alreadyActiveHit: ModelPopupRowHitAX? = nil
+        var switchActionHit: ModelPopupRowHitAX? = nil
+        var listRowHit: ModelPopupRowHitAX? = nil
+        var periodicTileHit: ModelPopupRowHitAX? = nil
+    }
+
+    func collectModelPopupContainers() -> [AXUIElement] {
+        var containers: [AXUIElement] = []
+        func appendUnique(_ el: AXUIElement) {
+            if !containers.contains(where: { CFEqual($0, el) }) {
+                containers.append(el)
+            }
+        }
+
+        if let focusedObj = attr(axApp, "AXFocusedUIElement"), CFGetTypeID(focusedObj) == AXUIElementGetTypeID() {
+            var cur: AXUIElement? = (focusedObj as! AXUIElement)
+            var hitMenuBar = false
+            var candidatePopup: AXUIElement? = nil
+            for _ in 0..<14 {
+                guard let node = cur else { break }
+                if CFEqual(node, window) { break }
+                let (r, ident, err) = copyRoleAndId(node)
+                if err != .success || r == "AXApplication" { break }
+                if r == "AXMenuBar" || r == "AXMenuBarItem" {
+                    hitMenuBar = true
+                    break
+                }
+                if (r == "AXPopover" || r == "AXMenu") && !ident.hasPrefix("sidebar.conversation.") {
+                    candidatePopup = node
+                } else if r == "AXWindow" && !windowHasNativeGeminiUI(node) {
+                    let wt = str(node, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if ident != "open-panel" && !isSettingsWindowTitle(wt) && wt != "Open" && wt != "打开" && wt != "Choose" && wt != "选择" {
+                        if candidatePopup == nil { candidatePopup = node }
+                    }
+                }
+                cur = axParentElement(node)
+            }
+            if !hitMenuBar, let pop = candidatePopup {
+                appendUnique(pop)
+            }
+        }
+
+        for root in [window, axApp] {
+            for pop in collectNonMenuBarPopupMenusAX(in: root, maxDepth: 16, maxNodes: 2000, includePopovers: true) {
+                appendUnique(pop)
+            }
+        }
+
+        if let appWins = attr(axApp, "AXWindows") as? [AXUIElement] {
+            for w in appWins where !CFEqual(w, window) {
+                let ident = str(w, "AXIdentifier")
+                let wt = str(w, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+                if ident == "open-panel" || isSettingsWindowTitle(wt) || wt == "Open" || wt == "打开" || wt == "Choose" || wt == "选择" {
+                    continue
+                }
+                if windowHasNativeGeminiUI(w) { continue }
+                appendUnique(w)
+            }
+        }
+        return containers
+    }
+
+    func scanModelPopupContainers(for targetModel: GeminiModelKindAX) -> (containers: [AXUIElement], scan: ModelPopupScanAX) {
+        let containers = collectModelPopupContainers()
+        var scan = ModelPopupScanAX()
+
+        func inspectRowDetails(_ rowEl: AXUIElement) -> (texts: [String], innerPress: AXUIElement?, innerDisabledButton: Bool) {
+            var texts: [String] = []
+            var innerPress: AXUIElement? = nil
+            var sawEnabledPress = false
+            var sawDisabledBtn = false
+            var subVisited = 0
+
+            func walkSub(_ sub: AXUIElement, _ sd: Int) {
+                if sd > 5 || subVisited >= 42 { return }
+                subVisited += 1
+                let (sr, _, serr) = copyRoleAndId(sub)
+                if serr != .success { return }
+                if sd > 0 {
+                    if sr == "AXStaticText" {
+                        let txt = copyStaticText(sub).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !txt.isEmpty && !texts.contains(txt) {
+                            texts.append(txt)
+                        }
+                        return
+                    }
+                    if sr == "AXButton" || sr == "AXMenuItem" || sr == "AXRadioButton" || sr == "AXCheckBox" {
+                        let en = isElementEnabled(sub)
+                        if en {
+                            sawEnabledPress = true
+                            if innerPress == nil { innerPress = sub }
+                        } else {
+                            sawDisabledBtn = true
+                        }
+                        let (bt, bd) = copyTitleAndDesc(sub)
+                        for piece in [bt, bd] {
+                            let blbl = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !blbl.isEmpty && !texts.contains(blbl) {
+                                texts.append(blbl)
+                            }
+                        }
+                    } else if innerPress == nil && isElementEnabled(sub) && axSupportsPressAction(sub) {
+                        sawEnabledPress = true
+                        innerPress = sub
+                    }
+                }
+                guard let skids = attr(sub, "AXChildren") as? [AXUIElement] else { return }
+                for sk in skids.prefix(18) {
+                    if subVisited >= 42 { break }
+                    walkSub(sk, sd + 1)
+                }
+            }
+            walkSub(rowEl, 0)
+            return (texts, innerPress, sawDisabledBtn && !sawEnabledPress)
+        }
+
+        for container in containers {
+            var visited = 0
+            func walkPopup(_ el: AXUIElement, _ depth: Int) {
+                if depth > 14 || visited >= 1400 { return }
+                visited += 1
+                let (role, ident, err) = copyRoleAndId(el)
+                if err != .success { return }
+                if depth > 0 && (role == "AXApplication" || role == "AXMenuBar" || role == "AXMenuBarItem" || role == "AXOutline" || ident.hasPrefix("sidebar.")) {
+                    return
+                }
+                if role == "AXScrollBar" { return }
+
+                let inspectableRoles: Set<String> = ["AXButton", "AXMenuItem", "AXRadioButton", "AXCheckBox", "AXCell", "AXRow", "AXGroup"]
+                if depth > 0 && inspectableRoles.contains(role) {
+                    let (t, d) = copyTitleAndDesc(el)
+                    let h = str(el, "AXHelp")
+                    let rv = str(el, "AXValue")
+                    let selfEnabled = isElementEnabled(el)
+                    let sub = inspectRowDetails(el)
+                    let effEnabled = selfEnabled && !sub.innerDisabledButton
+                    let cls = classifyModelPopoverNodeAX(
+                        role: role,
+                        ident: ident,
+                        title: t,
+                        desc: d,
+                        help: h,
+                        rawValue: rv,
+                        enabled: effEnabled,
+                        childTexts: sub.texts,
+                        targetModel: targetModel
+                    )
+                    if cls.kind != .none {
+                        let targetEl: AXUIElement
+                        if role == "AXButton" || role == "AXMenuItem" || role == "AXRadioButton" || role == "AXCheckBox" || axSupportsPressAction(el) {
+                            targetEl = el
+                        } else {
+                            targetEl = sub.innerPress ?? el
+                        }
+                        let lbl = ([t, d] + sub.texts).first(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? targetModel.rawValue
+                        let hit = ModelPopupRowHitAX(pressEl: targetEl, classification: cls, label: lbl)
+                        switch cls.kind {
+                        case .listViewSwitch:
+                            if scan.listViewSwitchEl == nil { scan.listViewSwitchEl = targetEl }
+                        case .alreadyActive:
+                            if scan.alreadyActiveHit == nil { scan.alreadyActiveHit = hit }
+                        case .switchAction:
+                            if scan.switchActionHit == nil { scan.switchActionHit = hit }
+                        case .listRow:
+                            if scan.listRowHit == nil { scan.listRowHit = hit }
+                        case .periodicTile:
+                            if scan.periodicTileHit == nil { scan.periodicTileHit = hit }
+                        case .none:
+                            break
+                        }
+                        if role == "AXButton" || role == "AXMenuItem" || role == "AXRadioButton" {
+                            return
+                        }
+                    }
+                }
+
+                if depth > 0 && nativeAXLeafRoles.contains(role) { return }
+                guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
+                for k in kids.prefix(120) {
+                    if visited >= 1400 { break }
+                    walkPopup(k, depth + 1)
+                }
+            }
+            walkPopup(container, 0)
+        }
+        return (containers, scan)
+    }
+
+    func pressElementOrCenterAX(_ el: AXUIElement) -> Bool {
+        if AXUIElementPerformAction(el, "AXPress" as CFString) == .success {
+            return true
+        }
+        if AXUIElementPerformAction(el, "AXPick" as CFString) == .success {
+            return true
+        }
+        if let frame = copyFrame(el), frame.width > 2, frame.height > 2 {
+            let pt = CGPoint(x: frame.midX, y: frame.midY)
+            if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+               let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                down.postToPid(app.processIdentifier)
+                usleep(35_000)
+                up.postToPid(app.processIdentifier)
+                return true
+            }
+        }
+        return false
+    }
+
+    // b) 点击模型选择按钮打开弹出面板（优先纯后台 AXPress，冷态未弹出再复用快照短暂唤醒并在派发提交前还原焦点）
+    let openModes: [(useWake: Bool, activateApp: Bool)] = [
+        (false, false),
+        (true, false),
+        (true, true),
+    ]
+
+    var openedScan: ModelPopupScanAX? = nil
+    for mode in openModes {
+        if let cur = findModelSelectorButtonAX(in: window), cur.activeModel == requestedModel {
+            cancelAllMenus(in: [window, axApp])
+            return (true, "ok", requestedModel.rawValue, nil)
+        }
+        cancelAllMenus(in: [window, axApp])
+        usleep(60_000)
+
+        if mode.useWake {
+            if snapshot == nil {
+                snapshot = captureDesktopSnapshotAX(app: app, window: window)
+            }
+            prepareWindowForModalPopupAX(app: app, axApp: axApp, window: window, activateApp: mode.activateApp)
+            if mode.activateApp {
+                didElevateFocus = true
+            }
+        }
+
+        guard let btnInfo = findModelSelectorButtonAX(in: window) else { continue }
+        if btnInfo.activeModel == requestedModel {
+            return (true, "ok", requestedModel.rawValue, nil)
+        }
+        _ = pressElementOrCenterAX(btnInfo.button)
+
+        var latestScan = ModelPopupScanAX()
+        let appeared = axWaitUntil(timeoutSec: 1.5, intervalMs: 70) {
+            let res = scanModelPopupContainers(for: requestedModel)
+            latestScan = res.scan
+            return !res.containers.isEmpty && (
+                latestScan.alreadyActiveHit != nil
+                || latestScan.switchActionHit != nil
+                || latestScan.listRowHit != nil
+                || latestScan.periodicTileHit != nil
+                || latestScan.listViewSwitchEl != nil
+            )
+        }
+        if appeared {
+            openedScan = latestScan
+            break
+        }
+    }
+
+    guard var activeScan = openedScan else {
+        cancelAllMenus(in: [window, axApp])
+        if let cur = findModelSelectorButtonAX(in: window), cur.activeModel == requestedModel {
+            return (true, "ok", requestedModel.rawValue, nil)
+        }
+        return (false, "ax_failed", nil, "model selector popover did not open for '\(requestedModel.rawValue)'")
+    }
+
+    // c) 若弹出的是元素周期表视图且存在 'List view' / '列表视图' 按钮，优先切回标准列表视图以便直接检出限额与一键点选
+    if activeScan.listRowHit == nil,
+       activeScan.switchActionHit == nil,
+       activeScan.alreadyActiveHit == nil,
+       let listViewBtn = activeScan.listViewSwitchEl {
+        _ = pressElementOrCenterAX(listViewBtn)
+        usleep(220_000)
+        _ = axWaitUntil(timeoutSec: 1.2, intervalMs: 60) {
+            let refreshed = scanModelPopupContainers(for: requestedModel).scan
+            if refreshed.listRowHit != nil || refreshed.switchActionHit != nil || refreshed.alreadyActiveHit != nil || refreshed.periodicTileHit != nil {
+                activeScan = refreshed
+                return refreshed.listRowHit != nil || refreshed.switchActionHit != nil || refreshed.alreadyActiveHit != nil
+            }
+            return false
+        }
+    }
+
+    if activeScan.alreadyActiveHit != nil {
+        cancelAllMenus(in: [window, axApp])
+        return (true, "ok", requestedModel.rawValue, nil)
+    }
+
+    let ignoreQuota = isIgnoreQuotaRuntimeEnabled()
+
+    func attemptSelectTarget(_ targetModel: GeminiModelKindAX, scan: ModelPopupScanAX) -> (ok: Bool, quotaExhausted: Bool, err: String?) {
+        if scan.alreadyActiveHit != nil {
+            return (true, false, nil)
+        }
+
+        // 优先使用直接切换行（标准列表行 listRow 或周期表操作按钮 switchAction）
+        if let directHit = scan.switchActionHit ?? scan.listRowHit {
+            if directHit.classification.isQuotaLimited && !ignoreQuota {
+                return (false, true, "model \(targetModel.rawValue) usage limit reached")
+            }
+            _ = pressElementOrCenterAX(directHit.pressEl)
+            let switched = axWaitUntil(timeoutSec: 2.0, intervalMs: 60) {
+                findModelSelectorButtonAX(in: window)?.activeModel == targetModel
+            }
+            if switched {
+                return (true, false, nil)
+            }
+            let postScan = scanModelPopupContainers(for: targetModel).scan
+            if let postHit = postScan.switchActionHit ?? postScan.listRowHit,
+               postHit.classification.isQuotaLimited && !ignoreQuota {
+                return (false, true, "model \(targetModel.rawValue) usage limit reached")
+            }
+            return (false, false, "toolbar model selector did not switch to '\(targetModel.rawValue)' after pressing '\(directHit.label)'")
+        }
+
+        // 周期表圆牌路径：先点圆牌 '%1$@, atomic number %2$d, Gemini model'，再确认工具栏已切换或跟进点击 'Switch to %@' / 'Use %@'
+        if let tileHit = scan.periodicTileHit {
+            if tileHit.classification.isQuotaLimited && !ignoreQuota {
+                return (false, true, "model \(targetModel.rawValue) usage limit reached")
+            }
+            _ = pressElementOrCenterAX(tileHit.pressEl)
+            usleep(180_000)
+            if findModelSelectorButtonAX(in: window)?.activeModel == targetModel {
+                return (true, false, nil)
+            }
+            let detailScan = scanModelPopupContainers(for: targetModel).scan
+            if detailScan.alreadyActiveHit != nil {
+                return (true, false, nil)
+            }
+            if let actHit = detailScan.switchActionHit ?? detailScan.listRowHit {
+                if actHit.classification.isQuotaLimited && !ignoreQuota {
+                    return (false, true, "model \(targetModel.rawValue) usage limit reached")
+                }
+                _ = pressElementOrCenterAX(actHit.pressEl)
+            }
+            let switched = axWaitUntil(timeoutSec: 2.0, intervalMs: 60) {
+                findModelSelectorButtonAX(in: window)?.activeModel == targetModel
+            }
+            if switched {
+                return (true, false, nil)
+            }
+            return (false, false, "toolbar model selector did not switch to '\(targetModel.rawValue)' from Periodic Table tile")
+        }
+
+        return (false, false, "model '\(targetModel.rawValue)' option not found in model selector popover")
+    }
+
+    let primaryOutcome = attemptSelectTarget(requestedModel, scan: activeScan)
+    if primaryOutcome.quotaExhausted {
+        cancelAllMenus(in: [window, axApp])
+        return (false, "quota_exhausted", requestedModel.rawValue, "model \(requestedModel.rawValue) usage limit reached")
+    }
+    if primaryOutcome.ok {
+        cancelAllMenus(in: [window, axApp])
+        return (true, "ok", requestedModel.rawValue, nil)
+    }
+
+    // 若显式开启了 IGNORE_QUOTA 且目标模型因限额不可点，尝试兜底切换到 Hydrogen
+    if ignoreQuota && requestedModel != .hydrogen {
+        let hydScan = scanModelPopupContainers(for: .hydrogen).scan
+        let hydOutcome = attemptSelectTarget(.hydrogen, scan: hydScan)
+        if hydOutcome.ok {
+            cancelAllMenus(in: [window, axApp])
+            return (true, "ok", GeminiModelKindAX.hydrogen.rawValue, nil)
+        }
+    }
+
+    cancelAllMenus(in: [window, axApp])
+    if let cur = findModelSelectorButtonAX(in: window), cur.activeModel == requestedModel {
+        return (true, "ok", requestedModel.rawValue, nil)
+    }
+    return (false, "ax_failed", findModelSelectorButtonAX(in: window)?.activeModel?.rawValue, primaryOutcome.err ?? "failed to switch model to '\(requestedModel.rawValue)'")
+}
+
 func nativeDispatchTaskAX(
     app: NSRunningApplication,
     axApp: AXUIElement,
@@ -6379,29 +7184,32 @@ func nativeDispatchTaskAX(
     title: String,
     prompt: String,
     extraDirs: [String],
-    needsHome: Bool
+    needsHome: Bool,
+    requestedModel: GeminiModelKindAX? = nil
 ) -> [String: Any] {
-    dismissStaleDialogsAX(axApp: axApp, geminiPID: app.processIdentifier, window: window)
+    let initialWindow = window
+    var activeWindow = window
+    dismissStaleDialogsAX(axApp: axApp, geminiPID: app.processIdentifier, window: activeWindow)
 
-    if !isSecondary && hasComposerDraftAX(in: window) {
+    if !isSecondary && hasComposerDraftAX(in: activeWindow) {
         return ["ok": false, "status": "deferred_user_draft", "code": "deferred_user_draft", "error": "unsent user draft in composer"]
     }
-    let rowsBefore = listSidebarRowsAX(in: window)
+    var rowsBefore = listSidebarRowsAX(in: activeWindow)
     let parentRowId = rowsBefore.first(where: { $0.selected })?.id
-    let beforeIds = Set(rowsBefore.map { $0.id })
+    var beforeIds = Set(rowsBefore.map { $0.id })
 
     var snapshot: DesktopSnapshotAX? = nil
     var didElevateFocus = false
     func restoreDesktopIfNeeded() {
         guard didElevateFocus, let snap = snapshot else { return }
-        restoreDesktopSnapshotAX(snap, app: app, axApp: axApp, window: window)
+        restoreDesktopSnapshotAX(snap, app: app, axApp: axApp, window: activeWindow)
         didElevateFocus = false
     }
 
     func restoreParentIfNeeded() {
         restoreDesktopIfNeeded()
         guard !isSecondary, let pidRow = parentRowId else { return }
-        if let row = listSidebarRowsAX(in: window).first(where: { $0.id == pidRow }) {
+        if let row = listSidebarRowsAX(in: initialWindow).first(where: { $0.id == pidRow }) {
             if !row.selected {
                 _ = AXUIElementPerformAction(row.el, "AXPress" as CFString)
             }
@@ -6422,7 +7230,7 @@ func nativeDispatchTaskAX(
         }
     }
     if !triggeredNew {
-        if let btn = axFindFirst(window, maxDepth: 14, maxNodes: 1200, skipLargeMessageScroll: true, pred: { el, role, _ in
+        if let btn = axFindFirst(activeWindow, maxDepth: 14, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, _ in
             guard role == "AXButton" else { return false }
             let (t, d) = copyTitleAndDesc(el)
             let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6436,10 +7244,50 @@ func nativeDispatchTaskAX(
         return ["ok": false, "status": "failed", "code": "ax_failed", "error": "failed to trigger New chat"]
     }
 
-    let composerAppeared = axWaitUntil(timeoutSec: 3.5, intervalMs: 60) {
-        axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, pred: { _, _, ident in
-            ident == "chat-input-mode-assign" || ident == composerInputId
-        }) != nil || findComposerTextAreaAX(in: window) != nil
+    func windowHasComposerReadyAX(_ w: AXUIElement) -> Bool {
+        return axFindFirst(
+            w,
+            maxDepth: 16,
+            maxNodes: 4000,
+            skipLargeMessageScroll: true,
+            skipSidebarOutline: true,
+            pred: { _, _, ident in
+                ident == "chat-input-mode-assign" || ident == composerInputId
+            }
+        ) != nil || findComposerTextAreaAX(in: w) != nil
+    }
+
+    let composerAppeared = axWaitUntil(timeoutSec: 4.0, intervalMs: 60) {
+        if windowHasComposerReadyAX(activeWindow) {
+            return true
+        }
+        // New Chat（尤其经 AXMenuBar 触发时）可能切换或新开另一个聊天窗口，实时从 axApp 刷新窗口引用
+        var candidates: [AXUIElement] = []
+        for key in ["AXFocusedWindow", "AXMainWindow"] {
+            if let wObj = attr(axApp, key), CFGetTypeID(wObj) == AXUIElementGetTypeID() {
+                let wEl = wObj as! AXUIElement
+                if !CFEqual(wEl, activeWindow) && windowHasNativeGeminiUI(wEl) {
+                    candidates.append(wEl)
+                }
+            }
+        }
+        for cw in listChatWindowsAX(in: axApp) where !CFEqual(cw, activeWindow) {
+            if !candidates.contains(where: { CFEqual($0, cw) }) {
+                candidates.append(cw)
+            }
+        }
+        for cand in candidates {
+            if !hasComposerDraftAX(in: cand) && windowHasComposerReadyAX(cand) {
+                activeWindow = cand
+                let refreshedRows = listSidebarRowsAX(in: activeWindow)
+                if !refreshedRows.isEmpty {
+                    rowsBefore = refreshedRows
+                    beforeIds.formUnion(refreshedRows.map { $0.id })
+                }
+                return true
+            }
+        }
+        return false
     }
     guard composerAppeared else {
         restoreParentIfNeeded()
@@ -6447,9 +7295,9 @@ func nativeDispatchTaskAX(
     }
 
     // 2. 切换到 Task 模式（对齐 geminidock startNewTask，含菜单栏兜底与残留文件夹芯片清理）
-    if !isInTaskModeAX(in: window) {
+    if !isInTaskModeAX(in: activeWindow) {
         var pressedTaskSwitch = false
-        if let assignBtn = axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, pred: { el, role, ident in
+        if let assignBtn = axFindFirst(activeWindow, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
             if ident == "chat-input-mode-assign" { return true }
             guard role == "AXButton" else { return false }
             let (t, d) = copyTitleAndDesc(el)
@@ -6472,11 +7320,11 @@ func nativeDispatchTaskAX(
             }
         }
         _ = axWaitUntil(timeoutSec: 3.0, intervalMs: 60) {
-            isInTaskModeAX(in: window) || hasQuotaBannerAX(in: window)
+            isInTaskModeAX(in: activeWindow) || hasQuotaBannerAX(in: activeWindow)
         }
     }
 
-    if hasQuotaBannerAX(in: window) {
+    if hasQuotaBannerAX(in: activeWindow) {
         restoreParentIfNeeded()
         return ["ok": false, "status": "quota_exhausted", "code": "quota_exhausted", "error": "Gemini Task quota limit banner detected"]
     }
@@ -6484,13 +7332,13 @@ func nativeDispatchTaskAX(
     let requiredFolders = computeRequiredMountFolders(dir: dir, extraDirs: extraDirs, needsHome: needsHome, homeDir: home)
 
     // 若窗口已显示 'All files & folders' / '所有文件和文件夹' 全盘授权芯片，保留无需清理或重复打开 Folders 菜单
-    var alreadyMountedAll = hasAllFilesAndFoldersChipAX(in: window)
-    let existingRemoveBtns = alreadyMountedAll ? [] : findRemoveFolderButtonsAX(in: window)
+    var alreadyMountedAll = hasAllFilesAndFoldersChipAX(in: activeWindow)
+    let existingRemoveBtns = alreadyMountedAll ? [] : findRemoveFolderButtonsAX(in: activeWindow)
     if !alreadyMountedAll && !existingRemoveBtns.isEmpty {
         if requiredFolders.count == 1 {
             let soleBase = URL(fileURLWithPath: requiredFolders[0]).lastPathComponent
-            let st = findFolderChipCountAX(in: window, expectedBasename: soleBase)
-            let hasMulti = existingRemoveBtns.count >= 2 || axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, pred: { el, role, ident in
+            let st = findFolderChipCountAX(in: activeWindow, expectedBasename: soleBase)
+            let hasMulti = existingRemoveBtns.count >= 2 || axFindFirst(activeWindow, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
                 guard role == "AXButton" && !ident.hasPrefix("sidebar.") else { return false }
                 let (t, d) = copyTitleAndDesc(el)
                 let lbl = t.isEmpty ? d : t
@@ -6505,7 +7353,7 @@ func nativeDispatchTaskAX(
         }
         if !alreadyMountedAll {
             for _ in 0..<8 {
-                let rmBtns = findRemoveFolderButtonsAX(in: window)
+                let rmBtns = findRemoveFolderButtonsAX(in: activeWindow)
                 guard let rm = rmBtns.first else { break }
                 _ = AXUIElementPerformAction(rm, "AXPress" as CFString)
                 usleep(120_000)
@@ -6514,12 +7362,12 @@ func nativeDispatchTaskAX(
     }
 
     if !alreadyMountedAll {
-        if let initialFolderBtn = findFoldersButtonAX(in: window) {
+        if let initialFolderBtn = findFoldersButtonAX(in: activeWindow) {
             if !isElementEnabled(initialFolderBtn) {
                 restoreParentIfNeeded()
                 return ["ok": false, "status": "quota_exhausted", "code": "quota_exhausted", "error": "Folders button disabled in Task mode"]
             }
-        } else if findRemoveFolderButtonsAX(in: window).isEmpty && !hasAllFilesAndFoldersChipAX(in: window) {
+        } else if findRemoveFolderButtonsAX(in: activeWindow).isEmpty && !hasAllFilesAndFoldersChipAX(in: activeWindow) {
             restoreParentIfNeeded()
             return ["ok": false, "status": "failed", "code": "ax_failed", "error": "Folders button not found in Task mode"]
         }
@@ -6530,7 +7378,7 @@ func nativeDispatchTaskAX(
             let mountRes = attachSingleFolderAX(
                 app: app,
                 axApp: axApp,
-                window: window,
+                window: activeWindow,
                 folder: folder,
                 authorizedFolders: authorizedSet,
                 snapshot: &snapshot,
@@ -6549,11 +7397,46 @@ func nativeDispatchTaskAX(
         }
     }
 
-    // 目录挂载完成后立刻归还用户桌面与键盘焦点，后续输入、提交与重命名全程纯后台执行
+    // 3.5 模型选择器切换（在确认 Task 模式并挂好目录后、写入并提交 Prompt 之前执行）
+    var effectiveModelName: String = findModelSelectorButtonAX(in: activeWindow)?.activeModel?.rawValue ?? ""
+    if let targetModel = requestedModel {
+        let modelRes = selectModelNativeAX(
+            in: activeWindow,
+            axApp: axApp,
+            app: app,
+            requestedModel: targetModel,
+            snapshot: &snapshot,
+            didElevateFocus: &didElevateFocus
+        )
+        if !modelRes.ok {
+            restoreParentIfNeeded()
+            if modelRes.code == "quota_exhausted" {
+                return [
+                    "ok": false,
+                    "status": "quota_exhausted",
+                    "code": "quota_exhausted",
+                    "model": targetModel.rawValue,
+                    "error": modelRes.error ?? "model \(targetModel.rawValue) usage limit reached",
+                ]
+            }
+            return [
+                "ok": false,
+                "status": "failed",
+                "code": modelRes.code,
+                "model": targetModel.rawValue,
+                "error": modelRes.error ?? "failed to select model '\(targetModel.rawValue)'",
+            ]
+        }
+        effectiveModelName = modelRes.effectiveModel ?? targetModel.rawValue
+    } else if effectiveModelName.isEmpty {
+        effectiveModelName = findModelSelectorButtonAX(in: activeWindow)?.activeModel?.rawValue ?? ""
+    }
+
+    // 目录挂载与模型切换完成后立刻归还用户桌面与键盘焦点，后续输入、提交与重命名全程纯后台执行
     restoreDesktopIfNeeded()
 
     // 4. 零剪贴板 AXValue 写入提示词并双阶段校验提交 + 自动点掉备份上限阻断卡片（对齐 geminidock inputAndSendPromptBackground）
-    guard let composer = findComposerTextAreaAX(in: window) else {
+    guard let composer = findComposerTextAreaAX(in: activeWindow) else {
         restoreParentIfNeeded()
         return ["ok": false, "status": "failed", "code": "ax_failed", "error": "composer textarea not found"]
     }
@@ -6576,7 +7459,7 @@ func nativeDispatchTaskAX(
 
     var sendBtn: AXUIElement? = nil
     let sendReady = axWaitUntil(timeoutSec: 3.0, intervalMs: 60) {
-        if let sb = findEnabledSendButton(in: window, maxNodes: 500, timeBudgetSec: 0.5) {
+        if let sb = findEnabledSendButton(in: activeWindow, maxNodes: 1500, timeBudgetSec: 0.5) {
             sendBtn = sb
             return true
         }
@@ -6593,13 +7476,13 @@ func nativeDispatchTaskAX(
 
     func verifyPromptSubmitted(timeout: Double) -> Bool {
         return axWaitUntil(timeoutSec: timeout, intervalMs: 90) {
-            if let bkBtn = findBackupLimitContinueButton(in: window, maxNodes: 400, timeBudgetSec: 0.35) {
+            if let bkBtn = findBackupLimitContinueButton(in: activeWindow, maxNodes: 1200, timeBudgetSec: 0.35) {
                 _ = AXUIElementPerformAction(bkBtn, "AXPress" as CFString)
             }
-            if isStopButtonPresent(in: window, maxNodes: 350, timeBudgetSec: 0.35) {
+            if isStopButtonPresent(in: activeWindow, maxNodes: 1200, timeBudgetSec: 0.35) {
                 return true
             }
-            if let taNow = findComposerTextAreaAX(in: window) {
+            if let taNow = findComposerTextAreaAX(in: activeWindow) {
                 let cur = str(taNow, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
                 let ph = str(taNow, "AXPlaceholderValue").trimmingCharacters(in: .whitespacesAndNewlines)
                 return cur.isEmpty || cur == ph
@@ -6609,12 +7492,12 @@ func nativeDispatchTaskAX(
     }
 
     usleep(300_000)
-    if let bkBtn = findBackupLimitContinueButton(in: window, maxNodes: 400, timeBudgetSec: 0.4) {
+    if let bkBtn = findBackupLimitContinueButton(in: activeWindow, maxNodes: 1200, timeBudgetSec: 0.4) {
         _ = AXUIElementPerformAction(bkBtn, "AXPress" as CFString)
     }
     var submitted = verifyPromptSubmitted(timeout: 2.5)
     if !submitted {
-        if let sbRetry = findEnabledSendButton(in: window, maxNodes: 500, timeBudgetSec: 0.5) {
+        if let sbRetry = findEnabledSendButton(in: activeWindow, maxNodes: 1500, timeBudgetSec: 0.5) {
             _ = AXUIElementPerformAction(sbRetry, "AXPress" as CFString)
         }
         submitted = verifyPromptSubmitted(timeout: 2.5)
@@ -6627,10 +7510,10 @@ func nativeDispatchTaskAX(
     // 5. 等待侧边栏新会话出现（兼容本地 UUID -> Robin c_ ID 升级）并重命名
     var newRow: NativeSidebarRow? = nil
     _ = axWaitUntil(timeoutSec: 6.0, intervalMs: 200) {
-        if let bkBtn = findBackupLimitContinueButton(in: window, maxNodes: 400, timeBudgetSec: 0.3) {
+        if let bkBtn = findBackupLimitContinueButton(in: activeWindow, maxNodes: 1200, timeBudgetSec: 0.3) {
             _ = AXUIElementPerformAction(bkBtn, "AXPress" as CFString)
         }
-        let rowsNow = listSidebarRowsAX(in: window)
+        let rowsNow = listSidebarRowsAX(in: activeWindow)
         if let cRow = rowsNow.first(where: { r in
             r.id.hasPrefix("sidebar.conversation.c_")
                 && !beforeIds.contains(r.id)
@@ -6659,7 +7542,7 @@ func nativeDispatchTaskAX(
     // 若刚出现时为本地临时 UUID，短等最多 1.5s 让 Robin c_ ID 同步完成
     if !created.convId.hasPrefix("c_") {
         _ = axWaitUntil(timeoutSec: 1.5, intervalMs: 180) {
-            let rowsNow = listSidebarRowsAX(in: window)
+            let rowsNow = listSidebarRowsAX(in: activeWindow)
             if let promoted = rowsNow.first(where: { r in
                 r.id.hasPrefix("sidebar.conversation.c_")
                     && !beforeIds.contains(r.id)
@@ -6688,7 +7571,7 @@ func nativeDispatchTaskAX(
     let renRes = nativeRenameConversationAX(
         app: app,
         axApp: axApp,
-        window: window,
+        window: activeWindow,
         convId: created.convId,
         matchTitle: nil,
         newTitle: title,
@@ -6697,7 +7580,7 @@ func nativeDispatchTaskAX(
     restoreParentIfNeeded()
     let renamedOk = (renRes["ok"] as? Bool) ?? false
     let resolvedConvId = (renRes["conversation_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? created.convId
-    return [
+    var outPayload: [String: Any] = [
         "ok": true,
         "status": "dispatched",
         "conversation_id": resolvedConvId,
@@ -6705,8 +7588,11 @@ func nativeDispatchTaskAX(
         "renamed": renamedOk,
         "rename_error": renamedOk ? "" : (renRes["error"] as? String ?? "rename failed"),
     ]
+    if !effectiveModelName.isEmpty {
+        outPayload["model"] = effectiveModelName
+    }
+    return outPayload
 }
-
 // 防重复点击：同一按钮 1 秒内只点一次。
 var lastPress: [String: Date] = [:]
 // 带旗会话上次尝试状态（时间和连续未命中次数，避免用量限额等无按钮会话频繁空跳）。
@@ -8381,6 +9267,207 @@ if CommandLine.arguments.contains("--selftest-health") {
     exit(runHealthAndMountSelfTest() ? 0 : 1)
 }
 
+func runModelSelectorSelfTest() -> Bool {
+    var failures: [String] = []
+    var checks = 0
+    func check(_ cond: Bool, _ msg: String) {
+        checks += 1
+        if !cond { failures.append(msg) }
+    }
+
+    // M1..M5: CLI --model request parsing (case-insensitive + Chinese aliases)
+    check(parseRequestedGeminiModelAX("neon") == .neon && parseRequestedGeminiModelAX("NEON") == .neon && parseRequestedGeminiModelAX(" Neon ") == .neon, "M1 Neon 模型参数大小写与空白容错解析")
+    check(parseRequestedGeminiModelAX("carbon") == .carbon && parseRequestedGeminiModelAX("Carbon") == .carbon, "M2 Carbon 模型参数解析")
+    check(parseRequestedGeminiModelAX("hydrogen") == .hydrogen && parseRequestedGeminiModelAX("HYDROGEN") == .hydrogen, "M3 Hydrogen 模型参数解析")
+    check(parseRequestedGeminiModelAX("auto") == .auto && parseRequestedGeminiModelAX("自动") == .auto && parseRequestedGeminiModelAX("自動") == .auto && parseRequestedGeminiModelAX("自动模式") == .auto && parseRequestedGeminiModelAX("Auto mode") == .auto, "M4 Auto / 自动 中英文别名解析")
+    check(parseRequestedGeminiModelAX("") == nil && parseRequestedGeminiModelAX(nil) == nil && parseRequestedGeminiModelAX("gpt-4") == nil, "M5 非法或空模型参数严格拒绝")
+
+    // M6..M10: Toolbar button identification & active model parsing ('%@, Choose model' / '%@，选择模型' / thinking tier '%1$@ %2$@')
+    check(isModelSelectorToolbarButtonAX(role: "AXButton", ident: "tab_stop_model_selector", title: "", desc: "Carbon, Choose model"), "M6 tab_stop_model_selector 标识符命中工具栏模型按钮")
+    check(isModelSelectorToolbarButtonAX(role: "AXButton", ident: "", title: "Neon，选择模型", desc: "") && !isModelSelectorToolbarButtonAX(role: "AXButton", ident: "sidebar.conversation.c_1", title: "Neon, Choose model", desc: ""), "M7 中英文 'Choose model' / '选择模型' 命中且严格排除侧边栏行")
+    check(
+        parseActiveModelFromSelectorLabelAX("Carbon, Choose model") == .carbon
+            && parseActiveModelFromSelectorLabelAX("Neon, Choose model") == .neon
+            && parseActiveModelFromSelectorLabelAX("Hydrogen, Choose model") == .hydrogen
+            && parseActiveModelFromSelectorLabelAX("Auto, Choose model") == .auto,
+        "M8 英文 '%@, Choose model' 当前模型提取"
+    )
+    check(
+        parseActiveModelFromSelectorLabelAX("Carbon，选择模型") == .carbon
+            && parseActiveModelFromSelectorLabelAX("Neon，选择模型") == .neon
+            && parseActiveModelFromSelectorLabelAX("Hydrogen，选择模型") == .hydrogen
+            && parseActiveModelFromSelectorLabelAX("自动，选择模型") == .auto
+            && parseActiveModelFromSelectorLabelAX("自動，選擇模型") == .auto,
+        "M9 中文 '%@，选择模型' 当前模型提取"
+    )
+    check(
+        parseActiveModelFromSelectorLabelAX("Carbon High, Choose model") == .carbon
+            && parseActiveModelFromSelectorLabelAX("Neon Thinking，选择模型") == .neon
+            && parseActiveModelFromSelectorLabelAX("Carbon 深度思考，选择模型") == .carbon
+            && parseActiveModelFromSelectorLabelAX("自动 高级，选择模型") == .auto,
+        "M10 带思考等级 '%1$@ %2$@' 的工具栏模型标签提取"
+    )
+
+    // M11..M15: Standard List View (ServerModelRow / ModelPickerRowButtonStyle) & Quota Limit detection
+    let listNeonOk = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "",
+        desc: "",
+        enabled: true,
+        childTexts: ["10", "Ne", "Neon", "Fast everyday coding and execution"],
+        targetModel: .neon
+    )
+    check(listNeonOk.kind == .listRow && listNeonOk.matchedModel == .neon && !listNeonOk.isQuotaLimited, "M11 标准列表行 ServerModelRow (含原子序数/符号徽章子节点) 精准匹配 Neon")
+
+    let listCarbonQuotaEn = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Carbon",
+        desc: "Usage limit reached",
+        enabled: true,
+        childTexts: ["Carbon", "Limit reached"],
+        targetModel: .carbon
+    )
+    check(listCarbonQuotaEn.kind == .listRow && listCarbonQuotaEn.isQuotaLimited, "M12 标准列表行英文 'Limit reached' / 'Usage limit reached' 限额检出")
+
+    let listNeonQuotaZh = classifyModelPopoverNodeAX(
+        role: "AXGroup",
+        ident: "",
+        title: "",
+        desc: "",
+        enabled: true,
+        childTexts: ["Neon", "已达到用量限额"],
+        targetModel: .neon
+    )
+    check(listNeonQuotaZh.kind == .listRow && listNeonQuotaZh.isQuotaLimited && textIndicatesModelQuotaReachedAX("已达到上限"), "M13 标准列表行中文 '已达到用量限额' / '已达到上限' 限额检出")
+
+    let listDisabledBtn = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Neon",
+        desc: "Deep reasoning",
+        enabled: false,
+        childTexts: [],
+        targetModel: .neon
+    )
+    check(listDisabledBtn.kind == .listRow && listDisabledBtn.isQuotaLimited, "M14 标准列表行 disabled 状态自动识别为限额不可用")
+
+    let multiModelOuterGroup = classifyModelPopoverNodeAX(
+        role: "AXGroup",
+        ident: "",
+        title: "",
+        desc: "",
+        enabled: true,
+        childTexts: ["Auto", "Neon", "Carbon", "Hydrogen"],
+        targetModel: .neon
+    )
+    check(multiModelOuterGroup.kind == .none, "M15 包含多模型的外层 VStack/AXGroup 容器严格拒绝误点")
+
+    // M16..M20: Periodic Table View ('List view' / '列表视图', element tiles, 'Switch to %@' / 'Using %@' / Auto mode)
+    let switchListEn = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "PERIODIC_TABLE_COMPACT_LIST_VIEW",
+        title: "List view",
+        desc: "",
+        enabled: true,
+        targetModel: .neon
+    )
+    let switchListZh = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "列表视图",
+        desc: "",
+        enabled: true,
+        targetModel: .carbon
+    )
+    check(switchListEn.kind == .listViewSwitch && switchListZh.kind == .listViewSwitch, "M16 元素周期表 'List view' / '列表视图' 视图切换按钮识别")
+
+    let tileNeonEn = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Neon, atomic number 10, Gemini model",
+        desc: "",
+        enabled: true,
+        targetModel: .neon
+    )
+    let tileCarbonZh = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Carbon，原子序数 6，Gemini 模型",
+        desc: "",
+        enabled: true,
+        targetModel: .carbon
+    )
+    let tileMismatch = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Hydrogen, atomic number 1, Gemini model",
+        desc: "",
+        enabled: true,
+        targetModel: .neon
+    )
+    check(tileNeonEn.kind == .periodicTile && tileCarbonZh.kind == .periodicTile && tileMismatch.kind == .none, "M17 元素周期表圆牌中英文精准匹配且异模型严格排除")
+
+    let actSwitchEn = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Switch to Neon",
+        desc: "",
+        enabled: true,
+        targetModel: .neon
+    )
+    let actUseZh = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "使用“Carbon”",
+        desc: "",
+        enabled: true,
+        targetModel: .carbon
+    )
+    check(actSwitchEn.kind == .switchAction && !actSwitchEn.isQuotaLimited && actUseZh.kind == .switchAction, "M18 周期表 'Switch to %@' / '使用“%@”' 切换动作识别")
+
+    let actAlreadyUsingDisabled = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "正在使用“Neon”",
+        desc: "",
+        enabled: false,
+        targetModel: .neon
+    )
+    check(actAlreadyUsingDisabled.kind == .alreadyActive && !actAlreadyUsingDisabled.isQuotaLimited, "M19 周期表 disabled 态 'Using %@' / '正在使用“%@”' 识别为已激活而非限额")
+
+    let actAutoSwitch = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "切换到自动模式",
+        desc: "",
+        enabled: true,
+        targetModel: .auto
+    )
+    let actAutoActive = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Auto mode active",
+        desc: "",
+        enabled: false,
+        targetModel: .auto
+    )
+    check(actAutoSwitch.kind == .switchAction && actAutoActive.kind == .alreadyActive && !actAutoActive.isQuotaLimited, "M20 周期表 Auto 模式 '切换到自动模式' / 'Auto mode active' 识别")
+
+    if failures.isEmpty {
+        print("selftest-model: \(checks) checks PASSED")
+        return true
+    }
+    for f in failures { print("selftest-model FAIL: \(f)") }
+    print("selftest-model: \(failures.count)/\(checks) FAILED")
+    return false
+}
+
+if CommandLine.arguments.contains("--selftest-model") {
+    exit(runModelSelectorSelfTest() ? 0 : 1)
+}
+
 func emitJSONAndExit(_ obj: [String: Any], code: Int32 = 0) -> Never {
     if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
        let s = String(data: data, encoding: .utf8) {
@@ -8922,8 +10009,20 @@ if listSidebarFlag || axRenameFlag || axDeleteFlag || axDispatchFlag {
             let dir = cliFlagValue("--dir") ?? ""
             let title = cliFlagValue("--title") ?? ""
             let promptFile = cliFlagValue("--prompt-file") ?? ""
+            let rawModel = cliFlagValue("--model")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let extraDirs = cliFlagValues("--extra-dir")
             let needsHome = !CommandLine.arguments.contains("--no-home")
+            var requestedModel: GeminiModelKindAX? = nil
+            if !rawModel.isEmpty {
+                guard let parsedModel = parseRequestedGeminiModelAX(rawModel) else {
+                    emitJSONAndExit([
+                        "ok": false,
+                        "code": "invalid_args",
+                        "error": "invalid --model '\(rawModel)'; expected neon, carbon, hydrogen, or auto",
+                    ], code: 2)
+                }
+                requestedModel = parsedModel
+            }
             guard !dir.isEmpty, !title.isEmpty, !promptFile.isEmpty,
                   let prompt = try? String(contentsOfFile: promptFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
                   !prompt.isEmpty else {
@@ -8954,7 +10053,8 @@ if listSidebarFlag || axRenameFlag || axDeleteFlag || axDispatchFlag {
                 title: title,
                 prompt: prompt,
                 extraDirs: extraDirs,
-                needsHome: needsHome
+                needsHome: needsHome,
+                requestedModel: requestedModel
             )
             let ok = (res["ok"] as? Bool) ?? false
             emitJSONAndExit(res, code: ok ? 0 : 1)

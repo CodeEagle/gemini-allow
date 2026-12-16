@@ -156,10 +156,11 @@ trap 'rm -f "${TMP_OUT}"' EXIT
 echo "==> 正在编译 gemini-allow..."
 xcrun swiftc -O -swift-version 5 -lsqlite3 -o "${TMP_OUT}" "${SRC}"
 
-echo "==> 正在执行离线自检 (--selftest-quota / --selftest-events / --selftest-health)..."
+echo "==> 正在执行离线自检 (--selftest-quota / --selftest-events / --selftest-health / --selftest-model)..."
 "${TMP_OUT}" --selftest-quota
 "${TMP_OUT}" --selftest-events
 "${TMP_OUT}" --selftest-health
+"${TMP_OUT}" --selftest-model
 
 echo "==> 正在进行指纹锁定代码签名 (SHA-1: ${EXPECTED_HASH}, 来源: ${HASH_SOURCE}, Identifier: ${IDENT})..."
 codesign --force --keychain "${KEYCHAIN}" --sign "${EXPECTED_HASH}" --identifier "${IDENT}" "${TMP_OUT}"
