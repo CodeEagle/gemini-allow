@@ -3876,8 +3876,16 @@ func ensureGeminiChatWindowAX(
         return (app, axApp, nil, "no_chat_window", "no readable Gemini.app chat window")
     }
 
-    // 无可用聊天窗口时：原生后台唤醒/新建窗口并立即恢复用户桌面原状（根治 no_chat_window）
+    // 无可用聊天窗口时：优先后台唤醒已隐藏的现有窗口，再回退新建窗口，避免误报 no_chat_window 或额外开空窗
     let snapshot = captureDesktopSnapshotAX(app: app, window: nil)
+    if app.isHidden {
+        _ = AXUIElementSetAttributeValue(axApp, "AXHidden" as CFString, kCFBooleanFalse)
+        if axWaitUntil(timeoutSec: 0.8, intervalMs: 60, {
+            findMainChatWindowAX(in: axApp, preferSecondary: preferSecondary) != nil
+        }), let unhiddenPicked = findMainChatWindowAX(in: axApp, preferSecondary: preferSecondary) {
+            return (app, axApp, unhiddenPicked, nil, nil)
+        }
+    }
     var created = false
 
     if let mbObj = attr(axApp, "AXMenuBar"), CFGetTypeID(mbObj) == AXUIElementGetTypeID() {
@@ -5452,7 +5460,9 @@ func findOpenPanelOKButtonAX(axApp: AXUIElement, geminiPID: pid_t, mainWindow: A
         "open", "打开",
         "choose", "选择",
         "select", "select folder",
-        "选择文件夹", "選取資料夾", "選取"
+        "选择文件夹", "選取資料夾", "選取",
+        "grant access", "allow", "connect", "add",
+        "授权", "允许", "关联", "添加"
     ]
     var roots: [(AXUIElement, pid_t)] = []
     if let op = findOpenPanelAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow) {
@@ -5471,6 +5481,15 @@ func findOpenPanelOKButtonAX(axApp: AXUIElement, geminiPID: pid_t, mainWindow: A
         }
     }
     for (root, pid) in roots {
+        if let defObj = attr(root, "AXDefaultButton"), CFGetTypeID(defObj) == AXUIElementGetTypeID() {
+            let defBtn = defObj as! AXUIElement
+            let ident = str(defBtn, "AXIdentifier")
+            let (t, d) = copyTitleAndDesc(defBtn)
+            let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if isElementEnabled(defBtn) && ident != "CancelButton" && (ident == "OKButton" || okLabels.contains(lbl)) {
+                return (defBtn, pid)
+            }
+        }
         if let hit = axFindFirst(root, maxDepth: 8, maxNodes: 350, pred: { el, role, ident in
             guard role == "AXButton" && isElementEnabled(el) else { return false }
             if ident == "CancelButton" { return false }
@@ -5592,11 +5611,14 @@ func completeOpenPanelFolderSelectionAX(
             }
             prepareWindowForModalPopupAX(app: app, axApp: axApp, window: mainWindow, activateApp: true)
             didElevateFocus = true
+        } else {
+            if #available(macOS 14.0, *) { _ = app.activate() }
         }
+        _ = axWaitUntil(timeoutSec: 0.35, intervalMs: 30) { app.isActive }
         let activePanel = findOpenPanelAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow) ?? initialPanel
         _ = AXUIElementPerformAction(activePanel.panel, "AXRaise" as CFString)
         _ = AXUIElementSetAttributeValue(activePanel.panel, "AXMain" as CFString, kCFBooleanTrue)
-        usleep(80_000)
+        usleep(120_000)
         postKeyComboCGEvent(keyCode: 5, flags: [.maskCommand, .maskShift], targetPID: activePanel.pid, useHID: true)
     }
 
@@ -5618,10 +5640,23 @@ func completeOpenPanelFolderSelectionAX(
         }
     }
 
-    // 2. 若 XPC NSRemoteOpenPanel 需前台焦点才响应 ⇧⌘G，则保存快照短暂切前台投递（选完立即恢复）
+    // 2. 若 XPC NSRemoteOpenPanel 需前台焦点才响应 ⇧⌘G，则保存快照短暂切前台投递并支持自动二次重试（选完立即恢复）
     if pathFieldHit == nil {
         triggerForegroundGoToFolderShortcut()
-        _ = axWaitUntil(timeoutSec: 1.6, intervalMs: 45) {
+        _ = axWaitUntil(timeoutSec: 1.2, intervalMs: 45) {
+            pathFieldHit = findGoToFolderPathFieldAX(
+                axApp: axApp,
+                geminiPID: geminiPID,
+                mainWindow: mainWindow,
+                baselineCount: baselineCount,
+                baselineHadFocusedEmpty: baselineFocusedEmpty
+            )
+            return pathFieldHit != nil
+        }
+    }
+    if pathFieldHit == nil {
+        triggerForegroundGoToFolderShortcut()
+        _ = axWaitUntil(timeoutSec: 1.0, intervalMs: 45) {
             pathFieldHit = findGoToFolderPathFieldAX(
                 axApp: axApp,
                 geminiPID: geminiPID,
@@ -5701,30 +5736,54 @@ func completeOpenPanelFolderSelectionAX(
         return (false, "GoToFolder PathTextField readback invalid ('\(writeRes.readBack)' vs '\(targetFolder)')")
     }
 
-    // 4. 确认前往目录（处理 macOS Sonoma/Sequoia/Tahoe 自动补全双回车）
-    if AXUIElementPerformAction(pf.el, "AXConfirm" as CFString) != .success {
-        postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: pf.pid, useHID: didElevateFocus)
-    } else {
-        postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: pf.pid, useHID: didElevateFocus)
+    // 4. 确认前往目录（先 AXConfirm 并等待 GoToWindow 表单收起，仅未收起时才在前台补发一次 Return，避免双回车误触）
+    let confirmErr = AXUIElementPerformAction(pf.el, "AXConfirm" as CFString)
+    var goToDismissed = axWaitUntil(timeoutSec: 0.65, intervalMs: 45) {
+        findGoToFolderPathFieldAX(
+            axApp: axApp,
+            geminiPID: geminiPID,
+            mainWindow: mainWindow,
+            baselineCount: baselineCount,
+            baselineHadFocusedEmpty: baselineFocusedEmpty
+        ) == nil
     }
-    usleep(240_000)
-    if let stillPf = findGoToFolderPathFieldAX(
-        axApp: axApp,
-        geminiPID: geminiPID,
-        mainWindow: mainWindow,
-        baselineCount: baselineCount,
-        baselineHadFocusedEmpty: baselineFocusedEmpty
-    ) {
-        let curVal = str(stillPf.el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
-        if isValidOpenPanelPathReadbackAX(readBack: curVal, targetFolder: targetFolder) || curVal.hasPrefix("/") || curVal.hasPrefix("~") {
-            postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: stillPf.pid, useHID: didElevateFocus)
-            usleep(240_000)
+    if !goToDismissed || confirmErr != .success {
+        if let stillPf = findGoToFolderPathFieldAX(
+            axApp: axApp,
+            geminiPID: geminiPID,
+            mainWindow: mainWindow,
+            baselineCount: baselineCount,
+            baselineHadFocusedEmpty: baselineFocusedEmpty
+        ) {
+            let curVal = str(stillPf.el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+            if isValidOpenPanelPathReadbackAX(readBack: curVal, targetFolder: targetFolder) || curVal.hasPrefix("/") || curVal.hasPrefix("~") {
+                if !didElevateFocus {
+                    if snapshot == nil {
+                        snapshot = captureDesktopSnapshotAX(app: app, window: mainWindow)
+                    }
+                    prepareWindowForModalPopupAX(app: app, axApp: axApp, window: mainWindow, activateApp: true)
+                    didElevateFocus = true
+                }
+                _ = AXUIElementSetAttributeValue(stillPf.el, "AXFocused" as CFString, kCFBooleanTrue)
+                usleep(50_000)
+                postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: stillPf.pid, useHID: true)
+                goToDismissed = axWaitUntil(timeoutSec: 0.7, intervalMs: 45) {
+                    findGoToFolderPathFieldAX(
+                        axApp: axApp,
+                        geminiPID: geminiPID,
+                        mainWindow: mainWindow,
+                        baselineCount: baselineCount,
+                        baselineHadFocusedEmpty: baselineFocusedEmpty
+                    ) == nil
+                }
+            }
         }
     }
+    _ = goToDismissed
 
-    // 5. 跨主进程与 XPC OpenAndSavePanelService 轮询点击 OKButton（Select Folder / Select / 选择文件夹 / 选择 / Open / 打开）
+    // 5. 跨主进程与 XPC OpenAndSavePanelService 轮询点击启用的 OKButton（Select Folder / Open / Allow 等）
     var okHit: (btn: AXUIElement, pid: pid_t)? = nil
-    _ = axWaitUntil(timeoutSec: 2.0, intervalMs: 60) {
+    _ = axWaitUntil(timeoutSec: 2.5, intervalMs: 60) {
         okHit = findOpenPanelOKButtonAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow)
         return okHit != nil
     }
@@ -5734,7 +5793,7 @@ func completeOpenPanelFolderSelectionAX(
         postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: initialPanel.pid, useHID: didElevateFocus)
     }
 
-    let closedFirst = axWaitUntil(timeoutSec: 0.8, intervalMs: 60) {
+    let closedFirst = axWaitUntil(timeoutSec: 1.0, intervalMs: 60) {
         findOpenPanelAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow) == nil
     }
     if !closedFirst {
@@ -5897,6 +5956,7 @@ func attachSingleFolderAX(
         var exactItem: FolderMenuRowTargetAX? = nil
         var addItem: FolderMenuRowTargetAX? = nil
         var parentCandidates: [(path: String, item: FolderMenuRowTargetAX)] = []
+        var hasAnyFolderRow: Bool = false
         var directOpenPanel: Bool = false
     }
 
@@ -5965,6 +6025,7 @@ func attachSingleFolderAX(
         var addHit: FolderMenuRowTargetAX? = nil
         var parents: [(path: String, item: FolderMenuRowTargetAX)] = []
         var hasFolderSignal = false
+        var sawAnyFolderRow = false
         var visited = 0
         let maxDepth = 14
         let maxNodes = 1200
@@ -6172,18 +6233,38 @@ func attachSingleFolderAX(
                 label: cls.displayLabel
             )
 
+            var resolvedAddTarget = rowTarget
+            if cls.kind == .addNewFolder && !axSupportsPressAction(el),
+               let kids = attr(el, "AXChildren") as? [AXUIElement] {
+                for ck in kids.prefix(4) {
+                    let kr = str(ck, "AXRole")
+                    if (kr == "AXMenuItem" || kr == "AXButton") && axSupportsPressAction(ck) {
+                        resolvedAddTarget = FolderMenuRowTargetAX(
+                            primaryEl: ck,
+                            fallbackEl: el,
+                            isChecked: false,
+                            label: cls.displayLabel
+                        )
+                        break
+                    }
+                }
+            }
+
             switch cls.kind {
             case .addNewFolder:
                 hasFolderSignal = true
-                if addHit == nil { addHit = rowTarget }
+                if addHit == nil { addHit = resolvedAddTarget }
             case .exactFolder:
                 hasFolderSignal = true
+                sawAnyFolderRow = true
                 if exactHit == nil { exactHit = rowTarget }
             case .parentFolder(let pPath):
                 hasFolderSignal = true
+                sawAnyFolderRow = true
                 parents.append((pPath, rowTarget))
             case .otherFolder:
                 hasFolderSignal = true
+                sawAnyFolderRow = true
             case .unknown:
                 if !supportsPress, let kids = attr(el, "AXChildren") as? [AXUIElement], !kids.isEmpty {
                     for k in kids.prefix(40) {
@@ -6202,6 +6283,7 @@ func attachSingleFolderAX(
             exactItem: exactHit,
             addItem: addHit,
             parentCandidates: parents,
+            hasAnyFolderRow: sawAnyFolderRow,
             directOpenPanel: false
         )
     }
@@ -6248,10 +6330,20 @@ func attachSingleFolderAX(
             sem.signal()
         }
         var res: FolderMenuInspectResult? = nil
+        var sawPopupAt: Date? = nil
         let waitSec = activateFirst ? 2.0 : 1.3
         _ = axWaitUntil(timeoutSec: waitSec, intervalMs: 25) {
             res = inspectOpenFolderMenu()
-            return res != nil
+            guard let cur = res else { return false }
+            if cur.directOpenPanel || cur.exactItem != nil || cur.hasAnyFolderRow {
+                return true
+            }
+            if sawPopupAt == nil {
+                sawPopupAt = Date()
+                return false
+            }
+            // 菜单壳已出现但目录滚动区尚在异步加载书签行时，短等最多 0.35s 避免过早误判 exactItem == nil
+            return Date().timeIntervalSince(sawPopupAt!) >= 0.35
         }
         return (res, sem)
     }
@@ -6285,13 +6377,30 @@ func attachSingleFolderAX(
     }
 
     // 路径 A2：ConnectedFolderNSMenu 列表较长首次可见行未命中 exactItem 时，利用内置 TransparentSearchTextField ('Search folders' / '搜索文件夹') 过滤秒选
-    if inspected.exactItem == nil, let sf = inspected.searchField, !folderBase.isEmpty {
+    func tryFilterMenuWithSearch(_ query: String, initialField: AXUIElement) -> FolderMenuInspectResult? {
+        var sf = initialField
         _ = AXUIElementSetAttributeValue(sf, "AXFocused" as CFString, kCFBooleanTrue)
-        let sfErr = AXUIElementSetAttributeValue(sf, "AXValue" as CFString, folderBase as CFTypeRef)
+        let sfErr = AXUIElementSetAttributeValue(sf, "AXValue" as CFString, query as CFTypeRef)
         usleep(100_000)
-        let sfReadBack = str(sf, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+        var sfReadBack = str(sf, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+        if (sfErr != .success || sfReadBack.isEmpty) && !didElevateFocus {
+            if snapshot == nil {
+                snapshot = captureDesktopSnapshotAX(app: app, window: window)
+            }
+            prepareWindowForModalPopupAX(app: app, axApp: axApp, window: window, activateApp: true)
+            didElevateFocus = true
+            if let refreshed = inspectOpenFolderMenu()?.searchField {
+                sf = refreshed
+            }
+            _ = AXUIElementSetAttributeValue(sf, "AXFocused" as CFString, kCFBooleanTrue)
+            _ = AXUIElementSetAttributeValue(sf, "AXValue" as CFString, query as CFTypeRef)
+            usleep(80_000)
+            sfReadBack = str(sf, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if (sfErr != .success || sfReadBack.isEmpty) && didElevateFocus && axBoolVal(sf, "AXFocused") == true {
-            postUnicodeTextCGEvent(folderBase, targetPID: geminiPID, useHID: true)
+            postKeyComboCGEvent(keyCode: 0, flags: [.maskCommand], targetPID: geminiPID, useHID: true)
+            usleep(30_000)
+            postUnicodeTextCGEvent(query, targetPID: geminiPID, useHID: true)
             usleep(100_000)
         }
         var filteredRes: FolderMenuInspectResult? = nil
@@ -6302,7 +6411,16 @@ func attachSingleFolderAX(
             }
             return false
         }
-        if let fRes = filteredRes {
+        return filteredRes
+    }
+
+    if inspected.exactItem == nil, let sf = inspected.searchField, !folderBase.isEmpty {
+        var matchedSearchRes: FolderMenuInspectResult? = tryFilterMenuWithSearch(folderBase, initialField: sf)
+        if (matchedSearchRes?.exactItem == nil) && !homeCanon.isEmpty && folderCanon == homeCanon {
+            let activeSf = matchedSearchRes?.searchField ?? inspectOpenFolderMenu()?.searchField ?? sf
+            matchedSearchRes = tryFilterMenuWithSearch("~", initialField: activeSf) ?? matchedSearchRes
+        }
+        if let fRes = matchedSearchRes {
             if fRes.exactItem != nil {
                 inspected = fRes
             } else {
@@ -6310,7 +6428,8 @@ func attachSingleFolderAX(
                 if fRes.addItem != nil {
                     inspected.addItem = fRes.addItem
                 } else {
-                    _ = AXUIElementSetAttributeValue(sf, "AXValue" as CFString, "" as CFTypeRef)
+                    let restoreSf = fRes.searchField ?? inspectOpenFolderMenu()?.searchField ?? sf
+                    _ = AXUIElementSetAttributeValue(restoreSf, "AXValue" as CFString, "" as CFTypeRef)
                     usleep(80_000)
                     if let restored = inspectOpenFolderMenu() {
                         inspected = restored

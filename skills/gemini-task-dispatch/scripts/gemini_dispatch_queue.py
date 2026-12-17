@@ -2792,6 +2792,14 @@ def evaluate_global_gates(opts: Options) -> dict[str, Any]:
     }
 
 
+def _clean_depends_on(raw: Any) -> list[str]:
+    if isinstance(raw, (list, tuple)):
+        return [str(d).strip() for d in raw if str(d).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    return []
+
+
 def eligible_jobs(
     root: Path,
     opts: Options,
@@ -2827,7 +2835,7 @@ def eligible_jobs(
         if float(job.get("not_before", 0) or 0) > now:
             skipped[jid] = "backoff"
             continue
-        deps = [d for d in job.get("depends_on", []) if d not in satisfied_dep_ids]
+        deps = [d for d in _clean_depends_on(job.get("depends_on")) if d not in satisfied_dep_ids]
         if deps:
             skipped[jid] = "waiting_for:" + ",".join(deps)
             continue
@@ -3449,7 +3457,7 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "extra_dirs": merged_extra_dirs,
             "needs_home": needs_home,
             "owner": caller_origin,
-            "depends_on": list(args.depends_on or []),
+            "depends_on": _clean_depends_on(args.depends_on),
             "dedupe_key": dedupe_key,
             "prompt": dispatched_prompt,
             "attempts": 0,
@@ -3572,7 +3580,7 @@ def cmd_rename(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "summary": (args.summary or "").strip(),
             "dir": "",
             "owner": caller_origin,
-            "depends_on": list(args.depends_on or []),
+            "depends_on": _clean_depends_on(args.depends_on),
             "dedupe_key": dedupe_key,
             "attempts": 0,
             "max_attempts": int(args.max_attempts),
@@ -3715,7 +3723,7 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "summary": (args.summary or "").strip(),
             "dir": "",
             "owner": caller_origin,
-            "depends_on": list(args.depends_on or []),
+            "depends_on": _clean_depends_on(args.depends_on),
             "dedupe_key": dedupe_key,
             "attempts": 0,
             "max_attempts": int(args.max_attempts),
@@ -8532,8 +8540,8 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
             ensure_ascii=False,
         )
 
-    # Batch prefix delete using --list-sidebar + per-row --ax-delete
-    rc_ls, ls_data, ls_err = _run_gemini_allow_json(["--list-sidebar"], timeout_s=15.0)
+    # Batch prefix delete using --list-sidebar --ensure-window + per-row --ax-delete
+    rc_ls, ls_data, ls_err = _run_gemini_allow_json(["--list-sidebar", "--ensure-window"], timeout_s=15.0)
     if rc_ls != 0 or not ls_data.get("ok"):
         nat_ls_err = str(ls_data.get("detail") or ls_data.get("error") or ls_err or "").strip()
         return 1, json.dumps(

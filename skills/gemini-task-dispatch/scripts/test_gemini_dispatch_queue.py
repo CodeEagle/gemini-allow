@@ -187,6 +187,40 @@ class QueueTests(unittest.TestCase):
         q.drain(self.opts(run, max_jobs=1))
         self.assertEqual(seen, [a["id"], b["id"]])
 
+    def test_empty_depends_on_does_not_deadlock_and_batch_delete_ensures_window(self):
+        # 1) Blank strings in depends_on must be stripped at enqueue AND ignored in legacy pending files
+        res = self.add(title="[进行中][Demo]blankdep", prompt="p", depends_on=["", "   "])
+        j = q.read_json(q.job_file(self.root, "pending", res["id"]))
+        assert j is not None
+        self.assertEqual(j["depends_on"], [])
+        j["depends_on"] = [""]
+        q.write_json_atomic(q.job_file(self.root, "pending", j["id"]), j)
+        ready, skipped = q.eligible_jobs(self.root, self.opts(self.ok_exec()), set())
+        self.assertEqual([x["id"] for x in ready], [j["id"]])
+        self.assertNotIn(j["id"], skipped)
+
+        # 2) native_ax_delete_executor batch prefix mode passes --ensure-window to --list-sidebar
+        seen_cmds = []
+
+        def fake_run(args, timeout_s=15.0):
+            seen_cmds.append(list(args))
+            if args[:2] == ["--list-sidebar", "--ensure-window"]:
+                return 0, {
+                    "ok": True,
+                    "rows": [{"conversation_id": "c_done1", "raw_label": "[已完成][Demo]收尾", "title": "[已完成][Demo]收尾"}],
+                }, ""
+            if args[:2] == ["--ax-delete", "--conv-id"]:
+                return 0, {"ok": True, "deleted_count": 1}, ""
+            return 1, {"ok": False, "error": "unexpected"}, ""
+
+        with mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_run):
+            rc, out = q.native_ax_delete_executor({"prefixes": ["[已完成]"], "max_delete": 10}, self.opts(self.ok_exec()))
+        self.assertEqual(rc, 0, out)
+        payload = json.loads(out)
+        self.assertEqual(payload["deleted_count"], 1)
+        self.assertEqual(seen_cmds[0], ["--list-sidebar", "--ensure-window"])
+        self.assertEqual(seen_cmds[1], ["--ax-delete", "--conv-id", "c_done1"])
+
     def test_worktree_exclusion_with_open_tracker_tasks(self):
         a = self.add()
         with mock.patch.object(q, "open_task_worktrees", return_value=(1, {q.norm_dir(str(self.workdir))})):
@@ -5480,6 +5514,7 @@ class ConnectedFolderMenu1156Tests(unittest.TestCase):
                     "GEMINI_DISPATCH_QUEUE_LOG": str(log_file),
                     "GEMINI_DISPATCH_QUEUE_QUIET": "1",
                     "GEMINI_QUEUE_ALLOW_CUA_FALLBACK": "1",
+                    "GEMINI_CACHE_BASE": str(base / "empty_cache"),
                 },
                 clear=False,
             ):
