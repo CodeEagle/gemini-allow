@@ -9223,13 +9223,13 @@ func runHealthAndMountSelfTest() -> Bool {
         title: "",
         desc: "",
         rawValue: "",
-        childTexts: ["Develop", "/Users/lincoln/Develop"],
-        folderCanon: "/Users/lincoln/Develop/GitHub/gemini-allow",
+        childTexts: ["Develop", "/Users/mockuser/Develop"],
+        folderCanon: "/Users/mockuser/Develop/GitHub/gemini-allow",
         folderBase: "gemini-allow",
-        homeCanon: "/Users/lincoln",
-        authorizedFolders: ["/Users/lincoln", "/Users/lincoln/Develop"]
+        homeCanon: "/Users/mockuser",
+        authorizedFolders: ["/Users/mockuser", "/Users/mockuser/Develop"]
     )
-    check(clsParentRow.kind == .parentFolder("/Users/lincoln/Develop"), "H49 ClosureMenuItemView 子节点路径匹配最长已授权父目录")
+    check(clsParentRow.kind == .parentFolder("/Users/mockuser/Develop"), "H49 ClosureMenuItemView 子节点路径匹配最长已授权父目录")
 
     let clsAddChild = classifyFolderMenuRowAX(
         role: "AXGroup",

@@ -39,10 +39,25 @@ extract_binary_leaf_hash() {
     fi
     local dr_text=""
     dr_text="$(codesign -d -r- "${bin_path}" 2>&1 || true)"
-    printf '%s\n' "${dr_text}" \
+    local dr_hash=""
+    dr_hash="$(printf '%s\n' "${dr_text}" \
         | sed -nE 's/.*certificate leaf = H"([0-9a-fA-F]{40})".*/\1/p' \
         | head -n 1 \
-        | tr 'a-f' 'A-F'
+        | tr 'a-f' 'A-F')"
+    if [[ "${dr_hash}" =~ ^[0-9A-F]{40}$ ]]; then
+        printf '%s\n' "${dr_hash}"
+        return 0
+    fi
+    # Fallback for Apple Developer ID / CA-signed binaries whose DR uses subject.OU instead of leaf H"..."
+    local cert_dir=""
+    cert_dir="$(mktemp -d)"
+    if (cd "${cert_dir}" && codesign -d --extract-certificates "${bin_path}" >/dev/null 2>&1) && [[ -f "${cert_dir}/codesign0" ]]; then
+        openssl x509 -inform DER -noout -fingerprint -sha1 -in "${cert_dir}/codesign0" 2>/dev/null \
+            | sed 's/^.*=//; s/://g' \
+            | tr -d ' \t\r\n' \
+            | tr 'a-f' 'A-F' || true
+    fi
+    rm -rf "${cert_dir}"
 }
 
 extract_pem_sha1() {
@@ -165,11 +180,11 @@ echo "==> 正在执行离线自检 (--selftest-quota / --selftest-events / --sel
 echo "==> 正在进行指纹锁定代码签名 (SHA-1: ${EXPECTED_HASH}, 来源: ${HASH_SOURCE}, Identifier: ${IDENT})..."
 codesign --force --keychain "${KEYCHAIN}" --sign "${EXPECTED_HASH}" --identifier "${IDENT}" "${TMP_OUT}"
 
-EXPECTED_LOWER="$(printf '%s' "${EXPECTED_HASH}" | tr 'A-F' 'a-f')"
 ACTUAL_DR="$(codesign -d -r- "${TMP_OUT}" 2>&1 || true)"
+ACTUAL_LEAF_HASH="$(extract_binary_leaf_hash "${TMP_OUT}")"
 if ! printf '%s\n' "${ACTUAL_DR}" | grep -Fq "identifier \"${IDENT}\"" \
-    || ! printf '%s\n' "${ACTUAL_DR}" | grep -Fq "certificate leaf = H\"${EXPECTED_LOWER}\""; then
-    echo "错误：签名后校验未命中期望证书 leaf hash (${EXPECTED_HASH})，拒绝覆盖 ${OUT}！" >&2
+    || [[ "${ACTUAL_LEAF_HASH}" != "${EXPECTED_HASH}" ]]; then
+    echo "错误：签名后校验未命中期望证书 leaf hash (${EXPECTED_HASH}，实际: ${ACTUAL_LEAF_HASH:-<empty>})，拒绝覆盖 ${OUT}！" >&2
     echo "实际输出：${ACTUAL_DR}" >&2
     exit 1
 fi
