@@ -200,12 +200,48 @@ PLIST="${REAL_HOME}/Library/LaunchAgents/${IDENT}.plist"
 UID_NUM="$(id -u)"
 if [[ "${GEMINI_ALLOW_NO_RELOAD:-0}" != "1" ]] \
     && [[ "${OUT}" == "${REAL_HOME}/.local/bin/gemini-allow" ]] \
-    && [[ -f "${PLIST}" ]] \
-    && launchctl print "gui/${UID_NUM}/${IDENT}" >/dev/null 2>&1; then
+    && [[ -f "${PLIST}" ]]; then
     echo "==> 正在刷新 LaunchAgent (${IDENT}) 以更新 macOS LWCR 签名缓存..."
-    launchctl bootout "gui/${UID_NUM}/${IDENT}" 2>/dev/null || true
-    launchctl bootstrap "gui/${UID_NUM}" "${PLIST}"
-    launchctl kickstart -k "gui/${UID_NUM}/${IDENT}"
+    if launchctl print "gui/${UID_NUM}/${IDENT}" >/dev/null 2>&1; then
+        launchctl bootout "gui/${UID_NUM}/${IDENT}" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+            launchctl print "gui/${UID_NUM}/${IDENT}" >/dev/null 2>&1 || break
+            sleep 0.2
+        done
+    fi
+    launchctl enable "gui/${UID_NUM}/${IDENT}" 2>/dev/null || true
+
+    BOOTSTRAPPED=0
+    for _ in 1 2 3 4 5; do
+        if launchctl bootstrap "gui/${UID_NUM}" "${PLIST}" 2>/dev/null; then
+            BOOTSTRAPPED=1
+            break
+        fi
+        if launchctl print "gui/${UID_NUM}/${IDENT}" >/dev/null 2>&1; then
+            BOOTSTRAPPED=1
+            break
+        fi
+        sleep 0.4
+    done
+    if [[ "${BOOTSTRAPPED}" != "1" ]]; then
+        echo "错误：launchctl bootstrap 失败，${IDENT} 未能重新加载（请检查 ${PLIST}）。" >&2
+        exit 1
+    fi
+
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        pgrep -x gemini-allow >/dev/null 2>&1 && break
+        sleep 0.2
+    done
+    if ! pgrep -x gemini-allow >/dev/null 2>&1; then
+        launchctl kickstart "gui/${UID_NUM}/${IDENT}" 2>/dev/null || true
+        sleep 0.5
+    fi
+
+    if ! pgrep -x gemini-allow >/dev/null 2>&1 \
+        && ! launchctl print "gui/${UID_NUM}/${IDENT}" 2>/dev/null | grep -q "state = running"; then
+        echo "错误：${IDENT} 重新加载后未进入运行状态。" >&2
+        exit 1
+    fi
 fi
 
 QUEUE_CFG="${REAL_HOME}/.local/state/gemini-dispatch/queue-config.json"

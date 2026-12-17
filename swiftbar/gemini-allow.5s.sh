@@ -89,11 +89,45 @@ case "$1" in
     restart)
         UID_NUM="$(/usr/bin/id -u)"
         PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-        if [ -f "$PLIST" ]; then
+        if /bin/launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1; then
             /bin/launchctl bootout "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
-            /bin/launchctl bootstrap "gui/$UID_NUM" "$PLIST" >/dev/null 2>&1 || true
+            i=0
+            while [ "$i" -lt 25 ]; do
+                /bin/launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || break
+                /bin/sleep 0.2
+                i=$((i + 1))
+            done
         fi
-        /bin/launchctl kickstart -k "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
+        /bin/launchctl enable "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
+        if [ -f "$PLIST" ]; then
+            BOOTSTRAPPED=0
+            i=0
+            while [ "$i" -lt 5 ]; do
+                if /bin/launchctl bootstrap "gui/$UID_NUM" "$PLIST" >/dev/null 2>&1; then
+                    BOOTSTRAPPED=1
+                    break
+                fi
+                if /bin/launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1; then
+                    BOOTSTRAPPED=1
+                    break
+                fi
+                /bin/sleep 0.4
+                i=$((i + 1))
+            done
+            if [ "$BOOTSTRAPPED" = 1 ]; then
+                i=0
+                while [ "$i" -lt 10 ]; do
+                    /usr/bin/pgrep -x gemini-allow >/dev/null 2>&1 && break
+                    /bin/sleep 0.2
+                    i=$((i + 1))
+                done
+                if ! /usr/bin/pgrep -x gemini-allow >/dev/null 2>&1; then
+                    /bin/launchctl kickstart "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
+                fi
+            fi
+        else
+            /bin/launchctl kickstart -k "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || true
+        fi
         exit 0
         ;;
     restart-gemini)

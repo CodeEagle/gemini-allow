@@ -2966,7 +2966,7 @@ func findComposerControl(in window: AXUIElement, maxNodes: Int = 180, timeBudget
         consecutiveTimeouts = 0
 
         if role == "AXOutline" || role == "AXColumn" { return nil }
-        if role == "AXScrollArea", let rect = copyFrame(el), rect.width > 400, rect.height > 200 {
+        if isChatTranscriptScrollAreaAX(el) {
             return nil
         }
         if role == "AXButton" {
@@ -3288,6 +3288,41 @@ func axBoolVal(_ el: AXUIElement, _ key: String) -> Bool? {
     return nil
 }
 
+/// Returns true only when a large AXScrollArea wraps a chat transcript (e.g. AXGroup -> AXRow) rather than New Chat's landing composer container.
+func isChatTranscriptScrollAreaAX(_ el: AXUIElement) -> Bool {
+    guard str(el, "AXRole") == "AXScrollArea",
+          let rect = copyFrame(el),
+          rect.width > 400,
+          rect.height > 200 else {
+        return false
+    }
+    guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return false }
+    var groupKids: [AXUIElement] = []
+    for k in kids.prefix(16) {
+        let kr = str(k, "AXRole")
+        if kr == "AXButton" || kr == "AXTextArea" || kr == "AXScrollArea" {
+            return false
+        }
+        if kr == "AXRow" || kr == "AXOutline" || kr == "AXTable" {
+            return true
+        }
+        if kr == "AXGroup" {
+            groupKids.append(k)
+        }
+    }
+    for g in groupKids.prefix(4) {
+        if let subKids = attr(g, "AXChildren") as? [AXUIElement] {
+            for sk in subKids.prefix(12) {
+                let sr = str(sk, "AXRole")
+                if sr == "AXRow" || sr == "AXOutline" || sr == "AXTable" {
+                    return true
+                }
+            }
+        }
+    }
+    return false
+}
+
 func axFindFirst(
     _ root: AXUIElement,
     maxDepth: Int = 18,
@@ -3308,8 +3343,7 @@ func axFindFirst(
         }
         if pred(el, role, ident) { return el }
         if d > 0 && nativeAXLeafRoles.contains(role) { return nil }
-        if skipLargeMessageScroll && d > 0 && role == "AXScrollArea",
-           let rect = copyFrame(el), rect.width > 400, rect.height > 200 {
+        if skipLargeMessageScroll && d > 0 && isChatTranscriptScrollAreaAX(el) {
             return nil
         }
         guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return nil }
@@ -3342,8 +3376,7 @@ func axFindAllMatching(
         }
         if pred(el, role, ident) { out.append(el) }
         if d > 0 && nativeAXLeafRoles.contains(role) { return }
-        if skipLargeMessageScroll && d > 0 && role == "AXScrollArea",
-           let rect = copyFrame(el), rect.width > 400, rect.height > 200 {
+        if skipLargeMessageScroll && d > 0 && isChatTranscriptScrollAreaAX(el) {
             return
         }
         guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
@@ -4949,8 +4982,11 @@ func findComposerTextAreaAX(in window: AXUIElement) -> AXUIElement? {
         let help = str(el, "AXHelp")
         return desc.contains("分配任务") || desc.contains("接下来做什么") || desc.contains("问问")
             || desc.localizedCaseInsensitiveContains("assign")
+            || desc.localizedCaseInsensitiveContains("assign a task")
+            || desc.localizedCaseInsensitiveContains("ask gemini")
             || desc.localizedCaseInsensitiveContains("ask")
             || desc.localizedCaseInsensitiveContains("what's next")
+            || desc.localizedCaseInsensitiveContains("what’s next")
             || help.contains("Gemini")
             || !desc.isEmpty
     }) ?? axFindFirst(window, maxDepth: 18, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, _ in
@@ -7217,8 +7253,10 @@ func nativeDispatchTaskAX(
     }
 
     // 1. 触发新建对话（MenuBar 优先 -> 窗口按钮回退）
-    var triggeredNew = false
-    if let mbObj = attr(axApp, "AXMenuBar"), CFGetTypeID(mbObj) == AXUIElementGetTypeID() {
+    func triggerNewChatViaMenuBarAX() -> Bool {
+        guard let mbObj = attr(axApp, "AXMenuBar"), CFGetTypeID(mbObj) == AXUIElementGetTypeID() else {
+            return false
+        }
         let mb = mbObj as! AXUIElement
         if let item = axFindFirst(mb, maxDepth: 6, maxNodes: 350, pred: { el, role, _ in
             guard role == "AXMenuItem" && isElementEnabled(el) else { return false }
@@ -7226,18 +7264,27 @@ func nativeDispatchTaskAX(
             let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
             return lbl == "发起新对话" || lbl == "New Chat" || lbl == "New chat"
         }) {
-            triggeredNew = (AXUIElementPerformAction(item, "AXPress" as CFString) == .success)
+            return AXUIElementPerformAction(item, "AXPress" as CFString) == .success
         }
+        return false
     }
-    if !triggeredNew {
+
+    func triggerNewChatViaButtonAX() -> Bool {
         if let btn = axFindFirst(activeWindow, maxDepth: 14, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, _ in
             guard role == "AXButton" else { return false }
             let (t, d) = copyTitleAndDesc(el)
             let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
             return lbl == "发起新对话" || lbl == "New chat" || lbl == "New Chat"
         }) {
-            triggeredNew = (AXUIElementPerformAction(btn, "AXPress" as CFString) == .success)
+            return AXUIElementPerformAction(btn, "AXPress" as CFString) == .success
         }
+        return false
+    }
+
+    let usedMenuBarTrigger = triggerNewChatViaMenuBarAX()
+    var triggeredNew = usedMenuBarTrigger
+    if !triggeredNew {
+        triggeredNew = triggerNewChatViaButtonAX()
     }
     guard triggeredNew else {
         restoreDesktopIfNeeded()
@@ -7251,43 +7298,59 @@ func nativeDispatchTaskAX(
             maxNodes: 4000,
             skipLargeMessageScroll: true,
             skipSidebarOutline: true,
-            pred: { _, _, ident in
-                ident == "chat-input-mode-assign" || ident == composerInputId
+            pred: { el, role, ident in
+                if ident == "chat-input-mode-assign" || ident == composerInputId {
+                    return true
+                }
+                guard role == "AXButton" else { return false }
+                let (t, d) = copyTitleAndDesc(el)
+                let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+                return lbl == "Task" || lbl == "分配任务" || exactZeroFoldersButtonLabels.contains(lbl)
             }
         ) != nil || findComposerTextAreaAX(in: w) != nil
     }
 
-    let composerAppeared = axWaitUntil(timeoutSec: 4.0, intervalMs: 60) {
-        if windowHasComposerReadyAX(activeWindow) {
-            return true
-        }
-        // New Chat（尤其经 AXMenuBar 触发时）可能切换或新开另一个聊天窗口，实时从 axApp 刷新窗口引用
-        var candidates: [AXUIElement] = []
-        for key in ["AXFocusedWindow", "AXMainWindow"] {
-            if let wObj = attr(axApp, key), CFGetTypeID(wObj) == AXUIElementGetTypeID() {
-                let wEl = wObj as! AXUIElement
-                if !CFEqual(wEl, activeWindow) && windowHasNativeGeminiUI(wEl) {
-                    candidates.append(wEl)
-                }
-            }
-        }
-        for cw in listChatWindowsAX(in: axApp) where !CFEqual(cw, activeWindow) {
-            if !candidates.contains(where: { CFEqual($0, cw) }) {
-                candidates.append(cw)
-            }
-        }
-        for cand in candidates {
-            if !hasComposerDraftAX(in: cand) && windowHasComposerReadyAX(cand) {
-                activeWindow = cand
-                let refreshedRows = listSidebarRowsAX(in: activeWindow)
-                if !refreshedRows.isEmpty {
-                    rowsBefore = refreshedRows
-                    beforeIds.formUnion(refreshedRows.map { $0.id })
-                }
+    func waitForComposerReadyAX(timeoutSec: Double) -> Bool {
+        return axWaitUntil(timeoutSec: timeoutSec, intervalMs: 60) {
+            if windowHasComposerReadyAX(activeWindow) {
                 return true
             }
+            // New Chat（尤其经 AXMenuBar 触发时）可能切换或新开另一个聊天窗口，实时从 axApp 刷新窗口引用
+            var candidates: [AXUIElement] = []
+            for key in ["AXFocusedWindow", "AXMainWindow"] {
+                if let wObj = attr(axApp, key), CFGetTypeID(wObj) == AXUIElementGetTypeID() {
+                    let wEl = wObj as! AXUIElement
+                    if !CFEqual(wEl, activeWindow) && windowHasNativeGeminiUI(wEl) {
+                        candidates.append(wEl)
+                    }
+                }
+            }
+            for cw in listChatWindowsAX(in: axApp) where !CFEqual(cw, activeWindow) {
+                if !candidates.contains(where: { CFEqual($0, cw) }) {
+                    candidates.append(cw)
+                }
+            }
+            for cand in candidates {
+                if !hasComposerDraftAX(in: cand) && windowHasComposerReadyAX(cand) {
+                    activeWindow = cand
+                    let refreshedRows = listSidebarRowsAX(in: activeWindow)
+                    if !refreshedRows.isEmpty {
+                        rowsBefore = refreshedRows
+                        beforeIds.formUnion(refreshedRows.map { $0.id })
+                    }
+                    return true
+                }
+            }
+            return false
         }
-        return false
+    }
+
+    var composerAppeared = waitForComposerReadyAX(timeoutSec: 1.8)
+    if !composerAppeared {
+        let retriedAlt = usedMenuBarTrigger ? triggerNewChatViaButtonAX() : triggerNewChatViaMenuBarAX()
+        if retriedAlt {
+            composerAppeared = waitForComposerReadyAX(timeoutSec: 2.5)
+        }
     }
     guard composerAppeared else {
         restoreParentIfNeeded()

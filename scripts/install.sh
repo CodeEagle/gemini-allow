@@ -74,9 +74,39 @@ sed -e "s|__BIN_PATH__|$BIN_PATH|g" \
 
 echo "已安装 LaunchAgent 描述文件: $PLIST_PATH"
 
-launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
-launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH"
-launchctl kickstart -k "gui/$UID_NUM/$LABEL"
+if launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1; then
+    launchctl bootout "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25; do
+        launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1 || break
+        sleep 0.2
+    done
+fi
+launchctl enable "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+
+BOOTSTRAPPED=0
+for _ in 1 2 3 4 5; do
+    if launchctl bootstrap "gui/$UID_NUM" "$PLIST_PATH" 2>/dev/null; then
+        BOOTSTRAPPED=1
+        break
+    fi
+    if launchctl print "gui/$UID_NUM/$LABEL" >/dev/null 2>&1; then
+        BOOTSTRAPPED=1
+        break
+    fi
+    sleep 0.4
+done
+if [ "$BOOTSTRAPPED" != "1" ]; then
+    echo "错误：launchctl bootstrap 失败，未能加载 $LABEL" >&2
+    exit 1
+fi
+
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -x gemini-allow >/dev/null 2>&1 && break
+    sleep 0.2
+done
+if ! pgrep -x gemini-allow >/dev/null 2>&1; then
+    launchctl kickstart "gui/$UID_NUM/$LABEL" 2>/dev/null || true
+fi
 echo "已启动后台守护进程 (launchd 服务: $LABEL)"
 
 echo "=== [4/7] 检查 SwiftBar 插件集成 ==="
