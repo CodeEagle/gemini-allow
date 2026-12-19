@@ -6018,6 +6018,159 @@ class ModelAndReviewChainTests(unittest.TestCase):
         self.assertEqual(rc_again, 2)
         self.assertIn("terminal status", res_again["error"])
 
+    def test_11594_folder_button_ignores_new_model_banner_and_finds_chip(self) -> None:
+        els_banner = [
+            {"role": "AXButton", "label": "Attach", "element_token": "t_att"},
+            {"role": "AXButton", "label": "New model available", "element_token": "t_new_model"},
+            {"role": "AXButton", "label": "Task", "identifier": "chat-input-mode-assign", "element_token": "t_task"},
+        ]
+        btn_none, _ = q._find_folder_menu_button(els_banner)
+        self.assertIsNone(btn_none)
+
+        els_chip = [
+            {"role": "AXButton", "label": "Attach", "element_token": "t_att"},
+            {"role": "AXButton", "label": "Remove", "element_token": "t_rm"},
+            {"role": "AXButton", "label": "lincoln.law", "element_token": "t_chip"},
+            {"role": "AXButton", "label": "Carbon, Choose model", "identifier": "tab_stop_model_selector", "element_token": "t_mod"},
+            {"role": "AXButton", "label": "Task", "identifier": "chat-input-mode-assign", "element_token": "t_task"},
+        ]
+        btn_chip, is_exact = q._find_folder_menu_button(els_chip)
+        self.assertIsNotNone(btn_chip)
+        assert btn_chip is not None
+        self.assertFalse(is_exact)
+        self.assertEqual(btn_chip["element_token"], "t_chip")
+
+    def test_cua_direct_executor_clears_stale_multi_folder_chips(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            prompt_path = base / "p.txt"
+            prompt_path.write_text("do work", encoding="utf-8")
+            job = {
+                "id": "q_stale_multi",
+                "title": "[进行中][Demo]清理残留多目录芯片",
+                "dir": str(base),
+                "needs_home": False,
+                "extra_dirs": [],
+                "prompt": "do work",
+            }
+            state = {"stale_count": 3, "sent": False}
+            clicked: list[str] = []
+
+            def fake_cua(tool: str, payload: dict, timeout_s: float = 10.0):
+                if tool == "click":
+                    tok = str(payload.get("element_token") or "")
+                    clicked.append(tok)
+                    if tok == "tok_rm_multi":
+                        state["stale_count"] = max(0, state["stale_count"] - 1)
+                    elif tok == "tok_send":
+                        state["sent"] = True
+                return True, {}, ""
+
+            def fake_read(pid, wid, session, **kwargs):
+                qry = str(kwargs.get("query") or "")
+                if qry == "sidebar.conversation.":
+                    rows = [{"role": "AXButton", "identifier": "sidebar.conversation.c_mgmt", "label": "[管理] 总控"}]
+                    if state["sent"]:
+                        rows.append({"role": "AXButton", "identifier": "sidebar.conversation.c_newm", "label": "do work", "selected": True, "element_token": "tok_new"})
+                    return True, rows, ""
+                comp_els = [
+                    {"role": "AXButton", "label": "New chat", "element_token": "tok_new_chat"},
+                    {"role": "AXButton", "identifier": "chat-input-mode-assign", "label": "Task", "value": "Switch to chat (⌘.)", "element_token": "tok_task"},
+                    {"role": "AXTextArea", "identifier": "chat_input_text_field", "element_token": "tok_ta"},
+                    {"role": "AXButton", "identifier": "send_button", "label": "Submit", "enabled": True, "element_token": "tok_send"},
+                ]
+                if state["stale_count"] >= 2:
+                    comp_els.extend([
+                        {"role": "AXButton", "label": "Attach", "element_token": "tok_att"},
+                        {"role": "AXButton", "label": "Remove", "element_token": "tok_rm_multi"},
+                        {"role": "AXButton", "label": f"lincoln.law +{state['stale_count'] - 1}", "element_token": "tok_chip"},
+                    ])
+                elif state["stale_count"] == 1:
+                    comp_els.extend([
+                        {"role": "AXButton", "label": "Attach", "element_token": "tok_att"},
+                        {"role": "AXButton", "label": "Remove", "element_token": "tok_rm_multi"},
+                        {"role": "AXButton", "label": "lincoln.law", "element_token": "tok_chip"},
+                    ])
+                else:
+                    comp_els.append({"role": "AXButton", "label": "Folders", "enabled": True, "element_token": "tok_folders"})
+                return True, comp_els, ""
+
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(base / "state")}), \
+                 mock.patch.object(q, "cua_call", side_effect=fake_cua), \
+                 mock.patch.object(q, "_read_elements", side_effect=fake_read), \
+                 mock.patch.object(q, "_attach_one_folder_cua", return_value=(True, "")), \
+                 mock.patch.object(q, "cmd_inject_prompt", return_value=(0, {"ok": True, "send_element_token": "tok_send"})), \
+                 mock.patch.object(q, "_perform_sidebar_row_rename_cua", return_value=(True, "", {})), \
+                 mock.patch.object(q.time, "sleep"):
+                q.ensure_dirs(q.queue_root())
+                rc_ex, out_ex = q.cua_direct_executor(job, prompt_path, q.Options(), {"pid": 123, "window_id": 1, "cua_session": "s-stale-multi"})
+                self.assertEqual(rc_ex, 0, out_ex)
+                self.assertEqual(state["stale_count"], 0)
+                self.assertEqual(clicked.count("tok_rm_multi"), 3)
+
+    def test_cua_model_switch_layer0_new_popover_and_periodic_list_view(self) -> None:
+        # 1) New layer==0 popover window appearing after picker click should be scanned
+        els_cur = [{"role": "AXButton", "identifier": "tab_stop_model_selector", "label": "Carbon, Choose model", "element_token": "tok_ms"}]
+        win_state = {"clicked": False}
+        clicked_items: list[str] = []
+
+        def fake_cua_layer0(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                wins = [{"window_id": 1, "layer": 0, "is_on_screen": True, "title": "New chat"}]
+                if win_state["clicked"]:
+                    wins.append({"window_id": 88, "layer": 0, "is_on_screen": True, "title": ""})
+                return True, {"windows": wins}, ""
+            if tool == "click":
+                tok = str(payload.get("element_token") or "")
+                clicked_items.append(tok)
+                if tok == "tok_ms":
+                    win_state["clicked"] = True
+            return True, {}, ""
+
+        def fake_read_layer0(pid, wid, session, **kwargs):
+            if wid == 88:
+                return True, [{"role": "AXButton", "label": "Neon — Deeper analysis", "enabled": True, "element_token": "tok_neon_l0"}], ""
+            return True, els_cur, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_layer0), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_layer0), \
+             mock.patch.object(q.time, "sleep"):
+            ok_l0, _, detail_l0 = q._ensure_requested_model_cua(100, 1, "s_l0", "neon", els_cur)
+        self.assertTrue(ok_l0, detail_l0)
+        self.assertIn("tok_neon_l0", clicked_items)
+
+        # 2) Periodic Table compact popover -> clicks 'List view' then picks 'Neon'
+        periodic_state = {"mode": "periodic"}
+        clicked_p: list[str] = []
+
+        def fake_cua_periodic(tool, payload, timeout_s=20.0):
+            if tool == "list_windows":
+                return True, {"windows": [{"window_id": 109, "layer": 101, "is_on_screen": True, "title": ""}]}, ""
+            if tool == "click":
+                tok = str(payload.get("element_token") or "")
+                clicked_p.append(tok)
+                if tok == "tok_list_view":
+                    periodic_state["mode"] = "list"
+            return True, {}, ""
+
+        def fake_read_periodic(pid, wid, session, **kwargs):
+            if wid == 109:
+                if periodic_state["mode"] == "periodic":
+                    return True, [
+                        {"role": "AXButton", "label": "Neon, atomic number 10, Gemini model", "element_token": "tok_tile_neon"},
+                        {"role": "AXButton", "label": "List view", "help": "Switch back to standard model list", "element_token": "tok_list_view"},
+                    ], ""
+                return True, [{"role": "AXButton", "label": "Neon", "enabled": True, "element_token": "tok_neon_list"}], ""
+            return True, els_cur, ""
+
+        with mock.patch.object(q, "cua_call", side_effect=fake_cua_periodic), \
+             mock.patch.object(q, "_read_elements", side_effect=fake_read_periodic), \
+             mock.patch.object(q.time, "sleep"):
+            ok_p, _, detail_p = q._ensure_requested_model_cua(100, 1, "s_p", "neon", els_cur)
+        self.assertTrue(ok_p, detail_p)
+        self.assertIn("tok_list_view", clicked_p)
+        self.assertIn("tok_neon_list", clicked_p)
+
 if __name__ == "__main__":
     unittest.main()
 

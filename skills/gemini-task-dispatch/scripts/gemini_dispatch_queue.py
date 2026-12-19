@@ -5323,6 +5323,8 @@ def _ensure_requested_model_cua(
     if not target:
         return True, els, "no_model_requested"
 
+    is_live_cua = getattr(cua_call, "__name__", "") == "cua_call"
+
     def _find_model_btn(items: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
         for e in items:
             if _is_sidebar_el(e) or _el_role(e) not in FOLDER_BTN_ROLES:
@@ -5337,7 +5339,7 @@ def _ensure_requested_model_cua(
     model_btn = _find_model_btn(els)
     if model_btn is None:
         ok_m, m_els, _ = _read_elements(
-            pid, win_id, session, query="tab_stop_model_selector|Choose model|选择模型", max_elements=160, timeout_ms=30000, max_depth=13
+            pid, win_id, session, query="tab_stop_model_selector|Choose model|选择模型|選擇模型", max_elements=160, timeout_ms=30000, max_depth=13
         )
         if ok_m and m_els:
             model_btn = _find_model_btn(m_els)
@@ -5349,17 +5351,20 @@ def _ensure_requested_model_cua(
         return True, els, f"already_{target}:{cur_lbl}"
 
     _trace_step("model_switch_click_picker", requested_model=target, current_model_btn=cur_lbl)
-    cua_call(
-        "click",
-        {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": str(model_btn["element_token"]), "session": session},
-        timeout_s=8.0,
-    )
-    time.sleep(0.25)
+
+    before_wids: set[int] = set()
+    have_before_wids = False
+    ok_bw, bw_data, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=5.0)
+    if ok_bw and isinstance(bw_data, dict) and isinstance(bw_data.get("windows"), list):
+        have_before_wids = True
+        for bw in bw_data["windows"]:
+            if isinstance(bw, dict) and bw.get("window_id") is not None:
+                with contextlib.suppress(TypeError, ValueError):
+                    before_wids.add(int(bw["window_id"]))
 
     match_terms = ("auto", "自动", "自動") if target == "auto" else (target,)
 
-    def _pick_model_item(items: list[dict[str, Any]]) -> tuple[Optional[dict[str, Any]], bool]:
-        btn_tok = str(model_btn.get("element_token") or "")
+    def _pick_model_item(items: list[dict[str, Any]], btn_tok: str) -> tuple[Optional[dict[str, Any]], bool]:
         for pref_roles in (
             ("menuitem", "axmenuitem", "button", "axbutton", "radio", "axradiobutton", "checkbox", "axcheckbox"),
             ("row", "axrow", "cell", "axcell", "group", "axgroup", "statictext", "axstatictext"),
@@ -5372,7 +5377,7 @@ def _ensure_requested_model_cua(
                     continue
                 raw_txt = f"{_el_label(e)} {e.get('value') or ''}".strip()
                 low_txt = raw_txt.lower()
-                if "choose model" in low_txt or "选择模型" in raw_txt or "選擇模型" in raw_txt:
+                if "choose model" in low_txt or "选择模型" in raw_txt or "選擇模型" in raw_txt or "atomic number" in low_txt:
                     continue
                 if any(term in low_txt or term in raw_txt for term in match_terms) and e.get("element_token"):
                     other_models = [m for m in ("neon", "carbon", "hydrogen") if m != target and m in low_txt]
@@ -5389,56 +5394,206 @@ def _ensure_requested_model_cua(
                     return e, quota_hit
         return None, False
 
-    target_wid = win_id
-    picked_item: Optional[dict[str, Any]] = None
-    picked_quota = False
-    ok_lw, lw_data, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=5.0)
-    if ok_lw and isinstance(lw_data.get("windows"), list):
-        for w in lw_data["windows"]:
-            if not isinstance(w, dict) or w.get("window_id") is None or w.get("is_on_screen") is False:
+    def _find_list_view_btn(items: list[dict[str, Any]], btn_tok: str) -> Optional[dict[str, Any]]:
+        for e in items:
+            if _is_sidebar_el(e) or str(e.get("element_token") or "") == btn_tok or not e.get("element_token"):
                 continue
-            cwid = int(w["window_id"])
-            if cwid == win_id:
-                continue
-            try:
-                clayer = int(w.get("layer") or 0)
-            except (TypeError, ValueError):
-                clayer = 0
-            ctitle = str(w.get("title") or "").strip()
-            if clayer == 0 or ctitle in ("Open", "打开") or w.get("identifier") == "open-panel":
-                continue
-            ok_pw, pw_els, _ = _read_elements(pid, cwid, session, max_elements=180, timeout_ms=500, max_depth=10)
-            if ok_pw and pw_els:
-                cand, qhit = _pick_model_item(pw_els)
-                if cand is not None:
-                    picked_item, picked_quota = cand, qhit
-                    target_wid = cwid
-                    break
+            blob = f"{_el_label(e)} {e.get('help') or ''} {e.get('AXHelp') or ''}".lower()
+            if any(k in blob for k in ("list view", "standard model list", "列表视图", "列表檢視")):
+                return e
+        return None
 
-    if picked_item is None:
-        q_str = "Auto|自动|自動" if target == "auto" else f"{target.capitalize()}|{target}"
-        ok_in, in_els, _ = _read_elements(pid, win_id, session, query=q_str, max_elements=220, timeout_ms=1000, max_depth=13)
+    def _find_periodic_tile(items: list[dict[str, Any]], btn_tok: str) -> tuple[Optional[dict[str, Any]], bool]:
+        if target == "auto":
+            return None, False
+        for e in items:
+            if _is_sidebar_el(e) or str(e.get("element_token") or "") == btn_tok or not e.get("element_token"):
+                continue
+            raw_txt = f"{_el_label(e)} {e.get('value') or ''}".strip()
+            low_txt = raw_txt.lower()
+            if "atomic number" not in low_txt and "原子序数" not in raw_txt:
+                continue
+            if target in low_txt and not any(m != target and m in low_txt for m in ("neon", "carbon", "hydrogen")):
+                quota_hit = bool(MODEL_QUOTA_HINT_RE.search(raw_txt)) or (e.get("enabled") is False)
+                return e, quota_hit
+        return None, False
+
+    def _scan_model_popup_once(btn_tok: str) -> tuple[Optional[dict[str, Any]], bool, int, Optional[dict[str, Any]], Optional[dict[str, Any]], list[list[Any]]]:
+        seen_popups: list[list[Any]] = []
+        list_btn_hit: Optional[dict[str, Any]] = None
+        list_btn_wid = win_id
+        tile_hit: Optional[dict[str, Any]] = None
+        tile_quota = False
+        tile_wid = win_id
+
+        ok_lw, lw_data, _ = cua_call("list_windows", {"pid": pid, "session": session}, timeout_s=5.0)
+        if ok_lw and isinstance(lw_data, dict) and isinstance(lw_data.get("windows"), list):
+            for w in lw_data["windows"]:
+                if not isinstance(w, dict) or w.get("window_id") is None or w.get("is_on_screen") is False:
+                    continue
+                cwid = int(w["window_id"])
+                if cwid == win_id:
+                    continue
+                try:
+                    clayer = int(w.get("layer") or 0)
+                except (TypeError, ValueError):
+                    clayer = 0
+                ctitle = str(w.get("title") or "").strip()
+                is_new_popup = have_before_wids and cwid not in before_wids
+                if (clayer == 0 and not is_new_popup) or ctitle in ("Open", "打开", "Choose", "选择") or w.get("identifier") == "open-panel":
+                    continue
+                ok_pw, pw_els, _ = _read_elements(pid, cwid, session, max_elements=220, timeout_ms=700, max_depth=12)
+                seen_popups.append([cwid, clayer, len(pw_els) if ok_pw and pw_els else 0])
+                if ok_pw and pw_els:
+                    cand, qhit = _pick_model_item(pw_els, btn_tok)
+                    if cand is not None:
+                        return cand, qhit, cwid, None, None, seen_popups
+                    if list_btn_hit is None:
+                        lb = _find_list_view_btn(pw_els, btn_tok)
+                        if lb is not None:
+                            list_btn_hit, list_btn_wid = lb, cwid
+                    if tile_hit is None:
+                        th, tq = _find_periodic_tile(pw_els, btn_tok)
+                        if th is not None:
+                            tile_hit, tile_quota, tile_wid = th, tq, cwid
+
+        q_base = "Auto|自动|自動" if target == "auto" else f"{target.capitalize()}|{target}"
+        q_str = f"{q_base}|List view|列表视图|Switch to|Use |Using |atomic number"
+        ok_in, in_els, _ = _read_elements(pid, win_id, session, query=q_str, max_elements=260, timeout_ms=1200, max_depth=14)
         if ok_in and in_els:
-            picked_item, picked_quota = _pick_model_item(in_els)
-            target_wid = win_id
+            cand_in, qhit_in = _pick_model_item(in_els, btn_tok)
+            if cand_in is not None:
+                return cand_in, qhit_in, win_id, None, None, seen_popups
+            if list_btn_hit is None:
+                lb_in = _find_list_view_btn(in_els, btn_tok)
+                if lb_in is not None:
+                    list_btn_hit, list_btn_wid = lb_in, win_id
+            if tile_hit is None:
+                th_in, tq_in = _find_periodic_tile(in_els, btn_tok)
+                if th_in is not None:
+                    tile_hit, tile_quota, tile_wid = th_in, tq_in, win_id
 
-    if picked_item is None:
-        cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=4.0)
-        return False, els, f"{target}_item_not_found"
+        if list_btn_hit is not None:
+            return None, False, list_btn_wid, list_btn_hit, tile_hit, seen_popups
+        return None, tile_quota, tile_wid, None, tile_hit, seen_popups
 
-    if picked_quota and not _is_ignore_quota_enabled():
-        cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=4.0)
-        return False, els, f"quota_exhausted:model {target} usage limit reached"
+    def _run_picker_attempt(active_btn: dict[str, Any]) -> tuple[Optional[dict[str, Any]], bool, int, list[list[Any]], bool]:
+        btn_tok = str(active_btn["element_token"])
+        cua_call(
+            "click",
+            {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": btn_tok, "session": session},
+            timeout_s=8.0,
+        )
+        seen_popups: list[list[Any]] = []
+        list_btn_hit: Optional[dict[str, Any]] = None
+        list_btn_wid = win_id
+        tile_hit: Optional[dict[str, Any]] = None
+        tile_quota = False
+        tile_wid = win_id
 
-    ok_mc, _, err_mc = cua_call(
-        "click",
-        {"target": {"kind": "window", "pid": pid, "window_id": target_wid}, "element_token": str(picked_item["element_token"]), "session": session},
-        timeout_s=8.0,
-    )
-    time.sleep(0.28)
-    ok_rf, rf_els, _ = _read_elements(pid, win_id, session, query=_composer_query(include_sidebar=False), max_elements=800, timeout_ms=45000, max_depth=13)
-    _trace_step("model_switch_done", requested_model=target, ok_click=ok_mc, err=err_mc, target_wid=target_wid, item_label=_el_label(picked_item))
-    return bool(ok_mc), (rf_els if ok_rf and rf_els else els), ("switched" if ok_mc else f"click_failed:{err_mc}")
+        for poll_i in range(4):
+            time.sleep(0.25 if poll_i == 0 else 0.22)
+            cand, qhit, cwid, lb, th, popups = _scan_model_popup_once(btn_tok)
+            seen_popups = popups
+            if cand is not None:
+                return cand, qhit, cwid, seen_popups, False
+            if lb is not None:
+                list_btn_hit, list_btn_wid = lb, cwid
+            if th is not None:
+                tile_hit, tile_quota, tile_wid = th, qhit, cwid
+            if list_btn_hit is not None or tile_hit is not None:
+                break
+
+        if list_btn_hit is not None:
+            cua_call(
+                "click",
+                {"target": {"kind": "window", "pid": pid, "window_id": list_btn_wid}, "element_token": str(list_btn_hit["element_token"]), "session": session},
+                timeout_s=8.0,
+            )
+            time.sleep(0.25)
+            cand, qhit, cwid, _, _, popups = _scan_model_popup_once(btn_tok)
+            seen_popups = popups or seen_popups
+            if cand is not None:
+                return cand, qhit, cwid, seen_popups, False
+
+        if tile_hit is not None:
+            if tile_quota:
+                return tile_hit, True, tile_wid, seen_popups, False
+            cua_call(
+                "click",
+                {"target": {"kind": "window", "pid": pid, "window_id": tile_wid}, "element_token": str(tile_hit["element_token"]), "session": session},
+                timeout_s=8.0,
+            )
+            time.sleep(0.25)
+            ok_chk, chk_els, _ = _read_elements(
+                pid, win_id, session, query="tab_stop_model_selector|Choose model|选择模型|選擇模型", max_elements=160, timeout_ms=3000, max_depth=13
+            )
+            if ok_chk and chk_els:
+                chk_btn = _find_model_btn(chk_els)
+                if chk_btn and _parse_active_model_from_cua_label(_el_label(chk_btn)) == target:
+                    return None, False, win_id, seen_popups, True
+            cand, qhit, cwid, _, _, popups = _scan_model_popup_once(btn_tok)
+            seen_popups = popups or seen_popups
+            if cand is not None:
+                return cand, qhit, cwid, seen_popups, False
+
+        return None, False, win_id, seen_popups, False
+
+    prev_front_pid: Optional[int] = None
+    brought_front = False
+    try:
+        picked_item, picked_quota, target_wid, seen_popups, already_switched = _run_picker_attempt(model_btn)
+        if not already_switched and picked_item is None and is_live_cua:
+            cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=4.0)
+            ok_apps, apps_data, _ = cua_call("list_apps", {"session": session}, timeout_s=4.0)
+            if ok_apps and isinstance(apps_data, dict):
+                for a in apps_data.get("apps") or []:
+                    if isinstance(a, dict) and (a.get("active") or a.get("frontmost")):
+                        if a.get("bundle_id") != GEMINI_BUNDLE_ID and isinstance(a.get("pid"), int):
+                            prev_front_pid = int(a["pid"])
+                        break
+            cua_call("bring_to_front", {"pid": pid, "window_id": win_id, "session": session}, timeout_s=5.0)
+            brought_front = True
+            time.sleep(0.18)
+            ok_rfm, rfm_els, _ = _read_elements(
+                pid, win_id, session, query="tab_stop_model_selector|Choose model|选择模型|選擇模型", max_elements=160, timeout_ms=5000, max_depth=13
+            )
+            rfm_btn = _find_model_btn(rfm_els) if (ok_rfm and rfm_els) else None
+            if rfm_btn is not None:
+                model_btn = rfm_btn
+                if _parse_active_model_from_cua_label(_el_label(model_btn)) == target:
+                    already_switched = True
+            if not already_switched:
+                picked_item, picked_quota, target_wid, seen_popups, already_switched = _run_picker_attempt(model_btn)
+
+        if already_switched:
+            cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=4.0)
+            ok_rf, rf_els, _ = _read_elements(pid, win_id, session, query=_composer_query(include_sidebar=False), max_elements=800, timeout_ms=45000, max_depth=13)
+            _trace_step("model_switch_done", requested_model=target, ok_click=True, err="", target_wid=win_id, item_label=f"periodic:{target}")
+            return True, (rf_els if ok_rf and rf_els else els), "switched"
+
+        if picked_item is None:
+            _trace_step("model_switch_not_found", requested_model=target, observed_popups=seen_popups, retried_fg=brought_front)
+            cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=4.0)
+            return False, els, f"{target}_item_not_found"
+
+        if picked_quota and not _is_ignore_quota_enabled():
+            cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=4.0)
+            return False, els, f"quota_exhausted:model {target} usage limit reached"
+
+        ok_mc, _, err_mc = cua_call(
+            "click",
+            {"target": {"kind": "window", "pid": pid, "window_id": target_wid}, "element_token": str(picked_item["element_token"]), "session": session},
+            timeout_s=8.0,
+        )
+        time.sleep(0.28)
+        ok_rf, rf_els, _ = _read_elements(pid, win_id, session, query=_composer_query(include_sidebar=False), max_elements=800, timeout_ms=45000, max_depth=13)
+        _trace_step("model_switch_done", requested_model=target, ok_click=ok_mc, err=err_mc, target_wid=target_wid, item_label=_el_label(picked_item))
+        return bool(ok_mc), (rf_els if ok_rf and rf_els else els), ("switched" if ok_mc else f"click_failed:{err_mc}")
+    finally:
+        if brought_front and prev_front_pid and prev_front_pid != pid:
+            with contextlib.suppress(Exception):
+                cua_call("bring_to_front", {"pid": prev_front_pid, "session": session}, timeout_s=4.0)
 
 
 def _ensure_hydrogen_model_cua(
@@ -5723,13 +5878,21 @@ def _find_folder_menu_button(els: list[dict[str, Any]]) -> tuple[Optional[dict[s
                 or "共享屏幕" in lbl_low
                 or "choose model" in lbl_low
                 or "选择模型" in lbl_low
+                or "選擇模型" in lbl_low
+                or "new model" in lbl_low
+                or "新模型" in lbl_low
+                or "loading models" in lbl_low
+                or "正在加载模型" in lbl_low
+                or "neon" in lbl_low
                 or "hydrogen" in lbl_low
                 or "carbon" in lbl_low
                 or "oxygen" in lbl_low
-                or lbl_low in ("pro", "flash", "2.5 pro", "2.5 flash")
+                or lbl_low == "auto" or lbl_low.startswith("auto ") or lbl_low.startswith("auto,") or lbl.startswith("自动") or lbl.startswith("自動")
+                or lbl_low in ("pro", "flash", "2.5 pro", "2.5 flash", "chat", "task")
+                or lbl in ("问问", "分配任务")
                 or "microphone" in lbl_low
                 or "麦克风" in lbl_low
-                or ident in ("send_button", "chat-input-mode-assign")
+                or ident in ("send_button", "chat-input-mode-assign", "chat-input-mode-ask", "tab_stop_model_selector")
                 or SEND_LABEL_RE.match(lbl)
             ):
                 break
@@ -8008,27 +8171,43 @@ def cua_direct_executor(
     req_folders = _required_folders(job)
     cleared_stale_chip = False
     has_all_files_chip = any(_is_all_files_and_folders_chip_el(e) for e in els2 if not _is_sidebar_el(e))
-    if not has_all_files_chip and _attached_folder_chip_count(els2) == 1 and not any(_folder_chip_attached(els2, rf) for rf in req_folders):
-        rm_btn = next(
-            (
-                e
-                for e in els2
-                if not _is_sidebar_el(e)
-                and _el_role(e) in FOLDER_BTN_ROLES
-                and _is_remove_connected_folder_button(e)
-                and e.get("element_token")
-            ),
-            None,
-        )
-        if rm_btn is not None:
+    init_chip_cnt = _attached_folder_chip_count(els2)
+    keep_single_matching = (
+        len(req_folders) == 1
+        and init_chip_cnt == 1
+        and _folder_chip_attached(els2, req_folders[0])
+    )
+    if not has_all_files_chip and init_chip_cnt >= 1 and not keep_single_matching:
+        for rm_round in range(6):
+            rm_btn = next(
+                (
+                    e
+                    for e in els2
+                    if not _is_sidebar_el(e)
+                    and _el_role(e) in FOLDER_BTN_ROLES
+                    and _is_remove_connected_folder_button(e)
+                    and e.get("element_token")
+                ),
+                None,
+            )
+            if rm_btn is None:
+                break
             cua_call(
                 "click",
                 {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "element_token": str(rm_btn["element_token"]), "session": session},
                 timeout_s=8.0,
             )
             cleared_stale_chip = True
-            _trace_step("cleared_stale_single_chip", buttons_before=_format_observed_buttons(els2))
-            time.sleep(0.15)
+            if rm_round == 0:
+                _trace_step("cleared_stale_chips", before_cnt=init_chip_cnt, buttons_before=_format_observed_buttons(els2))
+            time.sleep(0.18)
+            ok_rf_rm, els_rf_rm, _ = _read_elements(
+                pid, win_id, session, query=_composer_query(include_sidebar=False), max_elements=800, timeout_ms=45000, max_depth=13
+            )
+            if ok_rf_rm and els_rf_rm:
+                els2 = els_rf_rm
+            if _attached_folder_chip_count(els2) == 0:
+                break
 
     folder_focus_state: dict[str, Any] = {"prev_front_pid": None, "brought_front": False}
     pass_focus_state = getattr(_attach_one_folder_cua, "__name__", "") == "_attach_one_folder_cua"
