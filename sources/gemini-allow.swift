@@ -7660,6 +7660,9 @@ func nativeDispatchTaskAX(
     var rowsBefore = listSidebarRowsAX(in: activeWindow)
     let parentRowId = rowsBefore.first(where: { $0.selected })?.id
     var beforeIds = Set(rowsBefore.map { $0.id })
+    for w in listChatWindowsAX(in: axApp) where !CFEqual(w, activeWindow) {
+        beforeIds.formUnion(listSidebarRowsAX(in: w).map { $0.id })
+    }
 
     var snapshot: DesktopSnapshotAX? = nil
     var didElevateFocus = false
@@ -8006,50 +8009,72 @@ func nativeDispatchTaskAX(
         return ["ok": false, "status": "failed", "code": "ax_failed", "error": "composer did not clear after pressing send_button"]
     }
 
-    // 5. 等待侧边栏新会话出现（兼容本地 UUID -> Robin c_ ID 升级）并重命名
+    func allCandidateChatWindowsAX() -> [AXUIElement] {
+        var wins: [AXUIElement] = [activeWindow]
+        for w in listChatWindowsAX(in: axApp) where !wins.contains(where: { CFEqual($0, w) }) {
+            wins.append(w)
+        }
+        return wins
+    }
+
+    // 5. 等待侧边栏新会话出现（跨主副窗口扫描 + 兼容本地 UUID -> Robin c_ ID 升级）并重命名
     var newRow: NativeSidebarRow? = nil
+    var sidebarWindow: AXUIElement = activeWindow
     _ = axWaitUntil(timeoutSec: 6.0, intervalMs: 200) {
         if let bkBtn = findBackupLimitContinueButton(in: activeWindow, maxNodes: 1200, timeBudgetSec: 0.3) {
             _ = AXUIElementPerformAction(bkBtn, "AXPress" as CFString)
         }
-        let rowsNow = listSidebarRowsAX(in: activeWindow)
-        if let cRow = rowsNow.first(where: { r in
-            r.id.hasPrefix("sidebar.conversation.c_")
-                && !beforeIds.contains(r.id)
-                && !isProtectedMgmtTitle(r.cleanLabel)
-                && !isTerminalDeletableTitle(r.cleanLabel)
-        }) {
-            newRow = cRow
-            return true
-        }
-        if let anyNew = rowsNow.first(where: { r in
-            r.id.hasPrefix("sidebar.conversation.")
-                && !beforeIds.contains(r.id)
-                && !isProtectedMgmtTitle(r.cleanLabel)
-                && !isTerminalDeletableTitle(r.cleanLabel)
-        }) {
-            newRow = anyNew
-            return true
-        }
-        return false
-    }
-    guard var created = newRow else {
-        restoreParentIfNeeded()
-        return ["ok": false, "status": "failed", "code": "sidebar_row_not_found", "error": "dispatched prompt but new sidebar row did not appear"]
-    }
-
-    // 若刚出现时为本地临时 UUID，短等最多 1.5s 让 Robin c_ ID 同步完成
-    if !created.convId.hasPrefix("c_") {
-        _ = axWaitUntil(timeoutSec: 1.5, intervalMs: 180) {
-            let rowsNow = listSidebarRowsAX(in: activeWindow)
-            if let promoted = rowsNow.first(where: { r in
+        for candWin in allCandidateChatWindowsAX() {
+            let rowsNow = listSidebarRowsAX(in: candWin)
+            if let cRow = rowsNow.first(where: { r in
                 r.id.hasPrefix("sidebar.conversation.c_")
                     && !beforeIds.contains(r.id)
                     && !isProtectedMgmtTitle(r.cleanLabel)
                     && !isTerminalDeletableTitle(r.cleanLabel)
             }) {
-                created = promoted
+                newRow = cRow
+                sidebarWindow = candWin
                 return true
+            }
+            if let anyNew = rowsNow.first(where: { r in
+                r.id.hasPrefix("sidebar.conversation.")
+                    && !beforeIds.contains(r.id)
+                    && !isProtectedMgmtTitle(r.cleanLabel)
+                    && !isTerminalDeletableTitle(r.cleanLabel)
+            }) {
+                newRow = anyNew
+                sidebarWindow = candWin
+                return true
+            }
+        }
+        return false
+    }
+    guard var created = newRow else {
+        restoreParentIfNeeded()
+        return [
+            "ok": false,
+            "status": "failed",
+            "code": "post_send_sidebar_missing",
+            "phase": "submitted",
+            "error": "dispatched prompt but new sidebar row did not appear",
+        ]
+    }
+
+    // 若刚出现时为本地临时 UUID，短等最多 1.5s 让 Robin c_ ID 同步完成
+    if !created.convId.hasPrefix("c_") {
+        _ = axWaitUntil(timeoutSec: 1.5, intervalMs: 180) {
+            for candWin in allCandidateChatWindowsAX() {
+                let rowsNow = listSidebarRowsAX(in: candWin)
+                if let promoted = rowsNow.first(where: { r in
+                    r.id.hasPrefix("sidebar.conversation.c_")
+                        && !beforeIds.contains(r.id)
+                        && !isProtectedMgmtTitle(r.cleanLabel)
+                        && !isTerminalDeletableTitle(r.cleanLabel)
+                }) {
+                    created = promoted
+                    sidebarWindow = candWin
+                    return true
+                }
             }
             let mapped = lookupChatStoreSiblingIdsAX(created.convId)
             if let robin = mapped.first(where: { $0.hasPrefix("c_") }) {
@@ -8067,15 +8092,38 @@ func nativeDispatchTaskAX(
         }
     }
 
-    let renRes = nativeRenameConversationAX(
+    var renRes = nativeRenameConversationAX(
         app: app,
         axApp: axApp,
-        window: activeWindow,
+        window: sidebarWindow,
         convId: created.convId,
         matchTitle: nil,
         newTitle: title,
         allowMgmtRename: false
     )
+    if ((renRes["ok"] as? Bool) ?? false) == false {
+        // 刚发送的新会话行右键菜单/标题同步可能有短暂延迟，等待 1.2s 后刷新 conversation_id 与所属窗口重试一次
+        usleep(1_200_000)
+        let refreshedSiblings = lookupChatStoreSiblingIdsAX(created.convId)
+        let retryConvId = refreshedSiblings.first(where: { $0.hasPrefix("c_") }) ?? created.convId
+        var retryWindow = sidebarWindow
+        for candWin in allCandidateChatWindowsAX() {
+            let rowsNow = listSidebarRowsAX(in: candWin)
+            if matchSidebarRow(rowsNow, convId: retryConvId, matchTitle: nil) != nil {
+                retryWindow = candWin
+                break
+            }
+        }
+        renRes = nativeRenameConversationAX(
+            app: app,
+            axApp: axApp,
+            window: retryWindow,
+            convId: retryConvId,
+            matchTitle: nil,
+            newTitle: title,
+            allowMgmtRename: false
+        )
+    }
     restoreParentIfNeeded()
     let renamedOk = (renRes["ok"] as? Bool) ?? false
     let resolvedConvId = (renRes["conversation_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? created.convId
@@ -8083,7 +8131,8 @@ func nativeDispatchTaskAX(
         "ok": true,
         "status": "dispatched",
         "conversation_id": resolvedConvId,
-        "title": renamedOk ? title : created.cleanLabel,
+        "title": title,
+        "observed_title": created.cleanLabel,
         "renamed": renamedOk,
         "rename_error": renamedOk ? "" : (renRes["error"] as? String ?? "rename failed"),
     ]
@@ -9794,6 +9843,16 @@ func runHealthAndMountSelfTest() -> Bool {
         ComposerToolbarButtonInfoAX(title: "Remove")
     ], homeBasename: "lincoln.law")
     check(clsOutsideRemove.removeIndices.isEmpty && clsOutsideRemove.zeroFoldersIndex == 2 && clsOutsideRemove.attachedChipCount == 0, "H63 Attach..Model 槽位外的裸 Remove 按钮严格忽略")
+    check(
+        isRenameConfirmButtonAX(id: "", title: "Confirm", desc: "", enabled: true)
+            && isRenameConfirmButtonAX(id: "", title: "Save", desc: "", enabled: true)
+            && isRenameConfirmButtonAX(id: "", title: "Rename", desc: "", enabled: true)
+            && isRenameConfirmButtonAX(id: "", title: "确认", desc: "", enabled: true)
+            && isRenameConfirmButtonAX(id: "", title: "重命名", desc: "", enabled: true)
+            && !isRenameConfirmButtonAX(id: "", title: "Confirm", desc: "", enabled: false)
+            && !isRenameConfirmButtonAX(id: "", title: "Cancel", desc: "", enabled: true),
+        "H64 Gemini 1.159.4 重命名确认按钮匹配与禁用/取消排除"
+    )
 
     if failures.isEmpty {
         print("selftest-health: \(checks) checks PASSED")

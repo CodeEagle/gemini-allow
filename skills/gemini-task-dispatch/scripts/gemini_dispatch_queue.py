@@ -8580,10 +8580,15 @@ def native_ax_dispatch_executor(
     status = str(data.get("status") or "")
     eff_model_out = str(data.get("model") or req_model or "").strip()
     if rc == 0 and status == "dispatched":
+        canonical_title = str(job["title"])
+        renamed_ok = bool(data.get("renamed", True))
         out_payload: dict[str, Any] = {
             "status": "dispatched",
             "conversation_id": str(data.get("conversation_id") or ""),
-            "title": str(data.get("title") or job["title"]),
+            "title": canonical_title,
+            "renamed": renamed_ok,
+            "rename_error": "" if renamed_ok else str(data.get("rename_error") or "rename failed"),
+            "observed_title": str(data.get("observed_title") or ""),
             "backend": "native-ax",
         }
         if eff_model_out:
@@ -8605,14 +8610,16 @@ def native_ax_dispatch_executor(
             {"status": "deferred_user_draft", "code": "deferred_user_draft", "detail": nat_err or "unsent user draft"},
             ensure_ascii=False,
         )
-    return 1, json.dumps(
-        {
-            "status": "failed",
-            "code": str(data.get("code") or "ax_failed"),
-            "detail": nat_err or f"native-ax dispatch failed (rc={rc})",
-        },
-        ensure_ascii=False,
-    )
+    nat_code = str(data.get("code") or "ax_failed")
+    nat_phase = str(data.get("phase") or "").strip()
+    fail_payload: dict[str, Any] = {
+        "status": "failed",
+        "code": nat_code,
+        "detail": nat_err or f"native-ax dispatch failed (rc={rc})",
+    }
+    if nat_code == "post_send_sidebar_missing" or nat_phase in POST_SEND_PHASES:
+        fail_payload["phase"] = nat_phase if nat_phase in POST_SEND_PHASES else "submitted"
+    return 1, json.dumps(fail_payload, ensure_ascii=False)
 
 
 def native_ax_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
@@ -11224,12 +11231,22 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
 
     result = parse_executor_output(out)
     phase = read_phase(root, jid)
+    res_phase = str((result or {}).get("phase") or "").strip()
+    if not phase and (res_phase in POST_SEND_PHASES or (result or {}).get("code") == "post_send_sidebar_missing"):
+        phase = res_phase if res_phase in POST_SEND_PHASES else "submitted"
+        write_phase_atomic(root, jid, phase)
     status = (result or {}).get("status")
     log(f"QUEUE executor {jid} rc={rc} status={status} phase={phase or '-'} elapsed={elapsed}s")
 
     if status == "dispatched":
         conv = str((result or {}).get("conversation_id") or "").strip()
-        final_title = str((result or {}).get("title") or job["title"]).strip() or job["title"]
+        canonical_title = str(job.get("title") or "").strip()
+        raw_res_title = str((result or {}).get("title") or "").strip()
+        final_title = canonical_title or raw_res_title
+        renamed_flag = (result or {}).get("renamed")
+        renamed_ok = True if renamed_flag is None else bool(renamed_flag)
+        rename_error = str((result or {}).get("rename_error") or "").strip()
+        observed_title = str((result or {}).get("observed_title") or ("" if raw_res_title == final_title else raw_res_title)).strip()
         if not conv:
             job["failure"] = "executor reported dispatched without conversation_id"
             add_history(job, "needs_review", job["failure"])
@@ -11250,6 +11267,13 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
             "title": final_title,
             "tracker_error": tracker_error,
         }
+        if not renamed_ok:
+            job["result"]["renamed"] = False
+            if rename_error:
+                job["result"]["rename_error"] = rename_error
+            if observed_title:
+                job["result"]["observed_title"] = observed_title
+            log(f"QUEUE dispatch-rename-deferred {jid} conv={conv} err={rename_error or 'unrenamed'}")
         if eff_dispatched_model:
             job["result"]["model"] = eff_dispatched_model
         add_history(job, "dispatched", conv + (f" model={eff_dispatched_model}" if eff_dispatched_model else ""))
@@ -11257,8 +11281,9 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
         cleanup_sidecars(root, jid)
         log(f"QUEUE done {jid} conversation={conv}")
         if job_kind(job) == "dispatch":
+            verify_delay = 3.0 if not renamed_ok else 12.0
             verify_id = f"q_{int(time.time() * 1000)}_{secrets.token_hex(2)}"
-            verify_match = _prompt_fallback_match_title(str(job.get("prompt") or ""))
+            verify_match = observed_title or _prompt_fallback_match_title(str(job.get("prompt") or ""))
             verify_dedupe = hashlib.sha1(
                 f"post-dispatch-verify\0{jid}\0{conv}\0{final_title}".encode("utf-8")
             ).hexdigest()[:16]
@@ -11281,13 +11306,13 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
                 "dedupe_key": verify_dedupe,
                 "attempts": 0,
                 "max_attempts": 3,
-                "not_before": time.time() + 12.0,
+                "not_before": time.time() + verify_delay,
                 "history": [],
             }
             add_history(verify_job, "added", f"post-dispatch-verify for {jid} conv={conv}")
             with queue_lock(root):
                 write_json_atomic(job_file(root, "pending", verify_id), verify_job)
-            log(f"QUEUE verify-rename-add {verify_id} for={jid} conv={conv} not_before=+12s")
+            log(f"QUEUE verify-rename-add {verify_id} for={jid} conv={conv} not_before=+{int(verify_delay)}s")
         return {"id": jid, "outcome": "dispatched", "conversation_id": conv}
 
     if status == "quota_exhausted" and phase not in POST_SEND_PHASES:

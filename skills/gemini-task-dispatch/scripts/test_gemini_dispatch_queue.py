@@ -6171,6 +6171,96 @@ class ModelAndReviewChainTests(unittest.TestCase):
         self.assertIn("tok_list_view", clicked_p)
         self.assertIn("tok_neon_list", clicked_p)
 
+    def test_unrenamed_native_ax_dispatch_keeps_canonical_title_and_fast_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"GEMINI_DISPATCH_STATE_DIR": td, "GEMINI_QUEUE_ALLOW_CUA_FALLBACK": "1"}, clear=False
+        ):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            canon = "[进行中][Demo]重命名保护测试"
+            rc_add, res_add = q.cmd_add(add_args(dir=str(repo), title=canon, prompt="你在 `/tmp` 下修复一个问题"))
+            self.assertEqual(rc_add, 0)
+            job = q.read_json(q.job_file(root, "pending", res_add["id"]))
+            assert job is not None
+
+            recorded_tracker: list[tuple[str, str]] = []
+
+            def fake_reg(j, conv_id, title):
+                recorded_tracker.append((conv_id, title))
+
+            with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+                 mock.patch.object(
+                     q,
+                     "_run_gemini_allow_json",
+                     return_value=(
+                         0,
+                         {
+                             "ok": True,
+                             "status": "dispatched",
+                             "conversation_id": "c_unren1",
+                             "title": "你在 `/tmp` 下修复…",
+                             "renamed": False,
+                             "rename_error": "menu_not_found",
+                         },
+                         "",
+                     ),
+                 ), \
+                 mock.patch.object(q, "register_in_tracker", side_effect=fake_reg):
+                before_t = time.time()
+                out = q.run_job(root, job, q.Options(use_guard=False, backend="native-ax"))
+
+            self.assertEqual(out["outcome"], "dispatched")
+            self.assertEqual(recorded_tracker, [("c_unren1", canon)])
+            done_job = q.read_json(q.job_file(root, "done", res_add["id"]))
+            assert done_job is not None
+            self.assertEqual(done_job["result"]["title"], canon)
+            self.assertFalse(done_job["result"]["renamed"])
+
+            vjobs = q.list_jobs(root, "pending")
+            self.assertEqual(len(vjobs), 1)
+            self.assertEqual(vjobs[0]["title"], canon)
+            self.assertLessEqual(float(vjobs[0]["not_before"]), before_t + 5.0)
+
+    def test_post_send_sidebar_missing_never_falls_back_to_cua_and_routes_review(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+            os.environ, {"GEMINI_DISPATCH_STATE_DIR": td, "GEMINI_QUEUE_ALLOW_CUA_FALLBACK": "1"}, clear=False
+        ):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            repo = Path(td) / "repo"
+            repo.mkdir()
+            rc_add, res_add = q.cmd_add(add_args(dir=str(repo), title="[进行中][Demo]已发送防重复测试", prompt="run safe"))
+            self.assertEqual(rc_add, 0)
+            job = q.read_json(q.job_file(root, "pending", res_add["id"]))
+            assert job is not None
+
+            with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+                 mock.patch.object(q, "resolve_cua_bin", return_value="/usr/local/bin/cua-driver"), \
+                 mock.patch.object(q, "resolve_screencapture_bin", return_value=None), \
+                 mock.patch.object(
+                     q,
+                     "_run_gemini_allow_json",
+                     return_value=(
+                         1,
+                         {
+                             "ok": False,
+                             "status": "failed",
+                             "code": "post_send_sidebar_missing",
+                             "phase": "submitted",
+                             "error": "dispatched prompt but new sidebar row did not appear",
+                         },
+                         "dispatched prompt but new sidebar row did not appear",
+                     ),
+                 ), \
+                 mock.patch.object(q, "cua_direct_executor", side_effect=AssertionError("must NOT fall back to CUA after send")), \
+                 mock.patch.object(q, "cua_call", side_effect=AssertionError("cua_call must NOT run after send")):
+                out = q.run_job(root, job, q.Options(use_guard=False, use_agent_display=False, backend="auto"))
+
+            self.assertEqual(out["outcome"], "review")
+            self.assertTrue(q.job_file(root, "review", res_add["id"]).exists())
+
 if __name__ == "__main__":
     unittest.main()
 
