@@ -168,10 +168,11 @@ DEFAULT_MAX_ATTEMPTS = 3
 DEFAULT_EXEC_TIMEOUT_SEC = 900
 DEFAULT_BACKEND = os.environ.get("GEMINI_QUEUE_BACKEND", "auto")
 DEFAULT_AGY_MODEL = os.environ.get("GEMINI_QUEUE_AGY_MODEL", "gemini-4-carbon-low")
-VALID_GEMINI_MODELS = ("neon", "carbon", "hydrogen", "auto")
+VALID_GEMINI_MODELS = ("neon", "carbon", "helium", "hydrogen", "auto")
 GEMINI_MODEL_ALIASES: dict[str, str] = {
     "neon": "neon",
     "carbon": "carbon",
+    "helium": "helium",
     "hydrogen": "hydrogen",
     "auto": "auto",
     "自动": "auto",
@@ -5303,7 +5304,7 @@ def _parse_active_model_from_cua_label(label: str) -> str:
         return ""
     stripped = re.sub(r"(?:[,，\s]+)?(?:choose\s+model|选择模型|選擇模型)\s*$", "", raw, flags=re.IGNORECASE).strip()
     low = stripped.lower()
-    for m in ("neon", "carbon", "hydrogen"):
+    for m in ("neon", "carbon", "helium", "hydrogen"):
         if low == m or low.startswith(m + " ") or low.startswith(m + ",") or low.startswith(m + "，") or low.startswith(m + "("):
             return m
     if low == "auto" or low.startswith("auto ") or stripped.startswith("自动") or stripped.startswith("自動"):
@@ -5318,7 +5319,7 @@ def _ensure_requested_model_cua(
     requested_model: str,
     els: list[dict[str, Any]],
 ) -> tuple[bool, list[dict[str, Any]], str]:
-    """Switch Gemini.app's Choose model picker to requested_model (neon|carbon|hydrogen|auto) via CUA."""
+    """Switch Gemini.app's Choose model picker to requested_model (neon|carbon|helium|hydrogen|auto) via CUA."""
     target = normalize_gemini_model(requested_model)
     if not target:
         return True, els, "no_model_requested"
@@ -5380,7 +5381,7 @@ def _ensure_requested_model_cua(
                 if "choose model" in low_txt or "选择模型" in raw_txt or "選擇模型" in raw_txt or "atomic number" in low_txt:
                     continue
                 if any(term in low_txt or term in raw_txt for term in match_terms) and e.get("element_token"):
-                    other_models = [m for m in ("neon", "carbon", "hydrogen") if m != target and m in low_txt]
+                    other_models = [m for m in ("neon", "carbon", "helium", "hydrogen") if m != target and m in low_txt]
                     if other_models:
                         continue
                     is_already = (
@@ -5413,7 +5414,7 @@ def _ensure_requested_model_cua(
             low_txt = raw_txt.lower()
             if "atomic number" not in low_txt and "原子序数" not in raw_txt:
                 continue
-            if target in low_txt and not any(m != target and m in low_txt for m in ("neon", "carbon", "hydrogen")):
+            if target in low_txt and not any(m != target and m in low_txt for m in ("neon", "carbon", "helium", "hydrogen")):
                 quota_hit = bool(MODEL_QUOTA_HINT_RE.search(raw_txt)) or (e.get("enabled") is False)
                 return e, quota_hit
         return None, False
@@ -11628,7 +11629,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     a.add_argument("--allow-missing-dir", action="store_true")
     a.add_argument("--allow-mgmt-title", action="store_true", help="Allow [管理] <Title> for management orchestrator handoff (skips task tracker).")
-    a.add_argument("--model", default="", help="Target Gemini.app execution model: neon, carbon, hydrogen, or auto (also supports '自动').")
+    a.add_argument("--model", default="", help="Target Gemini.app execution model: neon, carbon, helium, hydrogen, or auto (also supports '自动').")
     a.add_argument("--review-model", default="", help="Enable automated Code Review closed-loop with specified review model (e.g. carbon).")
     a.add_argument("--max-review-rounds", type=int, default=DEFAULT_MAX_REVIEW_ROUNDS, help=f"Max review/rework rounds before marking [阻塞][Review]... (default {DEFAULT_MAX_REVIEW_ROUNDS}).")
     a.add_argument("--keep-review-history", type=int, default=DEFAULT_KEEP_REVIEW_HISTORY, help=f"Keep at most K completed review-chain sessions in sidebar (default {DEFAULT_KEEP_REVIEW_HISTORY}).")
@@ -11698,7 +11699,7 @@ def build_parser() -> argparse.ArgumentParser:
     rl.add_argument("--keep-history", type=int, default=1, help="Keep at most N recent completed conversations in sidebar (default 1; 0 also deletes current after rename).")
     rl.add_argument("--delay-sec", type=float, default=20.0, help="Seconds before rename runs (default 20.0; next dispatch at +4s, old delete at +10s).")
     rl.add_argument("--priority", type=int, default=20, help="Priority for next-wave dispatch job (default 20).")
-    rl.add_argument("--model", default="", help="Optional Gemini.app model for next wave: neon, carbon, hydrogen, or auto.")
+    rl.add_argument("--model", default="", help="Optional Gemini.app model for next wave: neon, carbon, helium, hydrogen, or auto.")
     rl.add_argument("--owner", default="", help="Owner label (default relay:<track>).")
     rl.add_argument("--allow-dirty", action="store_true", default=False, help="Bypass git status --porcelain clean check (tests/emergency only).")
 
@@ -11799,7 +11800,7 @@ def build_parser() -> argparse.ArgumentParser:
     cfg_dm_grp.add_argument(
         "--default-model",
         default=None,
-        help="Set global default Gemini.app execution model (neon, carbon, hydrogen, auto) in <state_dir>/queue-config.json.",
+        help="Set global default Gemini.app execution model (neon, carbon, helium, hydrogen, auto) in <state_dir>/queue-config.json.",
     )
     cfg_dm_grp.add_argument(
         "--clear-default-model",

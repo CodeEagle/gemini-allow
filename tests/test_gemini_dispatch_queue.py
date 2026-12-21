@@ -5478,6 +5478,7 @@ class ConnectedFolderMenu1156Tests(unittest.TestCase):
                 {
                     "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
                     "GEMINI_DISPATCH_QUEUE_LOG": str(log_file),
+                    "GEMINI_CACHE_BASE": str(base / "empty_cache"),
                     "GEMINI_DISPATCH_QUEUE_QUIET": "1",
                     "GEMINI_QUEUE_ALLOW_CUA_FALLBACK": "1",
                 },
@@ -5586,8 +5587,10 @@ class ModelAndReviewChainTests(unittest.TestCase):
         return head.stdout.strip()
 
     def test_model_normalization_config_defaults_and_native_ax_passthrough(self) -> None:
+        self.assertIn("helium", q.VALID_GEMINI_MODELS)
         self.assertEqual(q.normalize_gemini_model("neon"), "neon")
         self.assertEqual(q.normalize_gemini_model("CARBON"), "carbon")
+        self.assertEqual(q.normalize_gemini_model("Helium"), "helium")
         self.assertEqual(q.normalize_gemini_model("Hydrogen"), "hydrogen")
         self.assertEqual(q.normalize_gemini_model("auto"), "auto")
         self.assertEqual(q.normalize_gemini_model("自动"), "auto")

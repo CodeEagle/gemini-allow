@@ -38,7 +38,7 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
       --list-sidebar        List sidebar conversations as JSON and exit (native AX, no cua-driver; add --ensure-window to wake window).
       --ax-rename           Rename a sidebar conversation via native AX (requires --title and --conv-id or --match-title).
       --ax-delete           Delete a terminal sidebar conversation via native AX with 4-layer safety firewall.
-      --ax-dispatch         Dispatch a new Task conversation via native AX (--dir, --title, --prompt-file, [--model neon|carbon|hydrogen|auto], native NSOpenPanel mount).
+      --ax-dispatch         Dispatch a new Task conversation via native AX (--dir, --title, --prompt-file, [--model neon|carbon|helium|hydrogen|auto], native NSOpenPanel mount).
       --probe               Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
       --probe-chat <id>     Switch to sidebar conversation <id>, inspect latest rows and exit.
       --selftest-quota      Run offline self-tests for the quota limit/recovery detector and exit.
@@ -113,6 +113,8 @@ var flagNeedleRaw = "需要注意|Needs attention|失败|Failed"
 var sessionRetrySec = 60
 var switchWaitMs = 800
 var heartbeatTicks = 25
+var daemonPollIntervalMs = 900
+var minCrossChatSwitchGapSec: Double = 4.0
 var dedicatedWorkerWindowEnabled = true
 var ignoreQuotaConfigEnabled = false
 var autoContinueEnabled = true
@@ -188,6 +190,8 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             case "SESSION_RETRY_SEC": if let n = Int(val), n > 0 { sessionRetrySec = n }
             case "SWITCH_WAIT_MS": if let n = Int(val), n >= 0 { switchWaitMs = n }
             case "HEARTBEAT_TICKS": if let n = Int(val), n > 0 { heartbeatTicks = n }
+            case "DAEMON_POLL_INTERVAL_MS": if let n = Int(val) { daemonPollIntervalMs = min(5000, max(250, n)) }
+            case "MIN_CROSS_CHAT_SWITCH_GAP_SEC": if let d = Double(val) { minCrossChatSwitchGapSec = min(60.0, max(0.0, d)) }
             case "DEDICATED_WORKER_WINDOW":
                 switch val.lowercased() {
                     case "1", "true", "yes", "on": dedicatedWorkerWindowEnabled = true
@@ -3621,7 +3625,7 @@ func prepareWindowForModalPopupAX(app: NSRunningApplication, axApp: AXUIElement,
 
 // ---- 窗口查找、后台冷启动与无窗自动建窗（根治 gemini_not_running / no_chat_window） ----
 
-func windowHasNativeGeminiUI(_ window: AXUIElement) -> Bool {
+func windowHasNativeGeminiUI(_ window: AXUIElement, maxNodes: Int = 1200) -> Bool {
     let title = str(window, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
     let ident = str(window, "AXIdentifier")
     let subrole = str(window, "AXSubrole")
@@ -3635,7 +3639,7 @@ func windowHasNativeGeminiUI(_ window: AXUIElement) -> Bool {
     if !isMinimized, let frame = copyFrame(window), (frame.width < 260 || frame.height < 200) {
         return false
     }
-    if axFindFirst(window, maxDepth: 12, maxNodes: 400, skipLargeMessageScroll: true, pred: { el, role, elId in
+    if axFindFirst(window, maxDepth: 12, maxNodes: min(400, maxNodes), skipLargeMessageScroll: true, pred: { el, role, elId in
         if elId == settingsSearchFieldId { return true }
         if role == "AXTextField" || role == "AXTextArea" {
             let desc = str(el, "AXDescription")
@@ -3646,7 +3650,7 @@ func windowHasNativeGeminiUI(_ window: AXUIElement) -> Bool {
     }) != nil {
         return false
     }
-    if axFindFirst(window, maxDepth: 16, maxNodes: 1600, skipLargeMessageScroll: true, pred: { el, role, elId in
+    if axFindFirst(window, maxDepth: 16, maxNodes: min(maxNodes, 1200), skipLargeMessageScroll: true, pred: { el, role, elId in
         if elId.hasPrefix("sidebar.conversation.") || elId == "chat-input-mode-assign" || elId == composerInputId || elId == sendButtonId || elId == stopButtonId {
             return true
         }
@@ -3827,12 +3831,70 @@ func collectNonMenuBarPopupMenusAX(
     return out
 }
 
-func cancelAllMenus(in roots: [AXUIElement]) {
+func isFastAuxiliaryPopupWindowAX(_ node: AXUIElement, mainWindow: AXUIElement?) -> Bool {
+    if let mw = mainWindow, CFEqual(node, mw) {
+        return false
+    }
+    let ident = str(node, "AXIdentifier")
+    let wt = str(node, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+    let subrole = str(node, "AXSubrole")
+    if ident == "open-panel"
+        || isSettingsWindowTitle(wt)
+        || wt == "Open"
+        || wt == "打开"
+        || wt == "Choose"
+        || wt == "选择"
+        || wt == "Gemini"
+        || wt.hasPrefix("Gemini -")
+        || wt.hasPrefix("Gemini –")
+        || wt.hasPrefix("Gemini —") {
+        return false
+    }
+    if subrole == "AXPopover"
+        || subrole == "AXFloatingWindow"
+        || subrole == "AXSystemFloatingWindow"
+        || subrole == "AXUnknown"
+        || (wt.isEmpty && !subrole.isEmpty && subrole != "AXStandardWindow") {
+        return true
+    }
+    if wt.isEmpty, let frame = copyFrame(node),
+       frame.width > 20 && frame.width <= 680 && frame.height > 20 && frame.height <= 760 {
+        return true
+    }
+    return !windowHasNativeGeminiUI(node, maxNodes: 250)
+}
+
+func cancelAllMenus(in roots: [AXUIElement], targetPID: pid_t? = nil) {
+    let mainWin = roots.first(where: { str($0, "AXRole") == "AXWindow" })
+    var sawAuxWindow = false
     for root in roots {
-        let menus = collectNonMenuBarPopupMenusAX(in: root, maxDepth: 18, maxNodes: 4000, includePopovers: true)
+        if str(root, "AXRole") == "AXApplication" {
+            if let appChildren = attr(root, "AXChildren") as? [AXUIElement] {
+                for c in appChildren {
+                    let (r, ident, err) = copyRoleAndId(c)
+                    if err != .success { continue }
+                    if (r == "AXMenu" || r == "AXPopover") && !ident.hasPrefix("sidebar.conversation.") {
+                        _ = AXUIElementPerformAction(c, "AXCancel" as CFString)
+                    } else if r == "AXWindow" && isFastAuxiliaryPopupWindowAX(c, mainWindow: mainWin) {
+                        sawAuxWindow = true
+                        _ = AXUIElementPerformAction(c, "AXCancel" as CFString)
+                    }
+                }
+            }
+            if let appWins = attr(root, "AXWindows") as? [AXUIElement] {
+                for w in appWins where isFastAuxiliaryPopupWindowAX(w, mainWindow: mainWin) {
+                    sawAuxWindow = true
+                    _ = AXUIElementPerformAction(w, "AXCancel" as CFString)
+                }
+            }
+        }
+        let menus = collectNonMenuBarPopupMenusAX(in: root, maxDepth: 12, maxNodes: 400, includePopovers: true)
         for m in menus {
             _ = AXUIElementPerformAction(m, "AXCancel" as CFString)
         }
+    }
+    if sawAuxWindow, let pid = targetPID {
+        postKeyComboCGEvent(keyCode: 53, flags: [], targetPID: pid, useHID: false)
     }
 }
 
@@ -3840,27 +3902,14 @@ func collectPopupContainersAX(
     axApp: AXUIElement,
     window: AXUIElement,
     triggerBtn: AXUIElement? = nil,
-    maxWindowNodes: Int = 4000,
-    maxAppNodes: Int = 4000
+    maxWindowNodes: Int = 900,
+    maxAppNodes: Int = 900
 ) -> [AXUIElement] {
     var containers: [AXUIElement] = []
     func appendUnique(_ el: AXUIElement) {
         if !containers.contains(where: { CFEqual($0, el) }) {
             containers.append(el)
         }
-    }
-    func isAuxiliaryPopupWindowAX(_ node: AXUIElement) -> Bool {
-        if CFEqual(node, window) || windowHasNativeGeminiUI(node) {
-            return false
-        }
-        let ident = str(node, "AXIdentifier")
-        let wt = str(node, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
-        return ident != "open-panel"
-            && !isSettingsWindowTitle(wt)
-            && wt != "Open"
-            && wt != "打开"
-            && wt != "Choose"
-            && wt != "选择"
     }
 
     // Priority 0: 检查触发按钮自身的 AXShownMenuUIElement / AXMenu / 子弹出树
@@ -3870,7 +3919,7 @@ func collectPopupContainersAX(
                 appendUnique(mObj as! AXUIElement)
             }
         }
-        for pop in collectNonMenuBarPopupMenusAX(in: tb, maxDepth: 8, maxNodes: 600, includePopovers: true) {
+        for pop in collectNonMenuBarPopupMenusAX(in: tb, maxDepth: 5, maxNodes: 120, includePopovers: true) {
             appendUnique(pop)
         }
     }
@@ -3882,7 +3931,7 @@ func collectPopupContainersAX(
             if err != .success { continue }
             if (r == "AXMenu" || r == "AXPopover") && !ident.hasPrefix("sidebar.conversation.") {
                 appendUnique(c)
-            } else if r == "AXWindow" && isAuxiliaryPopupWindowAX(c) {
+            } else if r == "AXWindow" && isFastAuxiliaryPopupWindowAX(c, mainWindow: window) {
                 appendUnique(c)
             }
         }
@@ -3904,7 +3953,7 @@ func collectPopupContainersAX(
             }
             if (r == "AXMenu" || r == "AXPopover") && !ident.hasPrefix("sidebar.conversation.") {
                 candidatePopup = node
-            } else if r == "AXWindow" && isAuxiliaryPopupWindowAX(node) {
+            } else if r == "AXWindow" && isFastAuxiliaryPopupWindowAX(node, mainWindow: window) {
                 if candidatePopup == nil { candidatePopup = node }
             }
             cur = axParentElement(node)
@@ -3914,19 +3963,24 @@ func collectPopupContainersAX(
         }
     }
 
-    // Priority 3: 深度扫描 window 与 axApp 下的 AXMenu / AXPopover（跳过真实聊天记录大滚动区与顶栏菜单）
-    for pop in collectNonMenuBarPopupMenusAX(in: window, maxDepth: 18, maxNodes: maxWindowNodes, includePopovers: true) {
-        appendUnique(pop)
-    }
-    for pop in collectNonMenuBarPopupMenusAX(in: axApp, maxDepth: 16, maxNodes: maxAppNodes, includePopovers: true) {
-        appendUnique(pop)
-    }
-
-    // Priority 4: 扫描 axApp.AXWindows 中的弹出窗口（兼容 layer == 101 无边框弹出菜单窗口）
+    // Priority 4 (fast): 扫描 axApp.AXWindows 中的弹出窗口（兼容 layer == 101 无边框弹出菜单窗口与 NSPopover）
     if let appWins = attr(axApp, "AXWindows") as? [AXUIElement] {
-        for w in appWins where isAuxiliaryPopupWindowAX(w) {
+        for w in appWins where isFastAuxiliaryPopupWindowAX(w, mainWindow: window) {
             appendUnique(w)
         }
+    }
+
+    // 快速命中即短路，避免对 window/axApp 反复执行重遍历
+    if !containers.isEmpty {
+        return containers
+    }
+
+    // Priority 3 (fallback): 深度扫描 window 与 axApp 下的 AXMenu / AXPopover（跳过真实聊天记录大滚动区与顶栏菜单）
+    for pop in collectNonMenuBarPopupMenusAX(in: window, maxDepth: 14, maxNodes: maxWindowNodes, includePopovers: true) {
+        appendUnique(pop)
+    }
+    for pop in collectNonMenuBarPopupMenusAX(in: axApp, maxDepth: 14, maxNodes: maxAppNodes, includePopovers: true) {
+        appendUnique(pop)
     }
     return containers
 }
@@ -4058,7 +4112,7 @@ func ensureGeminiChatWindowAX(
 
 // ---- 侧边栏读取、SQLite ID 双向消歧与精细滚动 ----
 
-func ensureSidebarVisibleAX(in window: AXUIElement) -> Bool {
+func ensureSidebarVisibleAX(in window: AXUIElement, axApp: AXUIElement? = nil) -> Bool {
     if axFindFirst(window, maxDepth: 14, maxNodes: 800, skipLargeMessageScroll: true, pred: { _, role, ident in
         role == "AXOutline" || ident.hasPrefix("sidebar.conversation.")
     }) != nil {
@@ -4076,13 +4130,58 @@ func ensureSidebarVisibleAX(in window: AXUIElement) -> Bool {
             || lbl == "Show Sidebar"
     }) {
         _ = AXUIElementPerformAction(toggleBtn, "AXPress" as CFString)
-        return axWaitUntil(timeoutSec: 1.5, intervalMs: 60) {
+        if axWaitUntil(timeoutSec: 1.5, intervalMs: 60, {
             axFindFirst(window, maxDepth: 14, maxNodes: 800, skipLargeMessageScroll: true, pred: { _, role, ident in
                 role == "AXOutline" || ident.hasPrefix("sidebar.conversation.")
             }) != nil
+        }) {
+            return true
+        }
+    }
+    if let appAX = axApp,
+       let mbObj = attr(appAX, "AXMenuBar"),
+       CFGetTypeID(mbObj) == AXUIElementGetTypeID() {
+        let mb = mbObj as! AXUIElement
+        let showTitles: Set<String> = ["Show Sidebar", "显示边栏", "顯示側邊欄"]
+        if let showItem = axFindFirst(mb, maxDepth: 6, maxNodes: 400, pred: { el, role, _ in
+            guard role == "AXMenuItem" && isElementEnabled(el) else { return false }
+            let (t, d) = copyTitleAndDesc(el)
+            let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+            return showTitles.contains(lbl)
+        }) {
+            _ = AXUIElementPerformAction(showItem, "AXPress" as CFString)
+            return axWaitUntil(timeoutSec: 1.2, intervalMs: 60) {
+                axFindFirst(window, maxDepth: 14, maxNodes: 800, skipLargeMessageScroll: true, pred: { _, role, ident in
+                    role == "AXOutline" || ident.hasPrefix("sidebar.conversation.")
+                }) != nil
+            }
         }
     }
     return false
+}
+
+func candidateSidebarWindowsAX(in axApp: AXUIElement, preferred: AXUIElement) -> [AXUIElement] {
+    var out: [AXUIElement] = [preferred]
+    for cw in listChatWindowsAX(in: axApp) {
+        if !out.contains(where: { CFEqual($0, cw) }) {
+            out.append(cw)
+        }
+    }
+    return out
+}
+
+func pickWindowWithVisibleSidebarAX(in axApp: AXUIElement, preferred: AXUIElement) -> AXUIElement {
+    _ = ensureSidebarVisibleAX(in: preferred, axApp: axApp)
+    if !listSidebarRowsAX(in: preferred, visibleOnly: true).isEmpty {
+        return preferred
+    }
+    for cand in candidateSidebarWindowsAX(in: axApp, preferred: preferred) where !CFEqual(cand, preferred) {
+        _ = ensureSidebarVisibleAX(in: cand, axApp: nil)
+        if !listSidebarRowsAX(in: cand, visibleOnly: true).isEmpty {
+            return cand
+        }
+    }
+    return preferred
 }
 
 func findSidebarRootContainerAX(in window: AXUIElement) -> AXUIElement {
@@ -4577,20 +4676,33 @@ func nativeRenameConversationAX(
     guard !cleanNew.isEmpty else {
         return ["ok": false, "status": "failed", "code": "invalid_title", "error": "empty new title"]
     }
-    dismissStaleDialogsAX(axApp: axApp, geminiPID: app.processIdentifier, window: window)
+    var activeWin = window
+    dismissStaleDialogsAX(axApp: axApp, geminiPID: app.processIdentifier, window: activeWin)
 
     var snapshot: DesktopSnapshotAX? = nil
     var didElevateFocus = false
     defer {
         if didElevateFocus, let snap = snapshot {
-            restoreDesktopSnapshotAX(snap, app: app, axApp: axApp, window: window)
+            restoreDesktopSnapshotAX(snap, app: app, axApp: axApp, window: activeWin)
         }
     }
 
-    let found = findSidebarRowWithScrollAX(window: window, convId: convId, matchTitle: matchTitle)
+    var found: (row: NativeSidebarRow?, scrolled: Bool, scrollBefore: Double?) = (nil, false, nil)
+    for candWin in candidateSidebarWindowsAX(in: axApp, preferred: window) {
+        _ = ensureSidebarVisibleAX(in: candWin, axApp: CFEqual(candWin, window) ? axApp : nil)
+        let probe = findSidebarRowWithScrollAX(window: candWin, convId: convId, matchTitle: matchTitle)
+        if probe.row != nil {
+            activeWin = candWin
+            found = probe
+            break
+        }
+        if probe.scrolled, let sb = probe.scrollBefore {
+            _ = setSidebarScrollPos(in: candWin, value: sb)
+        }
+    }
     defer {
         if found.scrolled, let sb = found.scrollBefore {
-            _ = setSidebarScrollPos(in: window, value: sb)
+            _ = setSidebarScrollPos(in: activeWin, value: sb)
         }
     }
     guard let row = found.row else {
@@ -4625,7 +4737,7 @@ func nativeRenameConversationAX(
     guard triggerContextMenuItemAX(
         app: app,
         axApp: axApp,
-        window: window,
+        window: activeWin,
         rowBtn: row.el,
         targetSidebarId: row.id,
         needles: ["重命名", "Rename"],
@@ -4638,9 +4750,9 @@ func nativeRenameConversationAX(
     // 对齐 geminidock：同时兼容 AXSheet/AXDialog/AXPopover 弹窗输入框与侧栏行内 AXTextField
     var renameContainer: AXUIElement? = nil
     var renameField: AXUIElement? = nil
-    let sidebarRoot = findSidebarRootContainerAX(in: window)
+    let sidebarRoot = findSidebarRootContainerAX(in: activeWin)
     _ = axWaitUntil(timeoutSec: 2.5, intervalMs: 40) {
-        if let sheet = axFindFirst(window, maxDepth: 8, maxNodes: 400, skipLargeMessageScroll: true, pred: { _, role, _ in
+        if let sheet = axFindFirst(activeWin, maxDepth: 8, maxNodes: 400, skipLargeMessageScroll: true, pred: { _, role, _ in
             role == "AXSheet" || role == "AXDialog" || role == "AXPopover"
         }), let tf = axFindFirst(sheet, maxDepth: 8, maxNodes: 200, pred: { _, role, ident in
             (role == "AXTextField" || role == "AXTextArea") && ident != settingsSearchFieldId
@@ -4701,7 +4813,7 @@ func nativeRenameConversationAX(
 
     var verifiedTitle = ""
     let ok = axWaitUntil(timeoutSec: 2.5, intervalMs: 100) {
-        let rowsNow = listSidebarRowsAX(in: window)
+        let rowsNow = listSidebarRowsAX(in: activeWin)
         if let updated = rowsNow.first(where: { $0.id == row.id }) ?? matchSidebarRow(rowsNow, convId: row.convId, matchTitle: nil) {
             verifiedTitle = updated.cleanLabel
             if updated.cleanLabel == cleanNew || updated.rawLabel.contains(cleanNew) { return true }
@@ -4732,20 +4844,33 @@ func nativeDeleteConversationAX(
     allowUntagged: Bool,
     allowRetireMgmt: Bool
 ) -> [String: Any] {
-    dismissStaleDialogsAX(axApp: axApp, geminiPID: app.processIdentifier, window: window)
+    var activeWin = window
+    dismissStaleDialogsAX(axApp: axApp, geminiPID: app.processIdentifier, window: activeWin)
 
     var snapshot: DesktopSnapshotAX? = nil
     var didElevateFocus = false
     defer {
         if didElevateFocus, let snap = snapshot {
-            restoreDesktopSnapshotAX(snap, app: app, axApp: axApp, window: window)
+            restoreDesktopSnapshotAX(snap, app: app, axApp: axApp, window: activeWin)
         }
     }
 
-    let found = findSidebarRowWithScrollAX(window: window, convId: convId, matchTitle: matchTitle)
+    var found: (row: NativeSidebarRow?, scrolled: Bool, scrollBefore: Double?) = (nil, false, nil)
+    for candWin in candidateSidebarWindowsAX(in: axApp, preferred: window) {
+        _ = ensureSidebarVisibleAX(in: candWin, axApp: CFEqual(candWin, window) ? axApp : nil)
+        let probe = findSidebarRowWithScrollAX(window: candWin, convId: convId, matchTitle: matchTitle)
+        if probe.row != nil {
+            activeWin = candWin
+            found = probe
+            break
+        }
+        if probe.scrolled, let sb = probe.scrollBefore {
+            _ = setSidebarScrollPos(in: candWin, value: sb)
+        }
+    }
     defer {
         if found.scrolled, let sb = found.scrollBefore {
-            _ = setSidebarScrollPos(in: window, value: sb)
+            _ = setSidebarScrollPos(in: activeWin, value: sb)
         }
     }
     guard let row = found.row else {
@@ -4784,7 +4909,7 @@ func nativeDeleteConversationAX(
     guard triggerContextMenuItemAX(
         app: app,
         axApp: axApp,
-        window: window,
+        window: activeWin,
         rowBtn: row.el,
         targetSidebarId: row.id,
         needles: ["删除", "Delete", "Remove"],
@@ -4793,12 +4918,12 @@ func nativeDeleteConversationAX(
     ) else {
         return ["ok": false, "status": "failed", "code": "menu_not_found", "error": "context menu Delete/删除 not found"]
     }
-    if let sheet = waitForSheetAX(in: window, timeoutSec: 2.5),
+    if let sheet = waitForSheetAX(in: activeWin, timeoutSec: 2.5),
        let confirmBtn = findSheetConfirmButton(sheet, preferredLabels: ["删除", "Delete", "永久删除", "确认", "Confirm", "确定", "OK"]) {
         _ = AXUIElementPerformAction(confirmBtn, "AXPress" as CFString)
     }
     let gone = axWaitUntil(timeoutSec: 2.8, intervalMs: 100) {
-        let rowsNow = listSidebarRowsAX(in: window)
+        let rowsNow = listSidebarRowsAX(in: activeWin)
         return !rowsNow.contains(where: { $0.id == row.id })
     }
     if !gone {
@@ -5238,7 +5363,7 @@ func classifyComposerFolderButtonsAX(
 }
 
 private func collectWindowToolbarButtonsAX(in window: AXUIElement) -> [(el: AXUIElement, info: ComposerToolbarButtonInfoAX)] {
-    let rawBtns = axFindAllMatching(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { _, role, ident in
+    let rawBtns = axFindAllMatching(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { _, role, ident in
         (role == "AXButton" || role == "AXPopUpButton" || role == "AXMenuButton") && !ident.hasPrefix("sidebar.")
     })
     return rawBtns.map { el in
@@ -5274,7 +5399,7 @@ func findFoldersButtonAX(in window: AXUIElement) -> AXUIElement? {
 }
 
 func hasAllFilesAndFoldersChipAX(in window: AXUIElement) -> Bool {
-    return axFindFirst(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
+    return axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
         guard !ident.hasPrefix("sidebar."), role != "AXOutline" else { return false }
         guard role == "AXButton" || role == "AXStaticText" || role == "AXGroup" else { return false }
         if role == "AXStaticText" {
@@ -6306,7 +6431,7 @@ func attachSingleFolderAX(
     let preChip = findFolderChipCountAX(in: window, expectedBasename: folderBase)
     if !preChip.hasFoldersZero && preChip.matchesExpected && !folderBase.isEmpty {
         // 仅当芯片明确命中该目录名（而非折叠的 '2 folders'）时免开菜单短路
-        let explicitNamedChip = axFindFirst(window, maxDepth: 16, maxNodes: 4000, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
+        let explicitNamedChip = axFindFirst(window, maxDepth: 16, maxNodes: 1200, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, ident in
             guard !ident.hasPrefix("sidebar.") else { return false }
             if role == "AXButton" {
                 let (t, d) = copyTitleAndDesc(el)
@@ -6890,6 +7015,7 @@ func attachSingleFolderAX(
 enum GeminiModelKindAX: String, CaseIterable {
     case neon = "neon"
     case carbon = "carbon"
+    case helium = "helium"
     case hydrogen = "hydrogen"
     case auto = "auto"
 
@@ -6897,6 +7023,7 @@ enum GeminiModelKindAX: String, CaseIterable {
         switch self {
         case .neon: return "Neon"
         case .carbon: return "Carbon"
+        case .helium: return "Helium"
         case .hydrogen: return "Hydrogen"
         case .auto: return "Auto"
         }
@@ -6915,6 +7042,8 @@ func parseRequestedGeminiModelAX(_ raw: String?) -> GeminiModelKindAX? {
         return .neon
     case "carbon":
         return .carbon
+    case "helium":
+        return .helium
     case "hydrogen":
         return .hydrogen
     case "auto", "自动", "自動", "auto mode", "自动模式", "自動模式":
@@ -6957,7 +7086,7 @@ func extractLeadingGeminiModelTokenAX(_ raw: String) -> GeminiModelKindAX? {
         .trimmingCharacters(in: .whitespacesAndNewlines)
     if cleaned.isEmpty { return nil }
     let lower = cleaned.lowercased()
-    for candidate in [GeminiModelKindAX.neon, .carbon, .hydrogen] {
+    for candidate in [GeminiModelKindAX.neon, .carbon, .helium, .hydrogen] {
         let key = candidate.rawValue
         if lower.hasPrefix(key) {
             let tail = lower.dropFirst(key.count)
@@ -7046,7 +7175,7 @@ private func isDecorativeElementBadgeTokenAX(_ token: String) -> Bool {
     let t = token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     if t.isEmpty { return true }
     if Int(t) != nil && t.count <= 3 { return true }
-    return t == "h" || t == "c" || t == "ne" || t == "✓" || t == "✔"
+    return t == "h" || t == "he" || t == "c" || t == "ne" || t == "✓" || t == "✔"
 }
 
 private func parsePeriodicTableTileModelAX(_ text: String) -> GeminiModelKindAX? {
@@ -7086,8 +7215,8 @@ private func parsePeriodicTableActionButtonAX(_ text: String) -> (model: GeminiM
         return (.auto, true)
     }
 
-    let quoteChars = CharacterSet(charactersIn: "\"\u{201C}\u{201D}'\u{2018}\u{2019} ")
-    for prefix in ["switch to ", "use "] {
+    let quoteChars = CharacterSet(charactersIn: "\"\u{201C}\u{201D}'\u{2018}\u{2019} •·-:")
+    for prefix in ["switch to ", "use ", "try the latest • ", "try the latest, ", "try the latest - ", "try the latest "] {
         if lower.hasPrefix(prefix) {
             let rest = String(t.dropFirst(prefix.count)).trimmingCharacters(in: quoteChars)
             if let m = parseRequestedGeminiModelAX(rest) {
@@ -7101,7 +7230,7 @@ private func parsePeriodicTableActionButtonAX(_ text: String) -> (model: GeminiM
             return (m, true)
         }
     }
-    for zhPrefix in ["切换到", "切換到", "使用"] {
+    for zhPrefix in ["切换到", "切換到", "使用", "试用最新", "试着用最新", "体验最新"] {
         if t.hasPrefix(zhPrefix) {
             let rest = String(t.dropFirst(zhPrefix.count)).trimmingCharacters(in: quoteChars)
             if let m = parseRequestedGeminiModelAX(rest) {
@@ -7248,7 +7377,7 @@ func findModelSelectorButtonAX(in window: AXUIElement) -> (button: AXUIElement, 
     guard let btn = axFindFirst(
         window,
         maxDepth: 18,
-        maxNodes: 4000,
+        maxNodes: 1200,
         skipLargeMessageScroll: true,
         skipSidebarOutline: true,
         pred: { el, role, ident in
@@ -7320,8 +7449,8 @@ func selectModelNativeAX(
             axApp: axApp,
             window: window,
             triggerBtn: activeModelTriggerBtn,
-            maxWindowNodes: 4000,
-            maxAppNodes: 4000
+            maxWindowNodes: 900,
+            maxAppNodes: 900
         )
     }
 
@@ -7451,6 +7580,20 @@ func selectModelNativeAX(
         return (containers, scan)
     }
 
+    func postCenterClickCGEventAX(_ el: AXUIElement, targetPID: pid_t) -> Bool {
+        if let frame = copyFrame(el), frame.width > 2, frame.height > 2 {
+            let pt = CGPoint(x: frame.midX, y: frame.midY)
+            if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+               let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                down.postToPid(targetPID)
+                usleep(35_000)
+                up.postToPid(targetPID)
+                return true
+            }
+        }
+        return false
+    }
+
     func pressElementOrCenterAX(_ el: AXUIElement) -> Bool {
         if AXUIElementPerformAction(el, "AXPress" as CFString) == .success {
             return true
@@ -7458,17 +7601,7 @@ func selectModelNativeAX(
         if AXUIElementPerformAction(el, "AXPick" as CFString) == .success {
             return true
         }
-        if let frame = copyFrame(el), frame.width > 2, frame.height > 2 {
-            let pt = CGPoint(x: frame.midX, y: frame.midY)
-            if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-               let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
-                down.postToPid(app.processIdentifier)
-                usleep(35_000)
-                up.postToPid(app.processIdentifier)
-                return true
-            }
-        }
-        return false
+        return postCenterClickCGEventAX(el, targetPID: app.processIdentifier)
     }
 
     // b) 点击模型选择按钮打开弹出面板（优先纯后台 AXPress，冷态未弹出再复用快照短暂唤醒并在派发提交前还原焦点）
@@ -7481,10 +7614,10 @@ func selectModelNativeAX(
     var openedScan: ModelPopupScanAX? = nil
     for mode in openModes {
         if let cur = findModelSelectorButtonAX(in: window), cur.activeModel == requestedModel {
-            cancelAllMenus(in: [window, axApp])
+            cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
             return (true, "ok", requestedModel.rawValue, nil)
         }
-        cancelAllMenus(in: [window, axApp])
+        cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
         usleep(60_000)
 
         if mode.useWake {
@@ -7505,7 +7638,7 @@ func selectModelNativeAX(
         _ = pressElementOrCenterAX(btnInfo.button)
 
         var latestScan = ModelPopupScanAX()
-        let appeared = axWaitUntil(timeoutSec: 1.5, intervalMs: 70) {
+        func checkModelPopupAppeared() -> Bool {
             let res = scanModelPopupContainers(for: requestedModel)
             latestScan = res.scan
             return !res.containers.isEmpty && (
@@ -7516,6 +7649,15 @@ func selectModelNativeAX(
                 || latestScan.listViewSwitchEl != nil
             )
         }
+        var appeared = axWaitUntil(timeoutSec: mode.activateApp ? 1.0 : 2.2, intervalMs: 60) {
+            checkModelPopupAppeared()
+        }
+        if !appeared && mode.activateApp {
+            _ = postCenterClickCGEventAX(btnInfo.button, targetPID: app.processIdentifier)
+            appeared = axWaitUntil(timeoutSec: 1.2, intervalMs: 60) {
+                checkModelPopupAppeared()
+            }
+        }
         if appeared {
             openedScan = latestScan
             break
@@ -7523,7 +7665,7 @@ func selectModelNativeAX(
     }
 
     guard var activeScan = openedScan else {
-        cancelAllMenus(in: [window, axApp])
+        cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
         if let cur = findModelSelectorButtonAX(in: window), cur.activeModel == requestedModel {
             return (true, "ok", requestedModel.rawValue, nil)
         }
@@ -7548,7 +7690,7 @@ func selectModelNativeAX(
     }
 
     if activeScan.alreadyActiveHit != nil {
-        cancelAllMenus(in: [window, axApp])
+        cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
         return (true, "ok", requestedModel.rawValue, nil)
     }
 
@@ -7579,33 +7721,56 @@ func selectModelNativeAX(
             return (false, false, "toolbar model selector did not switch to '\(targetModel.rawValue)' after pressing '\(directHit.label)'")
         }
 
-        // 周期表圆牌路径：先点圆牌 '%1$@, atomic number %2$d, Gemini model'，再确认工具栏已切换或跟进点击 'Switch to %@' / 'Use %@'
+        // 周期表圆牌路径：先点圆牌 '%1$@, atomic number %2$d, Gemini model'，轮询等待切换或详情页出现 'Switch to %@' / 'Try the latest • %@' / 'Use %@'
         if let tileHit = scan.periodicTileHit {
             if tileHit.classification.isQuotaLimited && !ignoreQuota {
                 return (false, true, "model \(targetModel.rawValue) usage limit reached")
             }
             _ = pressElementOrCenterAX(tileHit.pressEl)
-            usleep(180_000)
-            if findModelSelectorButtonAX(in: window)?.activeModel == targetModel {
-                return (true, false, nil)
-            }
-            let detailScan = scanModelPopupContainers(for: targetModel).scan
-            if detailScan.alreadyActiveHit != nil {
-                return (true, false, nil)
-            }
-            if let actHit = detailScan.switchActionHit ?? detailScan.listRowHit {
-                if actHit.classification.isQuotaLimited && !ignoreQuota {
-                    return (false, true, "model \(targetModel.rawValue) usage limit reached")
+            var switchedNow = false
+            var detailScan: ModelPopupScanAX? = nil
+            var containerCount = 0
+            func pollTileTransition() -> Bool {
+                if findModelSelectorButtonAX(in: window)?.activeModel == targetModel {
+                    switchedNow = true
+                    return true
                 }
-                _ = pressElementOrCenterAX(actHit.pressEl)
+                let res = scanModelPopupContainers(for: targetModel)
+                containerCount = res.containers.count
+                let dScan = res.scan
+                if dScan.alreadyActiveHit != nil || dScan.switchActionHit != nil || dScan.listRowHit != nil {
+                    detailScan = dScan
+                    return true
+                }
+                return false
             }
-            let switched = axWaitUntil(timeoutSec: 2.0, intervalMs: 60) {
-                findModelSelectorButtonAX(in: window)?.activeModel == targetModel
+            _ = axWaitUntil(timeoutSec: 1.8, intervalMs: 70) { pollTileTransition() }
+            if !switchedNow && detailScan == nil {
+                _ = postCenterClickCGEventAX(tileHit.pressEl, targetPID: app.processIdentifier)
+                _ = axWaitUntil(timeoutSec: 1.2, intervalMs: 70) { pollTileTransition() }
             }
-            if switched {
+            if switchedNow {
                 return (true, false, nil)
             }
-            return (false, false, "toolbar model selector did not switch to '\(targetModel.rawValue)' from Periodic Table tile")
+            if let ds = detailScan {
+                if ds.alreadyActiveHit != nil {
+                    return (true, false, nil)
+                }
+                if let actHit = ds.switchActionHit ?? ds.listRowHit {
+                    if actHit.classification.isQuotaLimited && !ignoreQuota {
+                        return (false, true, "model \(targetModel.rawValue) usage limit reached")
+                    }
+                    _ = pressElementOrCenterAX(actHit.pressEl)
+                    let switched = axWaitUntil(timeoutSec: 2.2, intervalMs: 60) {
+                        findModelSelectorButtonAX(in: window)?.activeModel == targetModel
+                    }
+                    if switched {
+                        return (true, false, nil)
+                    }
+                    return (false, false, "toolbar model selector did not switch to '\(targetModel.rawValue)' after clicking '\(actHit.label)' from Periodic Table tile")
+                }
+            }
+            return (false, false, "toolbar model selector did not switch to '\(targetModel.rawValue)' from Periodic Table tile (containers=\(containerCount), detail=\(detailScan != nil ? "1" : "0"))")
         }
 
         return (false, false, "model '\(targetModel.rawValue)' option not found in model selector popover")
@@ -7613,11 +7778,11 @@ func selectModelNativeAX(
 
     let primaryOutcome = attemptSelectTarget(requestedModel, scan: activeScan)
     if primaryOutcome.quotaExhausted {
-        cancelAllMenus(in: [window, axApp])
+        cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
         return (false, "quota_exhausted", requestedModel.rawValue, "model \(requestedModel.rawValue) usage limit reached")
     }
     if primaryOutcome.ok {
-        cancelAllMenus(in: [window, axApp])
+        cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
         return (true, "ok", requestedModel.rawValue, nil)
     }
 
@@ -7626,12 +7791,12 @@ func selectModelNativeAX(
         let hydScan = scanModelPopupContainers(for: .hydrogen).scan
         let hydOutcome = attemptSelectTarget(.hydrogen, scan: hydScan)
         if hydOutcome.ok {
-            cancelAllMenus(in: [window, axApp])
+            cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
             return (true, "ok", GeminiModelKindAX.hydrogen.rawValue, nil)
         }
     }
 
-    cancelAllMenus(in: [window, axApp])
+    cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
     if let cur = findModelSelectorButtonAX(in: window), cur.activeModel == requestedModel {
         return (true, "ok", requestedModel.rawValue, nil)
     }
@@ -8847,6 +9012,27 @@ func waitForRunningDispatchQueue(maxWaitSec: Double = 8.0) {
     }
 }
 
+func computeAdaptiveDaemonSleepSec(
+    baseIntervalSec: Double,
+    lastScanSec: Double,
+    hasActiveBurst: Bool,
+    hadAction: Bool,
+    windowCount: Int
+) -> Double {
+    let base = max(0.25, baseIntervalSec)
+    if hadAction || hasActiveBurst {
+        return max(0.45, min(base, 0.55))
+    }
+    let slowPenalty = lastScanSec > 0.15 ? min(1.2, (lastScanSec - 0.15) * 3.0) : 0.0
+    let multiWinPenalty = windowCount > 1 ? 0.25 : 0.0
+    return min(2.2, base + slowPenalty + multiWinPenalty)
+}
+
+func canPerformCrossChatSwitch(now: Date, lastSwitchAt: Date, minGapSec: Double) -> Bool {
+    if minGapSec <= 0 { return true }
+    return now.timeIntervalSince(lastSwitchAt) >= minGapSec
+}
+
 final class AppHealthMonitor {
     private let enabled: Bool
     private let slowMedianSec: Double
@@ -9854,6 +10040,21 @@ func runHealthAndMountSelfTest() -> Bool {
         "H64 Gemini 1.159.4 重命名确认按钮匹配与禁用/取消排除"
     )
 
+    let sleepBurst = computeAdaptiveDaemonSleepSec(baseIntervalSec: 0.9, lastScanSec: 0.25, hasActiveBurst: true, hadAction: false, windowCount: 2)
+    let sleepAction = computeAdaptiveDaemonSleepSec(baseIntervalSec: 0.9, lastScanSec: 0.05, hasActiveBurst: false, hadAction: true, windowCount: 1)
+    let sleepIdleFast = computeAdaptiveDaemonSleepSec(baseIntervalSec: 0.9, lastScanSec: 0.05, hasActiveBurst: false, hadAction: false, windowCount: 1)
+    let sleepIdleSlowMulti = computeAdaptiveDaemonSleepSec(baseIntervalSec: 0.9, lastScanSec: 0.28, hasActiveBurst: false, hadAction: false, windowCount: 2)
+    check(sleepBurst >= 0.45 && sleepBurst <= 0.56 && sleepAction >= 0.45 && sleepAction <= 0.56, "H65 自适应休眠在 Allow 动作/突发期保持快速响应")
+    check(abs(sleepIdleFast - 0.9) < 0.001 && sleepIdleSlowMulti > 1.2 && sleepIdleSlowMulti <= 2.2, "H66 自适应休眠在空闲慢扫描与多窗场景自动降频节流")
+
+    let tSwitch0 = Date(timeIntervalSince1970: 2_000_000)
+    check(
+        !canPerformCrossChatSwitch(now: tSwitch0.addingTimeInterval(2.5), lastSwitchAt: tSwitch0, minGapSec: 4.0)
+            && canPerformCrossChatSwitch(now: tSwitch0.addingTimeInterval(4.0), lastSwitchAt: tSwitch0, minGapSec: 4.0)
+            && canPerformCrossChatSwitch(now: tSwitch0.addingTimeInterval(0.1), lastSwitchAt: tSwitch0, minGapSec: 0.0),
+        "H67 跨会话切换节流门控 (minCrossChatSwitchGapSec) 精准生效"
+    )
+
     if failures.isEmpty {
         print("selftest-health: \(checks) checks PASSED")
         return true
@@ -9878,7 +10079,7 @@ func runModelSelectorSelfTest() -> Bool {
     // M1..M5: CLI --model request parsing (case-insensitive + Chinese aliases)
     check(parseRequestedGeminiModelAX("neon") == .neon && parseRequestedGeminiModelAX("NEON") == .neon && parseRequestedGeminiModelAX(" Neon ") == .neon, "M1 Neon 模型参数大小写与空白容错解析")
     check(parseRequestedGeminiModelAX("carbon") == .carbon && parseRequestedGeminiModelAX("Carbon") == .carbon, "M2 Carbon 模型参数解析")
-    check(parseRequestedGeminiModelAX("hydrogen") == .hydrogen && parseRequestedGeminiModelAX("HYDROGEN") == .hydrogen, "M3 Hydrogen 模型参数解析")
+    check(parseRequestedGeminiModelAX("hydrogen") == .hydrogen && parseRequestedGeminiModelAX("HYDROGEN") == .hydrogen && parseRequestedGeminiModelAX("helium") == .helium && parseRequestedGeminiModelAX("Helium") == .helium, "M3 Hydrogen 与 Helium 模型参数解析")
     check(parseRequestedGeminiModelAX("auto") == .auto && parseRequestedGeminiModelAX("自动") == .auto && parseRequestedGeminiModelAX("自動") == .auto && parseRequestedGeminiModelAX("自动模式") == .auto && parseRequestedGeminiModelAX("Auto mode") == .auto, "M4 Auto / 自动 中英文别名解析")
     check(parseRequestedGeminiModelAX("") == nil && parseRequestedGeminiModelAX(nil) == nil && parseRequestedGeminiModelAX("gpt-4") == nil, "M5 非法或空模型参数严格拒绝")
 
@@ -10054,6 +10255,53 @@ func runModelSelectorSelfTest() -> Bool {
         targetModel: .auto
     )
     check(actAutoSwitch.kind == .switchAction && actAutoActive.kind == .alreadyActive && !actAutoActive.isQuotaLimited, "M20 周期表 Auto 模式 '切换到自动模式' / 'Auto mode active' 识别")
+
+    let listHeliumOk = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "",
+        desc: "",
+        enabled: true,
+        childTexts: ["2", "He", "Helium", "Balanced performance"],
+        targetModel: .helium
+    )
+    let tileHeliumEn = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Helium, atomic number 2, Gemini model",
+        desc: "",
+        enabled: true,
+        targetModel: .helium
+    )
+    check(
+        parseActiveModelFromSelectorLabelAX("Helium, Choose model") == .helium
+            && listHeliumOk.kind == .listRow
+            && listHeliumOk.matchedModel == .helium
+            && tileHeliumEn.kind == .periodicTile,
+        "M21 Gemini 1.159.4 Helium 工具栏标签、He 徽章列表行与周期表圆牌识别"
+    )
+
+    let ctaTryBullet = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Try the latest • Carbon",
+        desc: "",
+        enabled: true,
+        targetModel: .carbon
+    )
+    let ctaTryComma = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Try the latest, Neon",
+        desc: "",
+        enabled: true,
+        targetModel: .neon
+    )
+    check(
+        ctaTryBullet.kind == .switchAction && ctaTryBullet.matchedModel == .carbon && !ctaTryBullet.isQuotaLimited
+            && ctaTryComma.kind == .switchAction && ctaTryComma.matchedModel == .neon && !ctaTryComma.isQuotaLimited,
+        "M22 PERIODIC_TABLE_CTA_TRY_LATEST ('Try the latest • Carbon' / 'Try the latest, Neon') 动作按钮识别"
+    )
 
     if failures.isEmpty {
         print("selftest-model: \(checks) checks PASSED")
@@ -10618,7 +10866,7 @@ if listSidebarFlag || axRenameFlag || axDeleteFlag || axDispatchFlag {
                     emitJSONAndExit([
                         "ok": false,
                         "code": "invalid_args",
-                        "error": "invalid --model '\(rawModel)'; expected neon, carbon, hydrogen, or auto",
+                        "error": "invalid --model '\(rawModel)'; expected neon, carbon, helium, hydrogen, or auto",
                     ], code: 2)
                 }
                 requestedModel = parsedModel
@@ -10672,7 +10920,8 @@ if listSidebarFlag || axRenameFlag || axDeleteFlag || axDispatchFlag {
         }
 
         if listSidebarFlag {
-            let rows = listSidebarRowsAX(in: picked.window).map { r -> [String: Any] in
+            let sidebarWin = pickWindowWithVisibleSidebarAX(in: axApp, preferred: picked.window)
+            let rows = listSidebarRowsAX(in: sidebarWin).map { r -> [String: Any] in
                 [
                     "id": r.id,
                     "conversation_id": r.convId,
@@ -11007,9 +11256,17 @@ var scanTimeSum: TimeInterval = 0
 var scanNodesSum = 0
 var scanCount = 0
 var lastBackupDismissByPid: [Int32: Date] = [:]
+var lastCrossChatSwitchAt: Date = .distantPast
+var lastBurstUntil: Date = .distantPast
+var lastTickScanMaxSec: Double = 0
+var lastTickHadAction = false
+var lastTickChatWinCount = 0
 let appHealthMonitor = AppHealthMonitor()
 
 while true {
+    lastTickScanMaxSec = 0
+    lastTickHadAction = false
+    lastTickChatWinCount = 0
     if shouldYieldToDispatchOrStop() {
         writePausedAck()
         if !paused {
@@ -11139,8 +11396,15 @@ while true {
             guard let wins = winsVal as? [AXUIElement] else { continue }
             let chatWins = wins.filter { isRealGeminiChatWindow($0) }
             let hasDedicatedSecondaryWin = dedicatedWorkerWindowEnabled && chatWins.count >= 2
+            let daemonWins: [AXUIElement]
+            if dedicatedWorkerWindowEnabled && chatWins.count > 2 {
+                daemonWins = [chatWins[0], chatWins[chatWins.count - 1]]
+            } else {
+                daemonWins = chatWins
+            }
+            lastTickChatWinCount += daemonWins.count
             var didHealthRestart = false
-            for (chatWinIdx, w) in chatWins.enumerated() {
+            for (chatWinIdx, w) in daemonWins.enumerated() {
                 if shouldYieldToDispatchOrStop() {
                     writePausedAck()
                     if !paused {
@@ -11202,6 +11466,7 @@ while true {
                 }
 
                 let scanElapsed = Date().timeIntervalSince(tScan0)
+                lastTickScanMaxSec = max(lastTickScanMaxSec, scanElapsed)
                 scanTimeSum += scanElapsed
                 scanNodesSum += scan.visited
                 scanCount += 1
@@ -11269,6 +11534,8 @@ while true {
                     if pressButtons(scan.allowButtons, pid: pid, tag: "当前") {
                         let pressedAt = Date()
                         lastAnyAllowPressAt = pressedAt
+                        lastTickHadAction = true
+                        lastBurstUntil = pressedAt.addingTimeInterval(10.0)
                         if let sid = curSid, !sid.isEmpty {
                             lastAllowPressByConvId[sid] = pressedAt
                         }
@@ -11455,7 +11722,8 @@ while true {
                         }
                     }
 
-                    if let target = selectedReconnect {
+                    if let target = selectedReconnect,
+                       canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: minCrossChatSwitchGapSec) {
                         if shouldYieldToDispatchOrStop() {
                             writePausedAck()
                             if !paused {
@@ -11468,6 +11736,8 @@ while true {
                         if ensureSecondaryWorkerBeforeCrossChatJump() {
                             break
                         }
+                        lastCrossChatSwitchAt = Date()
+                        lastTickHadAction = true
                         log("RECONNECT 事件巡检 [\(target.name.prefix(50))] prio=\(target.prio)")
                         let rjr = pressSidebarRowWithRelocate(target.el, sidebarId: target.cid, in: w, logLabel: "巡检")
                         if rjr == .invalidUIElement {
@@ -11485,6 +11755,9 @@ while true {
                             stopOnContentLoaded: true
                         )
                         var loadedRec = recHitAllow
+                        if recHitAllow {
+                            lastBurstUntil = Date().addingTimeInterval(10.0)
+                        }
                         var stillStreamingRec = false
                         var didRestartApp = false
                         if !recHitAllow, let wr = recRescan, let ww = recWin {
@@ -11568,7 +11841,8 @@ while true {
                     }
                 }
 
-                if let (sessionEl, sessionId, sessionName) = chosenFlag {
+                if let (sessionEl, sessionId, sessionName) = chosenFlag,
+                   canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: minCrossChatSwitchGapSec) {
                     if shouldYieldToDispatchOrStop() {
                         writePausedAck()
                         if !paused {
@@ -11584,6 +11858,8 @@ while true {
                     let normKey = normalizeSessionKey(sessionName)
                     let contKey = normKey.isEmpty ? sessionId : normKey
 
+                    lastCrossChatSwitchAt = Date()
+                    lastTickHadAction = true
                     log("FLAG 跳转 [\(sessionName.prefix(50))]")
                     let jr = pressSidebarRowWithRelocate(sessionEl, sidebarId: sessionId, in: w, logLabel: "跳转")
                     if jr == .invalidUIElement {
@@ -11608,6 +11884,8 @@ while true {
                     if hitAfterJump {
                         let pressedAt = Date()
                         lastAnyAllowPressAt = pressedAt
+                        lastTickHadAction = true
+                        lastBurstUntil = pressedAt.addingTimeInterval(10.0)
                         lastAllowPressByConvId[sessionId] = pressedAt
                         sessionAttempts.removeValue(forKey: sessionId)
                         inspectedFlagWatermark.removeValue(forKey: sessionId)
@@ -11666,6 +11944,9 @@ while true {
                     resumePool.sort { (limitStalled[$0.ck] != nil ? 0 : 1) < (limitStalled[$1.ck] != nil ? 0 : 1) }
 
                     if let t = resumePool.first {
+                        if !canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: minCrossChatSwitchGapSec) {
+                            continue
+                        }
                         if shouldYieldToDispatchOrStop() {
                             writePausedAck()
                             if !paused {
@@ -11676,6 +11957,8 @@ while true {
                             break
                         }
                         limitResumeEmptyCount = 0
+                        lastCrossChatSwitchAt = Date()
+                        lastTickHadAction = true
                         log("LIMIT 恢复巡检 [\(t.name.prefix(50))]\(limitStalled[t.ck] != nil ? "（停滞）" : "")")
                         let rjr = AXUIElementPerformAction(t.el, "AXPress" as CFString)
                         log("  巡检 AXPress -> \(rjr == .success ? "ok" : "err(\(rjr.rawValue))")")
@@ -11737,7 +12020,8 @@ while true {
                             break
                         }
                     }
-                    if let target = selectedAuto {
+                    if let target = selectedAuto,
+                       canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: minCrossChatSwitchGapSec) {
                         if shouldYieldToDispatchOrStop() {
                             writePausedAck()
                             if !paused {
@@ -11750,6 +12034,8 @@ while true {
                         if ensureSecondaryWorkerBeforeCrossChatJump() {
                             break
                         }
+                        lastCrossChatSwitchAt = Date()
+                        lastTickHadAction = true
                         log("AUTO 巡检 [\(target.name.prefix(50))]")
                         let ajr = AXUIElementPerformAction(target.el, "AXPress" as CFString)
                         log("  巡检 AXPress -> \(ajr == .success ? "ok" : "err(\(ajr.rawValue))")")
@@ -11843,7 +12129,8 @@ while true {
                     return pickNextCandidate(from: scan.sweepCandidateSessions, cooldownSec: TimeInterval(autoContinueSweepCooldownSec))
                 }()
 
-                guard let target = selectedWatch ?? selectedSweep else { continue }
+                guard let target = selectedWatch ?? selectedSweep,
+                      canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: minCrossChatSwitchGapSec) else { continue }
                 if shouldYieldToDispatchOrStop() {
                     writePausedAck()
                     if !paused {
@@ -11859,6 +12146,8 @@ while true {
                 let isWatchMode = (selectedWatch != nil)
                 let logPrefix = isWatchMode ? "WATCH 巡检" : "SWEEP 巡检"
 
+                lastCrossChatSwitchAt = Date()
+                lastTickHadAction = true
                 log("\(logPrefix) [\(target.name.prefix(50))]")
                 let wjr = AXUIElementPerformAction(target.el, "AXPress" as CFString)
                 log("  巡检 AXPress -> \(wjr == .success ? "ok" : "err(\(wjr.rawValue))")")
@@ -11934,5 +12223,12 @@ while true {
         scanNodesSum = 0
         scanCount = 0
     }
-    Thread.sleep(forTimeInterval: 0.4)
+    let sleepSec = computeAdaptiveDaemonSleepSec(
+        baseIntervalSec: Double(daemonPollIntervalMs) / 1000.0,
+        lastScanSec: lastTickScanMaxSec,
+        hasActiveBurst: Date() < lastBurstUntil,
+        hadAction: lastTickHadAction,
+        windowCount: lastTickChatWinCount
+    )
+    Thread.sleep(forTimeInterval: sleepSec)
 }
