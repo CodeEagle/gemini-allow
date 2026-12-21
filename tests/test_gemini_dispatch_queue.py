@@ -729,6 +729,24 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(q._menu_item_matches_folder("Home", home, home))
         self.assertTrue(q._menu_item_matches_folder("lincoln +10", home, home))
         self.assertFalse(q._menu_item_matches_folder("gemini-allow +2", home, home))
+        # ConnectedFolderNSMenu 1.159.4 title + parent-path / ellipsized-path subtitle formats
+        self.assertTrue(q._menu_item_matches_folder("lincoln.law /Users", "/Users/lincoln.law", "/Users/lincoln.law"))
+        self.assertTrue(
+            q._menu_item_matches_folder(
+                "dev-dx-polish\n/Volumes/ORICO/Development/Github/pocket-platform/worktrees",
+                "/Volumes/ORICO/Development/Github/pocket-platform/worktrees/dev-dx-polish",
+                "/Users/lincoln.law",
+            )
+        )
+        self.assertTrue(q._menu_item_matches_folder("gemini-allow — ~", "/Users/lincoln/gemini-allow", home))
+        self.assertFalse(q._menu_item_matches_folder("gemini-allow — ~", home, home))
+        self.assertTrue(
+            q._menu_item_matches_folder(
+                "dev-dx-polish /Volumes/ORICO/…/worktrees",
+                "/Volumes/ORICO/Development/Github/pocket-platform/worktrees/dev-dx-polish",
+                "/Users/lincoln.law",
+            )
+        )
 
         real_home = str(Path.home())
         real_home_name = Path.home().name

@@ -5638,6 +5638,7 @@ def _menu_item_matches_folder(label: str, folder_path: str, home_path: str) -> b
     if not raw or not folder_path:
         return False
     target = norm_dir(folder_path)
+    target_parent = norm_dir(str(Path(target).parent))
     home = norm_dir(home_path) if home_path else norm_dir(str(Path.home()))
     basename = Path(target).name
 
@@ -5649,21 +5650,93 @@ def _menu_item_matches_folder(label: str, folder_path: str, home_path: str) -> b
             return os.path.normpath(os.path.join(home, p_clean[2:]))
         return os.path.normpath(p_clean)
 
+    def _matches_ellipsized(pat: str, cand: str) -> bool:
+        p_clean = pat.strip().strip("\"'()[]<>,;")
+        if len(p_clean) > 1 and p_clean.endswith("/"):
+            p_clean = p_clean[:-1]
+        tok = "…" if "…" in p_clean else ("..." if "..." in p_clean else "")
+        if not tok or not cand:
+            return False
+        parts = p_clean.split(tok)
+        if len(parts) < 2:
+            return False
+        home_clean = home.rstrip("/") if len(home) > 1 else home
+        if parts[0] == "~":
+            parts[0] = home_clean
+        elif parts[0].startswith("~/"):
+            parts[0] = home_clean + "/" + parts[0][2:]
+        if not any(parts):
+            return False
+        idx = 0
+        if parts[0]:
+            if not cand.startswith(parts[0]):
+                return False
+            idx = len(parts[0])
+        for mid in parts[1:-1]:
+            if not mid:
+                continue
+            hit = cand.find(mid, idx)
+            if hit < 0:
+                return False
+            idx = hit + len(mid)
+        if parts[-1] and not cand[idx:].endswith(parts[-1]):
+            return False
+        return True
+
     if "/" in raw:
+        path_re = re.compile(r"(?<![A-Za-z0-9_])(?:~/[^\s—–|,;()\"']+|~(?=$|\s|[—–|,;()\"'])|/[^\s—–|,;()\"']+)")
         candidates: list[str] = []
         for seg in re.split(r"\s+[—–-]\s+|\n|\|", raw):
             s = seg.strip()
             if s == "~" or s.startswith("~/") or s.startswith("/"):
                 candidates.append(s)
-        for m in re.finditer(r"(?<![A-Za-z0-9_])(?:~/[^\s—–|,;()\"']+|/[^\s—–|,;()\"']+)", raw):
-            candidates.append(m.group(0))
+        for m in path_re.finditer(raw):
+            tok = m.group(0)
+            if tok not in candidates:
+                candidates.append(tok)
+
+        remainder = path_re.sub(" ", raw)
+        name_segs: list[str] = []
+        for part in re.split(r"\s+[—–-]\s+|\s+|\||\n", remainder):
+            p = part.strip(" ,;:\"'()[]✓✔☑")
+            if p and p not in ("—", "–", "-") and not re.match(r"^\+\d+$", p) and p not in name_segs:
+                name_segs.append(p)
+
+        has_matching_name = bool(basename and basename in name_segs) or (
+            target == home and any(nm in ("~", "Home") for nm in name_segs)
+        )
+
         for cand in candidates:
-            if _expand_path(cand) == target:
+            if "…" in cand or "..." in cand:
+                if (has_matching_name and _matches_ellipsized(cand, target_parent)) or _matches_ellipsized(cand, target):
+                    return True
+                continue
+            exp = _expand_path(cand)
+            if exp == target:
                 return True
+            exp_last = Path(exp).name
+            for nm in name_segs:
+                if nm and nm != exp_last and "/" not in nm and nm != "~":
+                    if os.path.normpath(os.path.join(exp, nm)) == target:
+                        return True
         return False
 
     if re.search(r"(?:^|\s|[—–-])~(?:$|\s|\+\d*)", raw):
-        return target == home
+        # Handle "dirname — ~" or "dirname ~" (~/dirname) without mistaking it for ~ itself
+        rem = re.sub(r"(?:^|\s|[—–-])~(?:$|\s|\+\d*)", " ", raw).strip()
+        nm_clean_list: list[str] = []
+        for nm in re.split(r"\s+[—–-]\s+|\s+|\||\n", rem):
+            nm_clean = nm.strip(" ,;:\"'()[]✓✔☑")
+            if not nm_clean or nm_clean in ("—", "–", "-") or re.match(r"^\+\d+$", nm_clean):
+                continue
+            nm_clean_list.append(nm_clean)
+        for nm_clean in nm_clean_list:
+            if "/" not in nm_clean and nm_clean not in (Path(home).name, "Home", "~"):
+                if os.path.normpath(os.path.join(home, nm_clean)) == target:
+                    return True
+        if target == home:
+            return not nm_clean_list or all(nm in (Path(home).name, "Home", "~") for nm in nm_clean_list)
+        return False
 
     clean = raw.strip()
     if basename and (clean == basename or clean.startswith(f"{basename} +")):
