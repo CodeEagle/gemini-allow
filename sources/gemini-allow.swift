@@ -3868,6 +3868,7 @@ func isFastAuxiliaryPopupWindowAX(_ node: AXUIElement, mainWindow: AXUIElement?)
 func cancelAllMenus(in roots: [AXUIElement], targetPID: pid_t? = nil) {
     let mainWin = roots.first(where: { str($0, "AXRole") == "AXWindow" })
     var sawAuxWindow = false
+    var sawUnclosedPopover = false
     for root in roots {
         if str(root, "AXRole") == "AXApplication" {
             if let appChildren = attr(root, "AXChildren") as? [AXUIElement] {
@@ -3875,7 +3876,9 @@ func cancelAllMenus(in roots: [AXUIElement], targetPID: pid_t? = nil) {
                     let (r, ident, err) = copyRoleAndId(c)
                     if err != .success { continue }
                     if (r == "AXMenu" || r == "AXPopover") && !ident.hasPrefix("sidebar.conversation.") {
-                        _ = AXUIElementPerformAction(c, "AXCancel" as CFString)
+                        if AXUIElementPerformAction(c, "AXCancel" as CFString) != .success {
+                            sawUnclosedPopover = true
+                        }
                     } else if r == "AXWindow" && isFastAuxiliaryPopupWindowAX(c, mainWindow: mainWin) {
                         sawAuxWindow = true
                         _ = AXUIElementPerformAction(c, "AXCancel" as CFString)
@@ -3891,10 +3894,12 @@ func cancelAllMenus(in roots: [AXUIElement], targetPID: pid_t? = nil) {
         }
         let menus = collectNonMenuBarPopupMenusAX(in: root, maxDepth: 12, maxNodes: 400, includePopovers: true)
         for m in menus {
-            _ = AXUIElementPerformAction(m, "AXCancel" as CFString)
+            if AXUIElementPerformAction(m, "AXCancel" as CFString) != .success {
+                sawUnclosedPopover = true
+            }
         }
     }
-    if sawAuxWindow, let pid = targetPID {
+    if (sawAuxWindow || sawUnclosedPopover), let pid = targetPID {
         postKeyComboCGEvent(keyCode: 53, flags: [], targetPID: pid, useHID: false)
     }
 }
@@ -4010,7 +4015,7 @@ func collectPopupContainersAX(
 func dismissStaleDialogsAX(axApp: AXUIElement, geminiPID: pid_t, window: AXUIElement?) {
     var roots: [AXUIElement] = [axApp]
     if let w = window { roots.insert(w, at: 0) }
-    cancelAllMenus(in: roots)
+    cancelAllMenus(in: roots, targetPID: geminiPID)
 
     if let op = findOpenPanelAX(axApp: axApp, geminiPID: geminiPID, mainWindow: window) {
         if let cancelBtn = axFindFirst(op.panel, maxDepth: 7, maxNodes: 250, pred: { el, role, ident in
@@ -5750,6 +5755,28 @@ private func expandCandidateMountPathAX(_ raw: String, homeCanon: String) -> Str
     return ""
 }
 
+func shouldDescendAsScrollDocumentContainerAX(
+    parentRole: String,
+    role: String,
+    supportsPress: Bool,
+    hasDirectTextOrImageLeaves: Bool,
+    hasMultipleChildRows: Bool
+) -> Bool {
+    if supportsPress {
+        return false
+    }
+    guard parentRole == "AXScrollArea" else {
+        return false
+    }
+    if role == "AXStaticText" || role == "AXImage" || role == "AXScrollBar" {
+        return false
+    }
+    if hasDirectTextOrImageLeaves && !hasMultipleChildRows {
+        return false
+    }
+    return true
+}
+
 func classifyFolderMenuRowAX(
     role: String,
     ident: String,
@@ -6752,6 +6779,17 @@ func attachSingleFolderAX(
             return false
         }
 
+        func hasDirectTextOrImageLeaves(_ node: AXUIElement) -> Bool {
+            guard let kids = attr(node, "AXChildren") as? [AXUIElement] else { return false }
+            for k in kids.prefix(12) {
+                let (kr, _, kerr) = copyRoleAndId(k)
+                if kerr == .success && (kr == "AXStaticText" || kr == "AXImage") {
+                    return true
+                }
+            }
+            return false
+        }
+
         func walkPopup(_ el: AXUIElement, _ depth: Int, parentRole: String, inScrollDoc: Bool) {
             if depth > maxDepth || visited >= maxNodes { return }
             visited += 1
@@ -6772,8 +6810,18 @@ func attachSingleFolderAX(
                 return
             }
 
-            // 容器节点（根节点、AXScrollArea、FlippedDocumentView 或包裹了滚动区/搜索框的外层 AXMenuItem）直接向下递归
-            let isDirectScrollDocView = (parentRole == "AXScrollArea")
+            let isStandardRowRole = (role == "AXMenuItem" || role == "AXButton" || role == "AXCheckBox" || role == "AXRadioButton")
+            let supportsPress = isStandardRowRole || axSupportsPressAction(el)
+
+            // 容器节点（根节点、AXScrollArea、真正在 AXScrollArea 内的 FlippedDocumentView/分组包装器，或包裹搜索框的外层容器）直接向下递归；
+            // 注意：macOS AppKit 中 FlippedDocumentView 对 AX 透明时，41 条 ClosureMenuItemView 的直接父角色就是 AXScrollArea，绝不可跳过其行分类！
+            let isDirectScrollDocView = (parentRole == "AXScrollArea") && shouldDescendAsScrollDocumentContainerAX(
+                parentRole: parentRole,
+                role: role,
+                supportsPress: supportsPress,
+                hasDirectTextOrImageLeaves: !supportsPress && hasDirectTextOrImageLeaves(el),
+                hasMultipleChildRows: !supportsPress && hasMultipleTextBearingChildRows(el)
+            )
             let nextInScrollDoc = inScrollDoc || (role == "AXScrollArea") || isDirectScrollDocView
             if depth == 0 || role == "AXScrollArea" || role == "AXMenu" || role == "AXPopover" || role == "AXWindow" || isDirectScrollDocView {
                 guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
@@ -6792,9 +6840,6 @@ func attachSingleFolderAX(
                 }
                 return
             }
-
-            let isStandardRowRole = (role == "AXMenuItem" || role == "AXButton" || role == "AXCheckBox" || role == "AXRadioButton")
-            let supportsPress = isStandardRowRole || axSupportsPressAction(el)
             if !supportsPress && (role == "AXGroup" || role == "AXLayoutArea" || role == "AXUnknown" || role == "AXList" || role == "AXTable" || role == "AXOutline") {
                 if hasMultipleTextBearingChildRows(el) {
                     guard let kids = attr(el, "AXChildren") as? [AXUIElement] else { return }
@@ -7044,8 +7089,26 @@ func attachSingleFolderAX(
             }
             prepareWindowForModalPopupAX(app: app, axApp: axApp, window: window, activateApp: true)
             didElevateFocus = true
-            if let refreshed = inspectOpenFolderMenu()?.searchField {
-                sf = refreshed
+            if let curMenu = inspectOpenFolderMenu() {
+                if curMenu.exactItem != nil {
+                    return curMenu
+                }
+                if let refreshed = curMenu.searchField {
+                    sf = refreshed
+                }
+            } else {
+                // 激活窗口若导致 NSMenu 自动收起，立即重开并复用新的 searchField
+                cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
+                let reopened = openFolderMenu(activateFirst: true)
+                if let s = reopened.sem { _ = s.wait(timeout: .now() + 0.5) }
+                if let rInsp = reopened.inspected {
+                    if rInsp.exactItem != nil {
+                        return rInsp
+                    }
+                    if let rSf = rInsp.searchField {
+                        sf = rSf
+                    }
+                }
             }
             _ = AXUIElementSetAttributeValue(sf, "AXFocused" as CFString, kCFBooleanTrue)
             _ = AXUIElementSetAttributeValue(sf, "AXValue" as CFString, query as CFTypeRef)
@@ -7069,151 +7132,190 @@ func attachSingleFolderAX(
         return filteredRes
     }
 
-    if inspected.exactItem == nil, let sf = inspected.searchField, !folderBase.isEmpty {
-        var matchedSearchRes: FolderMenuInspectResult? = tryFilterMenuWithSearch(folderBase, initialField: sf)
-        if (matchedSearchRes?.exactItem == nil) && !homeCanon.isEmpty && folderCanon == homeCanon {
-            let activeSf = matchedSearchRes?.searchField ?? inspectOpenFolderMenu()?.searchField ?? sf
-            matchedSearchRes = tryFilterMenuWithSearch("~", initialField: activeSf) ?? matchedSearchRes
-        }
-        if let fRes = matchedSearchRes {
-            if fRes.exactItem != nil {
-                inspected = fRes
-            } else {
-                // 未搜索到目标目录：恢复搜索框以便正常点击底部 'Add new folder…'
-                if fRes.addItem != nil {
-                    inspected.addItem = fRes.addItem
+    func applySearchFilterIfNeeded(_ baseInspected: FolderMenuInspectResult) -> FolderMenuInspectResult {
+        var cur = baseInspected
+        if cur.exactItem == nil, let sf = cur.searchField, !folderBase.isEmpty {
+            var matchedSearchRes: FolderMenuInspectResult? = tryFilterMenuWithSearch(folderBase, initialField: sf)
+            if (matchedSearchRes?.exactItem == nil) && !homeCanon.isEmpty && folderCanon == homeCanon {
+                let activeSf = matchedSearchRes?.searchField ?? inspectOpenFolderMenu()?.searchField ?? sf
+                matchedSearchRes = tryFilterMenuWithSearch("~", initialField: activeSf) ?? matchedSearchRes
+            }
+            if let fRes = matchedSearchRes {
+                if fRes.exactItem != nil {
+                    cur = fRes
                 } else {
-                    let restoreSf = fRes.searchField ?? inspectOpenFolderMenu()?.searchField ?? sf
-                    _ = AXUIElementSetAttributeValue(restoreSf, "AXValue" as CFString, "" as CFTypeRef)
-                    usleep(80_000)
-                    if let restored = inspectOpenFolderMenu() {
-                        inspected = restored
+                    // 未搜索到目标目录：恢复搜索框以便正常点击底部 'Add new folder…'
+                    if fRes.addItem != nil {
+                        cur.addItem = fRes.addItem
+                    } else {
+                        let restoreSf = fRes.searchField ?? inspectOpenFolderMenu()?.searchField ?? sf
+                        _ = AXUIElementSetAttributeValue(restoreSf, "AXValue" as CFString, "" as CFTypeRef)
+                        usleep(80_000)
+                        if let restored = inspectOpenFolderMenu() {
+                            cur = restored
+                        }
                     }
                 }
             }
         }
+        return cur
     }
 
-    // 路径 B：ConnectedFolderNSMenu / 最近菜单中直接命中目标目录（已勾选态免重按直接关菜单校验，未勾选 AXPress/坐标 秒选）
-    if let exact = inspected.exactItem {
-        if exact.isChecked {
-            cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
-            if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.6) }
-            usleep(100_000)
-            let stChecked = findFolderChipCountAX(in: window, expectedBasename: folderBase)
-            if !stChecked.hasFoldersZero && stChecked.matchesExpected {
-                return (true, "ok", nil)
-            }
-            // 若仅是悬停高亮而非真正勾选挂载，重开菜单执行真实点击
-            let reopen = openFolderMenu(activateFirst: didElevateFocus)
-            if let rInspected = reopen.inspected, let rExact = rInspected.exactItem {
-                let rErr = performFolderMenuRowPressAX(rExact, targetPID: geminiPID)
-                if let rs = reopen.sem { _ = rs.wait(timeout: .now() + 0.8) }
+    func tryResolveFromInspected(_ cur: FolderMenuInspectResult, attemptSem: DispatchSemaphore?) -> (ok: Bool, code: String, error: String?)? {
+        // 路径 B：ConnectedFolderNSMenu / 最近菜单中直接命中目标目录（已勾选态免重按直接关菜单校验，未勾选 AXPress/坐标 秒选）
+        if let exact = cur.exactItem {
+            if exact.isChecked {
                 cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
-                if rErr == .success || rErr == .cannotComplete {
-                    let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: folderBase, minExpectedCount: max(1, beforeChipCount))
-                    if allowRes.ok { return (true, "ok", nil) }
+                if let s = attemptSem { _ = s.wait(timeout: .now() + 0.6) }
+                usleep(100_000)
+                let stChecked = findFolderChipCountAX(in: window, expectedBasename: folderBase)
+                if !stChecked.hasFoldersZero && stChecked.matchesExpected {
+                    return (true, "ok", nil)
                 }
+                // 若仅是悬停高亮而非真正勾选挂载，重开菜单执行真实点击
+                let reopen = openFolderMenu(activateFirst: didElevateFocus)
+                if let rInspected = reopen.inspected, let rExact = rInspected.exactItem {
+                    let rErr = performFolderMenuRowPressAX(rExact, targetPID: geminiPID)
+                    if let rs = reopen.sem { _ = rs.wait(timeout: .now() + 0.8) }
+                    cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
+                    if rErr == .success || rErr == .cannotComplete {
+                        let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: folderBase, minExpectedCount: max(1, beforeChipCount))
+                        if allowRes.ok { return (true, "ok", nil) }
+                    }
+                }
+            } else {
+                let pressErr = performFolderMenuRowPressAX(exact, targetPID: geminiPID)
+                if let s = attemptSem { _ = s.wait(timeout: .now() + 0.8) }
+                cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
+                guard pressErr == .success || pressErr == .cannotComplete else {
+                    return (false, "ax_failed", "AXPress on folder menu item '\(exact.label)' failed (\(pressErr.rawValue))")
+                }
+                let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: folderBase, minExpectedCount: nextMinChipCount)
+                return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
             }
-        } else {
-            let pressErr = performFolderMenuRowPressAX(exact, targetPID: geminiPID)
-            if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.8) }
-            cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
-            guard pressErr == .success || pressErr == .cannotComplete else {
-                return (false, "ax_failed", "AXPress on folder menu item '\(exact.label)' failed (\(pressErr.rawValue))")
-            }
-            let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: folderBase, minExpectedCount: nextMinChipCount)
-            return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
         }
-    }
 
-    // 路径 B2：若菜单中无精确子目录项，但已有已授权且非宽泛系统根的覆盖父目录（如 /opt/homebrew），直接点选父目录免进 NSOpenPanel
-    if let safeParent = inspected.parentCandidates
-        .filter({ isSafeAuthorizedParentCoverageAX(parentPath: $0.path, targetFolder: folderCanon, authorizedFolders: authorizedFolders) })
-        .max(by: { $0.path.count < $1.path.count }) {
-        let pBase = URL(fileURLWithPath: safeParent.path).lastPathComponent
-        if safeParent.item.isChecked {
-            cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
-            if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.6) }
-            usleep(100_000)
-            let stParent = findFolderChipCountAX(in: window, expectedBasename: pBase)
-            if !stParent.hasFoldersZero && stParent.matchesExpected {
-                return (true, "ok", nil)
-            }
-        }
-        let spErr = performFolderMenuRowPressAX(safeParent.item, targetPID: geminiPID)
-        if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.8) }
-        cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
-        if spErr == .success || spErr == .cannotComplete {
-            let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: pBase, minExpectedCount: nextMinChipCount)
-            if allowRes.ok {
-                return (true, "ok", nil)
-            }
-        }
-    }
-
-    // 路径 C：不在最近菜单中 → 点击「添加新文件夹 / Add new folder…」由 Swift 原生完成 NSOpenPanel 挂载
-    let bestParentPath = inspected.parentCandidates.max(by: { $0.path.count < $1.path.count })?.path
-    if let addItem = inspected.addItem {
-        let addErr = performFolderMenuRowPressAX(addItem, targetPID: geminiPID)
-        if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.8) }
-        if addErr == .success || addErr == .cannotComplete {
-            let opRes = completeOpenPanelFolderSelectionAX(
-                app: app,
-                axApp: axApp,
-                mainWindow: window,
-                targetFolder: folderCanon,
-                snapshot: &snapshot,
-                didElevateFocus: &didElevateFocus,
-                minExpectedCount: nextMinChipCount
-            )
-            if opRes.ok {
-                return (true, "ok", nil)
-            }
-            // 若 NSOpenPanel 异常失败但菜单中已有覆盖该子目录的已授权父目录，自动降级挂载该父目录兜底
-            if let parentPath = bestParentPath, parentPath != folderCanon {
-                let parentAttempt = attachSingleFolderAX(
-                    app: app,
-                    axApp: axApp,
-                    window: window,
-                    folder: parentPath,
-                    authorizedFolders: authorizedFolders,
-                    snapshot: &snapshot,
-                    didElevateFocus: &didElevateFocus,
-                    alreadyAttachedBasenames: alreadyAttachedBasenames
-                )
-                if parentAttempt.ok {
+        // 路径 B2：若菜单中无精确子目录项，但已有已授权且非宽泛系统根的覆盖父目录（如 /opt/homebrew），直接点选父目录免进 NSOpenPanel
+        if let safeParent = cur.parentCandidates
+            .filter({ isSafeAuthorizedParentCoverageAX(parentPath: $0.path, targetFolder: folderCanon, authorizedFolders: authorizedFolders) })
+            .max(by: { $0.path.count < $1.path.count }) {
+            let pBase = URL(fileURLWithPath: safeParent.path).lastPathComponent
+            if safeParent.item.isChecked {
+                cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
+                if let s = attemptSem { _ = s.wait(timeout: .now() + 0.6) }
+                usleep(100_000)
+                let stParent = findFolderChipCountAX(in: window, expectedBasename: pBase)
+                if !stParent.hasFoldersZero && stParent.matchesExpected {
                     return (true, "ok", nil)
                 }
             }
-            return (false, "ax_failed", opRes.error ?? "NSOpenPanel folder mount failed for '\(folderCanon)'")
-        }
-    }
-
-    // 路径 D：无添加项但菜单中存在覆盖目标路径的已授权父目录，直接点选最长前缀父目录
-    if let bestParent = inspected.parentCandidates.max(by: { $0.path.count < $1.path.count }) {
-        let pBase = URL(fileURLWithPath: bestParent.path).lastPathComponent
-        if bestParent.item.isChecked {
+            let spErr = performFolderMenuRowPressAX(safeParent.item, targetPID: geminiPID)
+            if let s = attemptSem { _ = s.wait(timeout: .now() + 0.8) }
             cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
-            if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.6) }
-            usleep(100_000)
-            let stParent = findFolderChipCountAX(in: window, expectedBasename: pBase)
-            if !stParent.hasFoldersZero && stParent.matchesExpected {
-                return (true, "ok", nil)
+            if spErr == .success || spErr == .cannotComplete {
+                let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: pBase, minExpectedCount: nextMinChipCount)
+                if allowRes.ok {
+                    return (true, "ok", nil)
+                }
             }
         }
-        let pErr = performFolderMenuRowPressAX(bestParent.item, targetPID: geminiPID)
-        if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.8) }
-        cancelAllMenus(in: [window, axApp])
-        if pErr == .success || pErr == .cannotComplete {
-            let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: pBase, minExpectedCount: nextMinChipCount)
-            return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
+
+        // 路径 C：不在最近菜单中 → 点击「添加新文件夹 / Add new folder…」由 Swift 原生完成 NSOpenPanel 挂载
+        let bestParentPath = cur.parentCandidates.max(by: { $0.path.count < $1.path.count })?.path
+        if let addItem = cur.addItem {
+            let addErr = performFolderMenuRowPressAX(addItem, targetPID: geminiPID)
+            if let s = attemptSem { _ = s.wait(timeout: .now() + 0.8) }
+            if addErr == .success || addErr == .cannotComplete {
+                let opRes = completeOpenPanelFolderSelectionAX(
+                    app: app,
+                    axApp: axApp,
+                    mainWindow: window,
+                    targetFolder: folderCanon,
+                    snapshot: &snapshot,
+                    didElevateFocus: &didElevateFocus,
+                    minExpectedCount: nextMinChipCount
+                )
+                if opRes.ok {
+                    return (true, "ok", nil)
+                }
+                // 若 NSOpenPanel 异常失败但菜单中已有覆盖该子目录的已授权父目录，自动降级挂载该父目录兜底
+                if let parentPath = bestParentPath, parentPath != folderCanon {
+                    let parentAttempt = attachSingleFolderAX(
+                        app: app,
+                        axApp: axApp,
+                        window: window,
+                        folder: parentPath,
+                        authorizedFolders: authorizedFolders,
+                        snapshot: &snapshot,
+                        didElevateFocus: &didElevateFocus,
+                        alreadyAttachedBasenames: alreadyAttachedBasenames
+                    )
+                    if parentAttempt.ok {
+                        return (true, "ok", nil)
+                    }
+                }
+                return (false, "ax_failed", opRes.error ?? "NSOpenPanel folder mount failed for '\(folderCanon)'")
+            }
+        }
+
+        // 路径 D：无添加项但菜单中存在覆盖目标路径的已授权父目录，直接点选最长前缀父目录
+        if let bestParent = cur.parentCandidates.max(by: { $0.path.count < $1.path.count }) {
+            let pBase = URL(fileURLWithPath: bestParent.path).lastPathComponent
+            if bestParent.item.isChecked {
+                cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
+                if let s = attemptSem { _ = s.wait(timeout: .now() + 0.6) }
+                usleep(100_000)
+                let stParent = findFolderChipCountAX(in: window, expectedBasename: pBase)
+                if !stParent.hasFoldersZero && stParent.matchesExpected {
+                    return (true, "ok", nil)
+                }
+            }
+            let pErr = performFolderMenuRowPressAX(bestParent.item, targetPID: geminiPID)
+            if let s = attemptSem { _ = s.wait(timeout: .now() + 0.8) }
+            cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
+            if pErr == .success || pErr == .cannotComplete {
+                let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: pBase, minExpectedCount: nextMinChipCount)
+                return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
+            }
+        }
+
+        return nil
+    }
+
+    inspected = applySearchFilterIfNeeded(inspected)
+    if let resolved = tryResolveFromInspected(inspected, attemptSem: attempt.sem) {
+        return resolved
+    }
+
+    if inspected.exactItem == nil && inspected.addItem == nil && !didElevateFocus {
+        cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
+        if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.5) }
+        let reopened = openFolderMenu(activateFirst: true)
+        if let rInsp = reopened.inspected {
+            if rInsp.directOpenPanel {
+                if let s = reopened.sem { _ = s.wait(timeout: .now() + 0.5) }
+                let opRes = completeOpenPanelFolderSelectionAX(
+                    app: app,
+                    axApp: axApp,
+                    mainWindow: window,
+                    targetFolder: folderCanon,
+                    snapshot: &snapshot,
+                    didElevateFocus: &didElevateFocus,
+                    minExpectedCount: nextMinChipCount
+                )
+                return (opRes.ok, opRes.ok ? "ok" : "ax_failed", opRes.error)
+            }
+            let filteredReopen = applySearchFilterIfNeeded(rInsp)
+            inspected = filteredReopen
+            if let resolved = tryResolveFromInspected(filteredReopen, attemptSem: reopened.sem) {
+                return resolved
+            }
         }
     }
 
-    cancelAllMenus(in: [window, axApp])
+    cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
     if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.5) }
-    return (false, "ax_failed", "folder '\(folderCanon)' missing in Folders menu and Add new folder item unavailable")
+    return (false, "ax_failed", "folder '\(folderCanon)' missing in Folders menu and Add new folder item unavailable (hasSearch=\(inspected.searchField != nil ? 1 : 0), hasRows=\(inspected.hasAnyFolderRow ? 1 : 0), parents=\(inspected.parentCandidates.count), containers=\(lastContainerCount))")
 }
 
 // ---- 原生 AX 模型选择器切换（Gemini 1.156.8+ ModelSelectorView / ModelSelectorPopoverContent） ----
@@ -7266,15 +7368,23 @@ func textIndicatesModelQuotaReachedAX(_ text: String) -> Bool {
     if lower.contains("usage limit reached")
         || lower.contains("limit reached")
         || lower.contains("reached your usage limit")
-        || lower.contains("reached your current usage limit") {
+        || lower.contains("reached your current usage limit")
+        || lower.contains("get more usage")
+        || lower.contains("upgrade to unlock") {
         return true
     }
     return trimmed.contains("已达到用量限额")
         || trimmed.contains("已达到上限")
         || trimmed.contains("已達到用量限額")
         || trimmed.contains("已達到上限")
+        || trimmed.contains("已达用量限制")
+        || trimmed.contains("已達用量限制")
         || trimmed.contains("用量已达上限")
         || trimmed.contains("达到使用上限")
+        || trimmed.contains("提高用量限额")
+        || trimmed.contains("提高用量上限")
+        || trimmed.contains("升级即可解锁")
+        || trimmed.contains("升級可解鎖")
 }
 
 private func isModelWordBoundaryTailAX(_ tail: Substring) -> Bool {
@@ -7311,6 +7421,13 @@ func extractLeadingGeminiModelTokenAX(_ raw: String) -> GeminiModelKindAX? {
         return .auto
     }
     return nil
+}
+
+func isNextModelMenuItemTitleAX(_ label: String) -> Bool {
+    let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return false }
+    let lower = trimmed.lowercased()
+    return lower == "next model" || trimmed == "下一个模型" || trimmed == "下一個模型"
 }
 
 func isModelSelectorToolbarButtonAX(
@@ -7421,7 +7538,7 @@ private func parsePeriodicTableActionButtonAX(_ text: String) -> (model: GeminiM
         return (.auto, true)
     }
 
-    let quoteChars = CharacterSet(charactersIn: "\"\u{201C}\u{201D}'\u{2018}\u{2019} •·-:")
+    let quoteChars = CharacterSet(charactersIn: "\"\u{201C}\u{201D}'\u{2018}\u{2019} •·-:「」")
     for prefix in ["switch to ", "use ", "try the latest • ", "try the latest, ", "try the latest - ", "try the latest "] {
         if lower.hasPrefix(prefix) {
             let rest = String(t.dropFirst(prefix.count)).trimmingCharacters(in: quoteChars)
@@ -7436,7 +7553,7 @@ private func parsePeriodicTableActionButtonAX(_ text: String) -> (model: GeminiM
             return (m, true)
         }
     }
-    for zhPrefix in ["切换到", "切換到", "使用", "试用最新", "试着用最新", "体验最新"] {
+    for zhPrefix in ["切换到", "切換到", "切換至", "使用", "试用最新", "试着用最新", "体验最新版", "体验最新", "試試最新模型", "體驗最新"] {
         if t.hasPrefix(zhPrefix) {
             let rest = String(t.dropFirst(zhPrefix.count)).trimmingCharacters(in: quoteChars)
             if let m = parseRequestedGeminiModelAX(rest) {
@@ -7511,15 +7628,21 @@ func classifyModelPopoverNodeAX(
     let fullBlob = ([ident] + allSegments).joined(separator: " ")
     let hasQuotaSignal = textIndicatesModelQuotaReachedAX(fullBlob)
 
-    // 1. Periodic Table -> List View toggle button ('List view' / '列表视图' / PERIODIC_TABLE_COMPACT_LIST_VIEW)
+    // 1. Periodic Table -> List View toggle button ('List view' / '列表视图' / 'Switch back to standard model list' / PERIODIC_TABLE_COMPACT_LIST_VIEW)
     let idLower = ident.lowercased()
     if idLower.contains("periodic_table_compact_list_view") || idLower.contains("compact_list_view") {
         return ModelPopoverNodeClassificationAX(kind: .listViewSwitch, matchedModel: nil, isQuotaLimited: false)
     }
+    let hasModelSegment = allSegments.contains { isExactOrHeaderModelSegmentAX($0) != nil }
     for seg in allSegments {
         let low = seg.lowercased()
-        if low == "list view" || seg == "列表视图" || seg == "清單檢視" {
-            if allSegments.count <= 3 {
+        if low == "list view"
+            || seg == "列表视图"
+            || seg == "清單檢視"
+            || low.contains("standard model list")
+            || seg.contains("标准模型列表")
+            || seg.contains("標準模型清單") {
+            if allSegments.count <= 6 && !hasModelSegment {
                 return ModelPopoverNodeClassificationAX(kind: .listViewSwitch, matchedModel: nil, isQuotaLimited: false)
             }
         }
@@ -7618,6 +7741,88 @@ func findModelSelectorButtonAX(in window: AXUIElement) -> (button: AXUIElement, 
     return (btn, fallbackLabel, nil)
 }
 
+func cycleModelViaMenuBarAX(
+    in window: AXUIElement,
+    axApp: AXUIElement,
+    targetModel: GeminiModelKindAX,
+    maxSteps: Int = 8
+) -> (ok: Bool, cycledModels: [GeminiModelKindAX]) {
+    if let cur = findModelSelectorButtonAX(in: window), cur.activeModel == targetModel {
+        return (true, [targetModel])
+    }
+    guard let mbObj = attr(axApp, "AXMenuBar"), CFGetTypeID(mbObj) == AXUIElementGetTypeID() else {
+        return (false, [])
+    }
+    let mb = mbObj as! AXUIElement
+    var nextItem: AXUIElement? = nil
+    if let topItems = attr(mb, "AXChildren") as? [AXUIElement] {
+        for mbItem in topItems {
+            let (t, d) = copyTitleAndDesc(mbItem)
+            let mt = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
+            if mt == "Apple" || mt == "" { continue }
+            if let hit = axFindFirst(mbItem, maxDepth: 5, maxNodes: 250, pred: { el, role, _ in
+                guard role == "AXMenuItem" && isElementEnabled(el) else { return false }
+                let (it, idesc) = copyTitleAndDesc(el)
+                return isNextModelMenuItemTitleAX(it) || isNextModelMenuItemTitleAX(idesc)
+            }) {
+                nextItem = hit
+                break
+            }
+        }
+    }
+    if nextItem == nil {
+        nextItem = axFindFirst(mb, maxDepth: 6, maxNodes: 500, pred: { el, role, _ in
+            guard role == "AXMenuItem" && isElementEnabled(el) else { return false }
+            let (it, idesc) = copyTitleAndDesc(el)
+            return isNextModelMenuItemTitleAX(it) || isNextModelMenuItemTitleAX(idesc)
+        })
+    }
+    guard let menuItem = nextItem else {
+        return (false, [])
+    }
+
+    var cycledModels: [GeminiModelKindAX] = []
+    var seenLabels: Set<String> = []
+    for _ in 0..<maxSteps {
+        let beforeInfo = findModelSelectorButtonAX(in: window)
+        let prevLabel = beforeInfo?.label ?? ""
+        if !prevLabel.isEmpty {
+            seenLabels.insert(prevLabel)
+        }
+        if let pm = beforeInfo?.activeModel, !cycledModels.contains(pm) {
+            cycledModels.append(pm)
+        }
+        let pressErr = AXUIElementPerformAction(menuItem, "AXPress" as CFString)
+        if pressErr != .success && pressErr != .cannotComplete {
+            break
+        }
+        var changedInfo: (button: AXUIElement, label: String, activeModel: GeminiModelKindAX?)? = nil
+        _ = axWaitUntil(timeoutSec: 0.7, intervalMs: 35) {
+            if let cur = findModelSelectorButtonAX(in: window), cur.label != prevLabel {
+                changedInfo = cur
+                return true
+            }
+            return false
+        }
+        let curInfo = changedInfo ?? findModelSelectorButtonAX(in: window)
+        guard let cur = curInfo, cur.label != prevLabel else {
+            break
+        }
+        if let cm = cur.activeModel {
+            if !cycledModels.contains(cm) {
+                cycledModels.append(cm)
+            }
+            if cm == targetModel {
+                return (true, cycledModels)
+            }
+        }
+        if !cur.label.isEmpty && seenLabels.contains(cur.label) {
+            break
+        }
+    }
+    return (false, cycledModels)
+}
+
 func selectModelNativeAX(
     in window: AXUIElement,
     axApp: AXUIElement,
@@ -7631,6 +7836,13 @@ func selectModelNativeAX(
         return (false, "ax_failed", nil, "model selector button not found in Task mode")
     }
     if initialBtnInfo.activeModel == requestedModel {
+        return (true, "ok", requestedModel.rawValue, nil)
+    }
+
+    // a2) 优先通过菜单栏 Edit -> Next model 纯后台步进切换，彻底绕开周期表弹窗与焦点争夺
+    let menuCycleRes = cycleModelViaMenuBarAX(in: window, axApp: axApp, targetModel: requestedModel)
+    if menuCycleRes.ok {
+        cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
         return (true, "ok", requestedModel.rawValue, nil)
     }
 
@@ -7843,11 +8055,33 @@ func selectModelNativeAX(
     ]
 
     var openedScan: ModelPopupScanAX? = nil
+    var lastOpenedContainersCount = 0
     for mode in openModes {
         if let cur = findModelSelectorButtonAX(in: window), cur.activeModel == requestedModel {
             cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
             return (true, "ok", requestedModel.rawValue, nil)
         }
+
+        var latestScan = ModelPopupScanAX()
+        func checkModelPopupAppeared() -> Bool {
+            let res = scanModelPopupContainers(for: requestedModel)
+            lastOpenedContainersCount = res.containers.count
+            latestScan = res.scan
+            return !res.containers.isEmpty && (
+                latestScan.alreadyActiveHit != nil
+                || latestScan.switchActionHit != nil
+                || latestScan.listRowHit != nil
+                || latestScan.periodicTileHit != nil
+                || latestScan.listViewSwitchEl != nil
+            )
+        }
+
+        // 若上次未能关闭的模型弹窗/周期表仍处于打开状态，直接复用，绝不再点按钮反向关掉！
+        if checkModelPopupAppeared() {
+            openedScan = latestScan
+            break
+        }
+
         cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
         usleep(60_000)
 
@@ -7866,20 +8100,12 @@ func selectModelNativeAX(
         if btnInfo.activeModel == requestedModel {
             return (true, "ok", requestedModel.rawValue, nil)
         }
+        if checkModelPopupAppeared() {
+            openedScan = latestScan
+            break
+        }
         _ = pressElementOrCenterAX(btnInfo.button)
 
-        var latestScan = ModelPopupScanAX()
-        func checkModelPopupAppeared() -> Bool {
-            let res = scanModelPopupContainers(for: requestedModel)
-            latestScan = res.scan
-            return !res.containers.isEmpty && (
-                latestScan.alreadyActiveHit != nil
-                || latestScan.switchActionHit != nil
-                || latestScan.listRowHit != nil
-                || latestScan.periodicTileHit != nil
-                || latestScan.listViewSwitchEl != nil
-            )
-        }
         var appeared = axWaitUntil(timeoutSec: mode.activateApp ? 1.0 : 2.2, intervalMs: 60) {
             checkModelPopupAppeared()
         }
@@ -7900,7 +8126,7 @@ func selectModelNativeAX(
         if let cur = findModelSelectorButtonAX(in: window), cur.activeModel == requestedModel {
             return (true, "ok", requestedModel.rawValue, nil)
         }
-        return (false, "ax_failed", nil, "model selector popover did not open for '\(requestedModel.rawValue)'")
+        return (false, "ax_failed", nil, "model selector popover did not open for '\(requestedModel.rawValue)' (containers=\(lastOpenedContainersCount))")
     }
 
     // c) 若弹出的是元素周期表视图且存在 'List view' / '列表视图' 按钮，优先切回标准列表视图以便直接检出限额与一键点选
@@ -7910,13 +8136,20 @@ func selectModelNativeAX(
        let listViewBtn = activeScan.listViewSwitchEl {
         _ = pressElementOrCenterAX(listViewBtn)
         usleep(220_000)
+        var latestAfterListSwitch: ModelPopupScanAX? = nil
         _ = axWaitUntil(timeoutSec: 1.2, intervalMs: 60) {
             let refreshed = scanModelPopupContainers(for: requestedModel).scan
             if refreshed.listRowHit != nil || refreshed.switchActionHit != nil || refreshed.alreadyActiveHit != nil || refreshed.periodicTileHit != nil {
-                activeScan = refreshed
+                latestAfterListSwitch = refreshed
                 return refreshed.listRowHit != nil || refreshed.switchActionHit != nil || refreshed.alreadyActiveHit != nil
             }
             return false
+        }
+        if let updated = latestAfterListSwitch {
+            activeScan = updated
+        } else {
+            activeScan.periodicTileHit = nil
+            activeScan = scanModelPopupContainers(for: requestedModel).scan
         }
     }
 
@@ -7977,8 +8210,19 @@ func selectModelNativeAX(
             }
             _ = axWaitUntil(timeoutSec: 1.8, intervalMs: 70) { pollTileTransition() }
             if !switchedNow && detailScan == nil {
-                _ = postCenterClickCGEventAX(tileHit.pressEl, targetPID: app.processIdentifier)
-                _ = axWaitUntil(timeoutSec: 1.2, intervalMs: 70) { pollTileTransition() }
+                if !didElevateFocus {
+                    if snapshot == nil {
+                        snapshot = captureDesktopSnapshotAX(app: app, window: window)
+                    }
+                    prepareWindowForModalPopupAX(app: app, axApp: axApp, window: window, activateApp: true)
+                    didElevateFocus = true
+                }
+                if let freshTile = scanModelPopupContainers(for: targetModel).scan.periodicTileHit {
+                    _ = postCenterClickCGEventAX(freshTile.pressEl, targetPID: app.processIdentifier)
+                } else {
+                    _ = postCenterClickCGEventAX(tileHit.pressEl, targetPID: app.processIdentifier)
+                }
+                _ = axWaitUntil(timeoutSec: 1.4, intervalMs: 70) { pollTileTransition() }
             }
             if switchedNow {
                 return (true, false, nil)
@@ -8019,6 +8263,10 @@ func selectModelNativeAX(
 
     // 若显式开启了 IGNORE_QUOTA 且目标模型因限额不可点，尝试兜底切换到 Hydrogen
     if ignoreQuota && requestedModel != .hydrogen {
+        cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
+        if cycleModelViaMenuBarAX(in: window, axApp: axApp, targetModel: .hydrogen).ok {
+            return (true, "ok", GeminiModelKindAX.hydrogen.rawValue, nil)
+        }
         let hydScan = scanModelPopupContainers(for: .hydrogen).scan
         let hydOutcome = attemptSelectTarget(.hydrogen, scan: hydScan)
         if hydOutcome.ok {
@@ -10378,6 +10626,44 @@ func runHealthAndMountSelfTest() -> Bool {
         homeDir: "/Users/lincoln.law"
     )
     check(dedupMount == ["/Users/lincoln.law", "/Volumes/ORICO/repo", "/opt/homebrew"], "H73 computeRequiredMountFolders 自动去重已被先序目录覆盖的 extraDirs 子目录")
+    check(
+        !shouldDescendAsScrollDocumentContainerAX(
+            parentRole: "AXScrollArea",
+            role: "AXGroup",
+            supportsPress: true,
+            hasDirectTextOrImageLeaves: false,
+            hasMultipleChildRows: true
+        )
+            && !shouldDescendAsScrollDocumentContainerAX(
+                parentRole: "AXScrollArea",
+                role: "AXGroup",
+                supportsPress: false,
+                hasDirectTextOrImageLeaves: true,
+                hasMultipleChildRows: false
+            )
+            && shouldDescendAsScrollDocumentContainerAX(
+                parentRole: "AXScrollArea",
+                role: "AXGroup",
+                supportsPress: false,
+                hasDirectTextOrImageLeaves: false,
+                hasMultipleChildRows: true
+            )
+            && !shouldDescendAsScrollDocumentContainerAX(
+                parentRole: "AXScrollArea",
+                role: "AXStaticText",
+                supportsPress: false,
+                hasDirectTextOrImageLeaves: false,
+                hasMultipleChildRows: false
+            )
+            && !shouldDescendAsScrollDocumentContainerAX(
+                parentRole: "AXScrollArea",
+                role: "AXScrollBar",
+                supportsPress: false,
+                hasDirectTextOrImageLeaves: false,
+                hasMultipleChildRows: false
+            ),
+        "H74 AXScrollArea 下透明 FlippedDocumentView 时 ClosureMenuItemView 行绝不当作容器跳过"
+    )
 
     if failures.isEmpty {
         print("selftest-health: \(checks) checks PASSED")
@@ -10625,6 +10911,99 @@ func runModelSelectorSelfTest() -> Bool {
         ctaTryBullet.kind == .switchAction && ctaTryBullet.matchedModel == .carbon && !ctaTryBullet.isQuotaLimited
             && ctaTryComma.kind == .switchAction && ctaTryComma.matchedModel == .neon && !ctaTryComma.isQuotaLimited,
         "M22 PERIODIC_TABLE_CTA_TRY_LATEST ('Try the latest • Carbon' / 'Try the latest, Neon') 动作按钮识别"
+    )
+
+    check(
+        isNextModelMenuItemTitleAX("Next model")
+            && isNextModelMenuItemTitleAX("Next Model")
+            && isNextModelMenuItemTitleAX("下一个模型")
+            && isNextModelMenuItemTitleAX("下一個模型")
+            && !isNextModelMenuItemTitleAX("Previous model")
+            && !isNextModelMenuItemTitleAX("New chat"),
+        "M23 AXMenuBar 'Edit -> Next model' 多语言菜单项识别"
+    )
+
+    let listSwitchWithHelp = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "List view",
+        desc: "",
+        help: "Switch back to standard model list",
+        enabled: true,
+        childTexts: ["List view", "Compact", "Switch back to standard model list", "Icon"],
+        targetModel: .neon
+    )
+    let listSwitchZhHelp = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "",
+        desc: "列表视图",
+        help: "切换回标准模型列表",
+        enabled: true,
+        childTexts: ["列表视图", "标准视图", "切换回标准模型列表", "Button"],
+        targetModel: .neon
+    )
+    check(
+        listSwitchWithHelp.kind == .listViewSwitch && listSwitchZhHelp.kind == .listViewSwitch,
+        "M24 超过 3 段文本且含 AXHelp 的 'List view' 切换按钮准确识别"
+    )
+
+    let ctaZhCnTry = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "体验最新版 • Neon",
+        desc: "",
+        enabled: true,
+        targetModel: .neon
+    )
+    let ctaZhTwTry = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "試試最新模型 • Carbon",
+        desc: "",
+        enabled: true,
+        targetModel: .carbon
+    )
+    let ctaZhTwSwitch = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "切換至「Neon」",
+        desc: "",
+        enabled: true,
+        targetModel: .neon
+    )
+    let upsellTile = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Neon, atomic number 10, Gemini model, upgrade to unlock",
+        desc: "",
+        enabled: true,
+        targetModel: .neon
+    )
+    let quotaGetMore = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "Switch to Neon",
+        desc: "Get more usage",
+        enabled: true,
+        targetModel: .neon
+    )
+    let quotaZhTw = classifyModelPopoverNodeAX(
+        role: "AXButton",
+        ident: "",
+        title: "切換至「Neon」",
+        desc: "已達用量限制",
+        enabled: true,
+        targetModel: .neon
+    )
+    check(
+        ctaZhCnTry.kind == .switchAction && ctaZhCnTry.matchedModel == .neon && !ctaZhCnTry.isQuotaLimited
+            && ctaZhTwTry.kind == .switchAction && ctaZhTwTry.matchedModel == .carbon && !ctaZhTwTry.isQuotaLimited
+            && ctaZhTwSwitch.kind == .switchAction && ctaZhTwSwitch.matchedModel == .neon && !ctaZhTwSwitch.isQuotaLimited
+            && upsellTile.kind == .periodicTile && upsellTile.isQuotaLimited
+            && quotaGetMore.kind == .switchAction && quotaGetMore.isQuotaLimited
+            && quotaZhTw.kind == .switchAction && quotaZhTw.isQuotaLimited,
+        "M25 简繁 Periodic Table CTA 与限额/解锁提示识别"
     )
 
     if failures.isEmpty {
