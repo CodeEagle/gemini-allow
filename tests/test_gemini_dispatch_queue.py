@@ -6046,6 +6046,30 @@ class ModelAndReviewChainTests(unittest.TestCase):
         self.assertEqual(rc_again, 2)
         self.assertIn("terminal status", res_again["error"])
 
+
+class TestGemini1159FolderDialogCompatibility(unittest.TestCase):
+    def test_thread_allow_labels_present(self):
+        expected = {
+            "allow for thread",
+            "allow for this thread",
+            "在此会话中允许",
+            "在此會話中允許",
+            "本会话允许",
+            "本會話允許",
+            "允许此会话使用",
+            "允許此會話使用",
+        }
+        self.assertTrue(expected.issubset(q.PRIMARY_ALLOW_PERMISSION_LABELS_LOWER))
+
+    def test_swift_dialog_guards_and_selftest_present(self):
+        swift_path = Path(__file__).resolve().parent.parent / "sources" / "gemini-allow.swift"
+        src = swift_path.read_text(encoding="utf-8")
+        self.assertIn("func evaluateFolderOrPermissionDialogAX(", src)
+        self.assertIn("isModalDialogWindowRoleAX(role: role, subrole: subrole)", src)
+        self.assertIn("func drainPendingFolderDialogsAX(", src)
+        self.assertIn("func sweepSystemTCCFolderDialogAX(", src)
+        self.assertIn("--selftest-folder-dialog", src)
+
 if __name__ == "__main__":
     unittest.main()
 

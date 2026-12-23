@@ -1331,6 +1331,14 @@ PRIMARY_ALLOW_PERMISSION_LABELS_LOWER = {
     "在這個對話中允許",
     "允許此對話使用",
     "allow for this chat",
+    "allow for thread",
+    "allow for this thread",
+    "在此会话中允许",
+    "在此會話中允許",
+    "本会话允许",
+    "本會話允許",
+    "允许此会话使用",
+    "允許此會話使用",
 }
 
 CONDITIONAL_CONTINUE_PERMISSION_LABELS_LOWER = {

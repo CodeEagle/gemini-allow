@@ -45,6 +45,7 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
       --selftest-events     Run offline self-tests for SQLite watermarks, any-chat reconnect & event dedup.
       --selftest-health     Run offline self-tests for authorized folder resolution, backup-limit card & app health monitor.
       --selftest-model      Run offline self-tests for native AX ModelSelectorView parsing, matching & quota detection.
+      --selftest-folder-dialog Run offline self-tests for Gemini 1.159.4+ folder access dialog & safety veto classifier.
       -h, --help            Show this help message.
 
     Control:
@@ -594,8 +595,183 @@ let primaryAllowConfirmationLabelsLower: Set<String> = [
     "允许", "允許", "allow",
     "允许一次", "允許一次", "allow once",
     "始终允许", "一律允許", "always allow",
-    "在此对话中允许", "在這個對話中允許", "允許此對話使用", "allow for this chat"
+    "在此对话中允许", "在這個對話中允許", "允許此對話使用", "allow for this chat",
+    "allow for thread", "allow for this thread",
+    "在此会话中允许", "在此會話中允許", "本会话允许", "本會話允許",
+    "允许此会话使用", "允許此會話使用"
 ]
+
+enum FolderOrPermissionDialogDecision: Equatable {
+    case click(buttonIndex: Int, reason: String)
+    case dismiss(buttonIndex: Int, reason: String)
+    case ignore(reason: String)
+}
+
+let folderDialogDestructiveBlacklistLower: [String] = [
+    "delete", "删除", "刪除",
+    "remove", "移除",
+    "disconnect", "取消关联", "取消關聯", "断开", "斷開",
+    "quit", "退出",
+    "reset", "重置",
+    "sign out", "退出登录", "退出登錄", "登出",
+    "clear", "清除",
+    "erase", "抹掉",
+    "trash", "废纸篓", "廢紙簍"
+]
+
+let folderDialogContextKeywordsLower: [String] = [
+    "allow gemini to access files in",
+    "要允许 gemini 访问", "要允許 gemini 訪問", "要允許 gemini 存取",
+    "work on tasks with this folder",
+    "处理与此文件夹相关的任务", "處理與此資料夾相關的任務",
+    "important system folder",
+    "重要系统文件夹", "重要系統資料夾",
+    "public cloud drive",
+    "公有云端硬盘", "公有雲端硬碟",
+    "let gemini use all files and folders",
+    "all files and folders on this mac",
+    "要允许 gemini 使用此 mac 上的所有文件和文件夹",
+    "使用此 mac 上的所有文件和文件夹",
+    "使用此 mac 上的所有檔案與資料夾",
+    "allow access to folders",
+    "允许访问文件夹", "允許存取資料夾", "允許訪問資料夾",
+    "allow gemini to access files in this folder",
+    "allow access to ",
+    "要授予对", "要授予對",
+    "allow gemini to see and control",
+    "要允许 gemini 为完成任务而查看和控制",
+    "search your folders",
+    "搜索您的文件夹", "搜尋您的資料夾"
+]
+
+let folderDialogOnboardingKeywordsLower: [String] = [
+    "try connecting a folder",
+    "尝试关联文件夹", "嘗試關聯資料夾"
+]
+
+let folderDialogNeverClickLabelsLower: Set<String> = [
+    "start new task", "开始新任务", "開始新任務"
+]
+
+let folderDialogContextGatedAllowLabelsLower: Set<String> = [
+    "continue", "继续", "繼續",
+    "add folder", "添加文件夹", "加入資料夾", "添加資料夾",
+    "turn on", "开启", "開啟",
+    "connect", "连接", "連接",
+    "trust", "信任"
+]
+
+let folderDialogSystemTCCOkLabelsLower: Set<String> = [
+    "ok", "好", "确定", "確定"
+]
+
+let folderDialogOnboardingDismissLabelsLower: Set<String> = [
+    "dismiss", "close", "关闭", "關閉", "not now", "以后再说", "以後再說", "稍后", "稍後", "got it", "知道了"
+]
+
+func normalizeDialogTextForMatch(_ raw: String) -> String {
+    return normalizeButtonInlineSpaces(raw)
+        .replacingOccurrences(of: "“", with: "\"")
+        .replacingOccurrences(of: "”", with: "\"")
+        .lowercased()
+}
+
+func evaluateFolderOrPermissionDialogAX(
+    title: String,
+    body: String,
+    buttons: [String],
+    buttonHelps: [String] = [],
+    isSystemTCC: Bool = false
+) -> FolderOrPermissionDialogDecision {
+    let combined = normalizeDialogTextForMatch(title + " " + body)
+    guard !buttons.isEmpty else { return .ignore(reason: "no_buttons") }
+
+    // 1. Negative blacklist veto (highest priority — never auto-click destructive dialogs)
+    for bad in folderDialogDestructiveBlacklistLower {
+        if combined.contains(bad) {
+            return .ignore(reason: "blacklist_veto:\(bad)")
+        }
+    }
+
+    // 2. Onboarding bubble safe dismiss ("Try connecting a folder")
+    if !isSystemTCC && folderDialogOnboardingKeywordsLower.contains(where: { combined.contains($0) }) {
+        for (idx, rawLabel) in buttons.enumerated() {
+            let base = stripPermissionShortcutBadge(normalizeButtonInlineSpaces(rawLabel)).base.lowercased()
+            if folderDialogOnboardingDismissLabelsLower.contains(base) {
+                return .dismiss(buttonIndex: idx, reason: "onboarding_connect_folder")
+            }
+        }
+        return .ignore(reason: "onboarding_no_dismiss_button")
+    }
+
+    // 3. Positive folder / disk access context check
+    let isFolderOrDiskContext: Bool
+    if isSystemTCC {
+        let mentionsGemini = combined.contains("gemini")
+        let tccAccessTerms = [
+            "folder", "files", "file", "desktop", "documents", "downloads",
+            "文件夹", "資料夾", "文件", "檔案", "桌面", "文稿", "下载", "下載",
+            "access", "访问", "存取", "訪問"
+        ]
+        isFolderOrDiskContext = mentionsGemini && tccAccessTerms.contains(where: { combined.contains($0) })
+    } else {
+        let helpJoined = normalizeDialogTextForMatch(buttonHelps.joined(separator: " "))
+        let combinedWithHelp = combined + " " + helpJoined
+        let hitBase = folderDialogContextKeywordsLower.contains(where: { kw in
+            if kw == "allow access to " {
+                return combinedWithHelp.contains("allow access to ") && (combinedWithHelp.contains("?") || combinedWithHelp.contains("？") || combinedWithHelp.contains("folder"))
+            }
+            if kw == "要授予对" {
+                return combinedWithHelp.contains("要授予对") && combinedWithHelp.contains("访问权限")
+            }
+            if kw == "要授予對" {
+                return combinedWithHelp.contains("要授予對") && (combinedWithHelp.contains("存取權限") || combinedWithHelp.contains("訪問權限"))
+            }
+            return combinedWithHelp.contains(kw)
+        })
+        isFolderOrDiskContext = hitBase
+    }
+
+    // Normalize candidate button labels
+    var hasDenySibling = false
+    var normalizedBtns: [(idx: Int, base: String, help: String, isDeny: Bool)] = []
+    for (idx, rawLabel) in buttons.enumerated() {
+        let helpRaw = idx < buttonHelps.count ? buttonHelps[idx] : ""
+        let normHelp = normalizeDialogTextForMatch(helpRaw)
+        let norm = normalizeButtonInlineSpaces(rawLabel)
+        let base = stripPermissionShortcutBadge(norm).base.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isDeny = exactDenyConfirmationLabelsLower.contains(base)
+            || folderDialogNeverClickLabelsLower.contains(base)
+        if exactDenyConfirmationLabelsLower.contains(base) {
+            hasDenySibling = true
+        }
+        normalizedBtns.append((idx, base, normHelp, isDeny))
+    }
+
+    // 4. Tier 1: Explicit allow confirmation button (requires folder context OR paired deny sibling in non-TCC dialog)
+    if isFolderOrDiskContext || (!isSystemTCC && hasDenySibling) {
+        for cand in normalizedBtns where !cand.isDeny {
+            if primaryAllowConfirmationLabelsLower.contains(cand.base) {
+                return .click(buttonIndex: cand.idx, reason: isSystemTCC ? "tcc_allow" : "dialog_allow")
+            }
+        }
+    }
+
+    // 5. Tier 2: Context-gated verbs ("Continue", "Add folder", "Turn on", "Connect", "Trust", or TCC "OK")
+    // STRICT: Only allowed when dialog text explicitly matches folder/disk access authorization semantics.
+    if isFolderOrDiskContext {
+        for cand in normalizedBtns where !cand.isDeny {
+            if folderDialogContextGatedAllowLabelsLower.contains(cand.base) {
+                return .click(buttonIndex: cand.idx, reason: "folder_context_confirm:\(cand.base)")
+            }
+            if isSystemTCC && folderDialogSystemTCCOkLabelsLower.contains(cand.base) {
+                return .click(buttonIndex: cand.idx, reason: "tcc_ok:\(cand.base)")
+            }
+        }
+    }
+
+    return .ignore(reason: isFolderOrDiskContext ? "no_matching_confirm_button" : "not_folder_permission_dialog")
+}
 
 let conditionalContinueAllowLabelsLower: Set<String> = [
     "继续", "繼續", "continue"
@@ -4073,9 +4249,13 @@ func isFastAuxiliaryPopupWindowAX(_ node: AXUIElement, mainWindow: AXUIElement?)
     if let mw = mainWindow, CFEqual(node, mw) {
         return false
     }
+    let role = str(node, "AXRole")
     let ident = str(node, "AXIdentifier")
     let wt = str(node, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
     let subrole = str(node, "AXSubrole")
+    if isModalDialogWindowRoleAX(role: role, subrole: subrole) {
+        return false
+    }
     if ident == "open-panel"
         || isSettingsWindowTitle(wt)
         || wt == "Open"
@@ -4106,12 +4286,19 @@ func cancelAllMenus(in roots: [AXUIElement], targetPID: pid_t? = nil) {
     let mainWin = roots.first(where: { str($0, "AXRole") == "AXWindow" })
     var sawAuxWindow = false
     var sawUnclosedPopover = false
+    var sawModalDialog = false
     for root in roots {
-        if str(root, "AXRole") == "AXApplication" {
+        let rootRole = str(root, "AXRole")
+        if rootRole == "AXApplication" {
             if let appChildren = attr(root, "AXChildren") as? [AXUIElement] {
                 for c in appChildren {
                     let (r, ident, err) = copyRoleAndId(c)
                     if err != .success { continue }
+                    let sr = str(c, "AXSubrole")
+                    if isModalDialogWindowRoleAX(role: r, subrole: sr) {
+                        sawModalDialog = true
+                        continue
+                    }
                     if (r == "AXMenu" || r == "AXPopover") && !ident.hasPrefix("sidebar.conversation.") {
                         if AXUIElementPerformAction(c, "AXCancel" as CFString) != .success {
                             sawUnclosedPopover = true
@@ -4123,9 +4310,28 @@ func cancelAllMenus(in roots: [AXUIElement], targetPID: pid_t? = nil) {
                 }
             }
             if let appWins = attr(root, "AXWindows") as? [AXUIElement] {
-                for w in appWins where isFastAuxiliaryPopupWindowAX(w, mainWindow: mainWin) {
-                    sawAuxWindow = true
-                    _ = AXUIElementPerformAction(w, "AXCancel" as CFString)
+                for w in appWins {
+                    let wr = str(w, "AXRole")
+                    let wsr = str(w, "AXSubrole")
+                    if isModalDialogWindowRoleAX(role: wr, subrole: wsr) {
+                        sawModalDialog = true
+                        continue
+                    }
+                    if isFastAuxiliaryPopupWindowAX(w, mainWindow: mainWin) {
+                        sawAuxWindow = true
+                        _ = AXUIElementPerformAction(w, "AXCancel" as CFString)
+                    }
+                }
+            }
+        } else if rootRole == "AXWindow" {
+            if let kids = attr(root, "AXChildren") as? [AXUIElement] {
+                for k in kids {
+                    let kr = str(k, "AXRole")
+                    let ksr = str(k, "AXSubrole")
+                    if isModalDialogWindowRoleAX(role: kr, subrole: ksr) {
+                        sawModalDialog = true
+                        break
+                    }
                 }
             }
         }
@@ -4136,7 +4342,7 @@ func cancelAllMenus(in roots: [AXUIElement], targetPID: pid_t? = nil) {
             }
         }
     }
-    if (sawAuxWindow || sawUnclosedPopover), let pid = targetPID {
+    if (sawAuxWindow || sawUnclosedPopover), !sawModalDialog, let pid = targetPID {
         postKeyComboCGEvent(keyCode: 53, flags: [], targetPID: pid, useHID: false)
     }
 }
@@ -6618,7 +6824,175 @@ func findOpenPanelOKButtonAX(axApp: AXUIElement, geminiPID: pid_t, mainWindow: A
     return nil
 }
 
-func handleFolderAllowSheetAX(window: AXUIElement, expectedBasename: String, minExpectedCount: Int = 0) -> (ok: Bool, error: String?) {
+func collectFolderDialogCandidatesAX(in window: AXUIElement, axApp: AXUIElement? = nil) -> [AXUIElement] {
+    var dialogs: [AXUIElement] = []
+    func appendUnique(_ el: AXUIElement) {
+        if !dialogs.contains(where: { CFEqual($0, el) }) {
+            dialogs.append(el)
+        }
+    }
+    // 1. Standalone NSAlert / modal windows on axApp.AXWindows (Gemini 1.159.4+)
+    if let appEl = axApp, let wins = attr(appEl, "AXWindows") as? [AXUIElement] {
+        for w in wins where !CFEqual(w, window) {
+            let (r, _, err) = copyRoleAndId(w)
+            if err != .success { continue }
+            let sr = str(w, "AXSubrole")
+            if isModalDialogWindowRoleAX(role: r, subrole: sr) {
+                appendUnique(w)
+            }
+        }
+    }
+    // 2. Direct AXSheet / AXDialog children on window
+    if let kids = attr(window, "AXChildren") as? [AXUIElement] {
+        for k in kids {
+            let (r, _, err) = copyRoleAndId(k)
+            if err != .success { continue }
+            let sr = str(k, "AXSubrole")
+            if isModalDialogWindowRoleAX(role: r, subrole: sr) {
+                appendUnique(k)
+            }
+        }
+    }
+    // 3. Bounded subtree search excluding sidebar & transcript with generous budget
+    if let sh = axFindFirst(
+        window,
+        maxDepth: 8,
+        maxNodes: 800,
+        skipLargeMessageScroll: true,
+        skipSidebarOutline: true,
+        pred: { el, role, _ in
+            let sr = str(el, "AXSubrole")
+            return isModalDialogWindowRoleAX(role: role, subrole: sr)
+        }
+    ) {
+        appendUnique(sh)
+    }
+    return dialogs
+}
+
+func tryResolveFolderOrPermissionDialogAX(
+    in dialogEl: AXUIElement,
+    isSystemTCC: Bool = false,
+    allowRejectionDismiss: Bool = false
+) -> (acted: Bool, label: String?, reason: String?, rejected: String?) {
+    let dialogTitle = str(dialogEl, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+    let textNodes = axFindAllMatching(dialogEl, maxDepth: 7, maxNodes: 140, pred: { _, role, _ in
+        role == "AXStaticText"
+    })
+    let bodyText = textNodes
+        .map { copyStaticText($0) }
+        .filter { !$0.isEmpty }
+        .joined(separator: " ")
+
+    let sheetButtons = axFindAllMatching(dialogEl, maxDepth: 8, maxNodes: 160, pred: { el, role, _ in
+        role == "AXButton" && isElementEnabled(el)
+    })
+    guard !sheetButtons.isEmpty else {
+        return (false, nil, "no_buttons", nil)
+    }
+
+    var buttonLabels: [String] = []
+    var buttonHelps: [String] = []
+    for btn in sheetButtons {
+        let (t, d) = copyTitleAndDesc(btn)
+        let label = t.isEmpty ? d : t
+        buttonLabels.append(label)
+        buttonHelps.append(str(btn, "AXHelp"))
+    }
+
+    let decision = evaluateFolderOrPermissionDialogAX(
+        title: dialogTitle,
+        body: bodyText,
+        buttons: buttonLabels,
+        buttonHelps: buttonHelps,
+        isSystemTCC: isSystemTCC
+    )
+
+    switch decision {
+    case .click(let idx, let reason):
+        let chosen = sheetButtons[idx]
+        let chosenLabel = buttonLabels[idx]
+        let err = AXUIElementPerformAction(chosen, "AXPress" as CFString)
+        if err == .success || err == .cannotComplete {
+            return (true, chosenLabel, reason, nil)
+        }
+        return (false, chosenLabel, "press_failed:\(err.rawValue)", nil)
+    case .dismiss(let idx, let reason):
+        let chosen = sheetButtons[idx]
+        let chosenLabel = buttonLabels[idx]
+        let err = AXUIElementPerformAction(chosen, "AXPress" as CFString)
+        if err == .success || err == .cannotComplete {
+            return (true, chosenLabel, reason, nil)
+        }
+        return (false, chosenLabel, "dismiss_failed:\(err.rawValue)", nil)
+    case .ignore(let reason):
+        if reason.hasPrefix("blacklist_veto:") {
+            return (false, nil, reason, nil)
+        }
+        if allowRejectionDismiss && !isSystemTCC && reason == "not_folder_permission_dialog" {
+            let hasDenySibling = buttonLabels.contains { raw in
+                let base = stripPermissionShortcutBadge(normalizeButtonInlineSpaces(raw)).base.lowercased()
+                return exactDenyConfirmationLabelsLower.contains(base)
+            }
+            if !hasDenySibling,
+               !bodyText.isEmpty,
+               let dismissBtn = sheetButtons.first,
+               axFindFirst(dialogEl, maxDepth: 6, maxNodes: 80, pred: { _, role, _ in role == "AXTextField" }) == nil {
+                _ = AXUIElementPerformAction(dismissBtn, "AXPress" as CFString)
+                return (true, buttonLabels.first, "reject_dismiss", "Gemini rejected folder mount: \(bodyText)")
+            }
+        }
+        return (false, nil, reason, nil)
+    }
+}
+
+func sweepSystemTCCFolderDialogAX() -> (acted: Bool, label: String?, reason: String?) {
+    let tccBundleIds: Set<String> = [
+        "com.apple.UserNotificationCenter",
+        "com.apple.coreservices.uiagent"
+    ]
+    for app in NSWorkspace.shared.runningApplications {
+        guard let bid = app.bundleIdentifier, tccBundleIds.contains(bid) else { continue }
+        let ax = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(ax, 0.25)
+        guard let wins = attr(ax, "AXWindows") as? [AXUIElement] else { continue }
+        for w in wins {
+            let res = tryResolveFolderOrPermissionDialogAX(in: w, isSystemTCC: true, allowRejectionDismiss: false)
+            if res.acted {
+                return (true, res.label, res.reason)
+            }
+        }
+    }
+    return (false, nil, nil)
+}
+
+func drainPendingFolderDialogsAX(axApp: AXUIElement, window: AXUIElement, maxPasses: Int = 3) -> Int {
+    var actedCount = 0
+    for _ in 0..<maxPasses {
+        var didActThisPass = false
+        let dialogs = collectFolderDialogCandidatesAX(in: window, axApp: axApp)
+        for d in dialogs {
+            let res = tryResolveFolderOrPermissionDialogAX(in: d, isSystemTCC: false, allowRejectionDismiss: false)
+            if res.acted {
+                actedCount += 1
+                didActThisPass = true
+                usleep(120_000)
+            }
+        }
+        let tccRes = sweepSystemTCCFolderDialogAX()
+        if tccRes.acted {
+            actedCount += 1
+            didActThisPass = true
+            usleep(120_000)
+        }
+        if !didActThisPass {
+            break
+        }
+    }
+    return actedCount
+}
+
+func handleFolderAllowSheetAX(window: AXUIElement, axApp: AXUIElement? = nil, expectedBasename: String, minExpectedCount: Int = 0) -> (ok: Bool, error: String?) {
     var rejectError: String? = nil
     func verifyChipMounted() -> Bool {
         if hasAllFilesAndFoldersChipAX(in: window) { return true }
@@ -6639,57 +7013,34 @@ func handleFolderAllowSheetAX(window: AXUIElement, expectedBasename: String, min
         }
         return st.matchesExpected
     }
-    let attached = axWaitUntil(timeoutSec: 3.0, intervalMs: 60) {
-        if let sh = axFindFirst(window, maxDepth: 6, maxNodes: 200, skipLargeMessageScroll: true, pred: { _, role, _ in role == "AXSheet" }) {
-            let sheetButtons = axFindAllMatching(sh, maxDepth: 7, maxNodes: 140, pred: { el, role, _ in
-                role == "AXButton" && isElementEnabled(el)
-            })
-            var sheetEvals: [(el: AXUIElement, input: ButtonEvalInput)] = []
-            var sheetHasDeny = false
-            for btn in sheetButtons {
-                let (_, ident, _) = copyRoleAndId(btn)
-                let (t, d) = copyTitleAndDesc(btn)
-                let bIn = makeAXButtonEvalInput(
-                    btn,
-                    ident: ident,
-                    title: t,
-                    desc: d,
-                    inMessagesContext: false,
-                    inSheetContext: true,
-                    insideUserMessage: false,
-                    isSettingsWindow: false,
-                    hasPairedDenySibling: false
-                )
-                if isDenyConfirmationButton(bIn) {
-                    sheetHasDeny = true
-                }
-                sheetEvals.append((btn, bIn))
+    let attached = axWaitUntil(timeoutSec: 4.0, intervalMs: 60) {
+        let dialogs = collectFolderDialogCandidatesAX(in: window, axApp: axApp)
+        var actedInThisPoll = false
+        for sh in dialogs {
+            let res = tryResolveFolderOrPermissionDialogAX(in: sh, isSystemTCC: false, allowRejectionDismiss: true)
+            if let rej = res.rejected {
+                rejectError = rej
+                return true
             }
-            var bestSheetAllow: (el: AXUIElement, priority: Int)? = nil
-            for (btn, var bIn) in sheetEvals {
-                bIn.hasPairedDenySibling = sheetHasDeny
-                let m = evaluateAllowConfirmationButton(bIn, allowFolderVerbs: true)
-                if m.matched {
-                    if bestSheetAllow == nil || m.priority > bestSheetAllow!.priority {
-                        bestSheetAllow = (btn, m.priority)
-                    }
-                }
+            if res.acted {
+                actedInThisPoll = true
+                usleep(120_000)
+                continue
             }
-            if let chosen = bestSheetAllow {
-                _ = AXUIElementPerformAction(chosen.el, "AXPress" as CFString)
-            } else if !sheetHasDeny {
-                let texts = axFindAllMatching(sh, maxDepth: 6, maxNodes: 100, pred: { _, role, _ in role == "AXStaticText" })
-                    .map { copyStaticText($0) }
-                    .filter { !$0.isEmpty }
-                    .joined(separator: " ")
-                if !texts.isEmpty,
-                   let dismissBtn = sheetButtons.first,
-                   axFindFirst(sh, maxDepth: 6, maxNodes: 80, pred: { _, role, _ in role == "AXTextField" }) == nil {
-                    _ = AXUIElementPerformAction(dismissBtn, "AXPress" as CFString)
-                    rejectError = "Gemini rejected folder mount: \(texts)"
-                    return true
-                }
+            // Fallback: legacy button matcher strictly inside sheet context (respecting blacklist)
+            if res.reason == "blacklist_veto:" || (res.reason?.hasPrefix("blacklist_veto:") == true) {
+                continue
             }
+        }
+        if !actedInThisPoll {
+            let tccRes = sweepSystemTCCFolderDialogAX()
+            if tccRes.acted {
+                usleep(120_000)
+                return false
+            }
+        }
+        if actedInThisPoll {
+            return false
         }
         return verifyChipMounted()
     }
@@ -6952,7 +7303,7 @@ func completeOpenPanelFolderSelectionAX(
     }
 
     let folderBase = URL(fileURLWithPath: targetFolder).lastPathComponent
-    return handleFolderAllowSheetAX(window: mainWindow, expectedBasename: folderBase, minExpectedCount: minExpectedCount)
+    return handleFolderAllowSheetAX(window: mainWindow, axApp: axApp, expectedBasename: folderBase, minExpectedCount: minExpectedCount)
 }
 
 struct FolderMenuRowTargetAX {
@@ -7592,7 +7943,7 @@ func attachSingleFolderAX(
                     if let rs = reopen.sem { _ = rs.wait(timeout: .now() + 0.8) }
                     cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
                     if rErr == .success || rErr == .cannotComplete {
-                        let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: folderBase, minExpectedCount: max(1, beforeChipCount))
+                        let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: folderBase, minExpectedCount: max(1, beforeChipCount))
                         if allowRes.ok { return (true, "ok", nil) }
                     }
                 }
@@ -7603,7 +7954,7 @@ func attachSingleFolderAX(
                 guard pressErr == .success || pressErr == .cannotComplete else {
                     return (false, "ax_failed", "AXPress on folder menu item '\(exact.label)' failed (\(pressErr.rawValue))")
                 }
-                let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: folderBase, minExpectedCount: nextMinChipCount)
+                let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: folderBase, minExpectedCount: nextMinChipCount)
                 return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
             }
         }
@@ -7626,7 +7977,7 @@ func attachSingleFolderAX(
             if let s = attemptSem { _ = s.wait(timeout: .now() + 0.8) }
             cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
             if spErr == .success || spErr == .cannotComplete {
-                let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: pBase, minExpectedCount: nextMinChipCount)
+                let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: pBase, minExpectedCount: nextMinChipCount)
                 if allowRes.ok {
                     return (true, "ok", nil)
                 }
@@ -7687,7 +8038,7 @@ func attachSingleFolderAX(
             if let s = attemptSem { _ = s.wait(timeout: .now() + 0.8) }
             cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
             if pErr == .success || pErr == .cannotComplete {
-                let allowRes = handleFolderAllowSheetAX(window: window, expectedBasename: pBase, minExpectedCount: nextMinChipCount)
+                let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: pBase, minExpectedCount: nextMinChipCount)
                 return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
             }
         }
@@ -8244,6 +8595,9 @@ func selectModelNativeAX(
     snapshot: inout DesktopSnapshotAX?,
     didElevateFocus: inout Bool
 ) -> (ok: Bool, code: String, effectiveModel: String?, error: String?) {
+    // 0) 排空可能延迟弹出的文件夹/权限授权框，避免阻塞模型选择器弹出面板
+    _ = drainPendingFolderDialogsAX(axApp: axApp, window: window, maxPasses: 2)
+
     // a) 先读取当前工具栏模型选择按钮：若已是目标模型，零点击直接返回成功！
     guard let initialBtnInfo = findModelSelectorButtonAX(in: window) else {
         return (false, "ax_failed", nil, "model selector button not found in Task mode")
@@ -8954,6 +9308,7 @@ func nativeDispatchTaskAX(
                 mountedBasenames.append(mountedBase)
             }
         }
+        _ = drainPendingFolderDialogsAX(axApp: axApp, window: activeWindow, maxPasses: 3)
     }
 
     // 3.5 模型选择器切换（在确认 Task 模式并挂好目录后、写入并提交 Prompt 之前执行）
@@ -11759,6 +12114,231 @@ if CommandLine.arguments.contains("--selftest-model") {
     exit(runModelSelectorSelfTest() ? 0 : 1)
 }
 
+func runFolderDialogSelfTest() -> Bool {
+    var passed = 0
+    var failed = 0
+    func expect(_ cond: Bool, _ msg: String) {
+        if cond {
+            passed += 1
+        } else {
+            failed += 1
+            fputs("FAIL: \(msg)\n", stderr)
+        }
+    }
+
+    // 1. 1.159.4 normal folder access dialog (EN & ZH_CN, U+2019 curly apostrophe)
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "Allow Gemini to access files in my-repo?",
+            body: "Gemini will be able to read and work on tasks with this folder.",
+            buttons: ["Don’t allow", "Allow"]
+        ) == .click(buttonIndex: 1, reason: "dialog_allow"),
+        "EN normal folder dialog with U+2019 Don’t allow"
+    )
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "要允许 Gemini 访问“my-repo”中的文件吗？",
+            body: "Gemini 将能够读取此文件夹并处理与此文件夹相关的任务。",
+            buttons: ["不允许", "允许"]
+        ) == .click(buttonIndex: 1, reason: "dialog_allow"),
+        "ZH normal folder dialog"
+    )
+
+    // 2. Important system folder warning (~)
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "Allow Gemini to access files in an important System folder?",
+            body: "This folder is important to macOS.",
+            buttons: ["Don't allow", "Allow"]
+        ) == .click(buttonIndex: 1, reason: "dialog_allow"),
+        "EN system folder warning"
+    )
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "要允许 Gemini 访问重要系统文件夹中的文件吗？",
+            body: "此文件夹对 macOS 很重要。",
+            buttons: ["不允许", "允许"]
+        ) == .click(buttonIndex: 1, reason: "dialog_allow"),
+        "ZH system folder warning"
+    )
+
+    // 3. Public cloud drive warning
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "",
+            body: "This folder may be connected to a public cloud drive.",
+            buttons: ["Cancel", "Allow"]
+        ) == .click(buttonIndex: 1, reason: "dialog_allow"),
+        "EN cloud drive warning"
+    )
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "",
+            body: "此文件夹可能会关联到公有云端硬盘。",
+            buttons: ["取消", "允许"]
+        ) == .click(buttonIndex: 1, reason: "dialog_allow"),
+        "ZH cloud drive warning"
+    )
+
+    // 4. Full-file-system access disclaimer -> Continue / 继续
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "Let Gemini use all files and folders on this Mac?",
+            body: "You can manage access in Settings.",
+            buttons: ["Cancel", "Continue"],
+            buttonHelps: ["", "Allow Gemini to use all files and folders on this Mac"]
+        ) == .click(buttonIndex: 1, reason: "folder_context_confirm:continue"),
+        "EN full disk access disclaimer -> Continue"
+    )
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "要允许 Gemini 使用此 Mac 上的所有文件和文件夹吗？",
+            body: "您可以随时在设置中管理权限。",
+            buttons: ["取消", "继续"]
+        ) == .click(buttonIndex: 1, reason: "folder_context_confirm:继续"),
+        "ZH full disk access disclaimer -> 继续"
+    )
+
+    // 5. PERMISSION_MODAL_FILES_AND_FOLDERS_TITLE
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "Allow access to folders",
+            body: "Let Gemini access folders to complete tasks.",
+            buttons: ["Not now", "Turn on"]
+        ) == .click(buttonIndex: 1, reason: "folder_context_confirm:turn on"),
+        "EN permission modal -> Turn on"
+    )
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "允许访问文件夹",
+            body: "允许 Gemini 访问文件夹以完成任务。",
+            buttons: ["以后再说", "开启"]
+        ) == .click(buttonIndex: 1, reason: "folder_context_confirm:开启"),
+        "ZH permission modal -> 开启"
+    )
+
+    // 6. FOLDER_DROP_SWITCH_TO_TASK: never click Start new Task / 开始新任务
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "Allow Gemini to access files in this folder?",
+            body: "Add folder to this chat or start a new task.",
+            buttons: ["Start new Task", "Add folder"]
+        ) == .click(buttonIndex: 1, reason: "folder_context_confirm:add folder"),
+        "EN folder drop picks Add folder, never Start new Task"
+    )
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "Allow Gemini to access files in this folder?",
+            body: "Start a new task with this folder.",
+            buttons: ["开始新任务", "添加文件夹"]
+        ) == .click(buttonIndex: 1, reason: "folder_context_confirm:添加文件夹"),
+        "ZH folder drop picks 添加文件夹, never 开始新任务"
+    )
+
+    // 7. In-thread confirmation buttons: Allow for thread / ⌘↩ / 在此会话中允许
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "Allow access to repo?",
+            body: "Allow Gemini to see and control files.",
+            buttons: ["Don’t allow", "Allow for thread"]
+        ) == .click(buttonIndex: 1, reason: "dialog_allow"),
+        "In-thread Allow for thread"
+    )
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "Allow access to repo?",
+            body: "Allow Gemini to see and control files.",
+            buttons: ["Don’t allow", "Allow for this thread ⌘↩"]
+        ) == .click(buttonIndex: 1, reason: "dialog_allow"),
+        "In-thread Allow for this thread ⌘↩"
+    )
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "要授予对“repo”的访问权限吗？",
+            body: "要允许 Gemini 为完成任务而查看和控制此文件夹中的文件吗？",
+            buttons: ["不允许", "在此会话中允许"]
+        ) == .click(buttonIndex: 1, reason: "dialog_allow"),
+        "ZH in-thread 在此会话中允许"
+    )
+
+    // 8. Onboarding bubble safe dismiss
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "Try connecting a folder",
+            body: "Work with your local files.",
+            buttons: ["Not now", "Add folder"]
+        ) == .dismiss(buttonIndex: 0, reason: "onboarding_connect_folder"),
+        "Onboarding bubble dismiss"
+    )
+
+    // 9. System TCC dialog mentioning Gemini + folder
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "“Gemini” would like to access files in your Documents folder.",
+            body: "This app needs access to perform tasks.",
+            buttons: ["Don’t Allow", "OK"],
+            isSystemTCC: true
+        ) == .click(buttonIndex: 1, reason: "tcc_ok:ok"),
+        "TCC Gemini Documents OK"
+    )
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "“SomeOtherApp” would like to access files in your Documents folder.",
+            body: "Other app request.",
+            buttons: ["Don’t Allow", "Allow"],
+            isSystemTCC: true
+        ) == .ignore(reason: "not_folder_permission_dialog"),
+        "TCC non-Gemini ignored"
+    )
+
+    // 10. Context gate: generic Continue / Turn on / Add folder without folder semantics MUST be ignored
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "Update available",
+            body: "Restart to install the latest version.",
+            buttons: ["Cancel", "Continue"]
+        ) == .ignore(reason: "not_folder_permission_dialog"),
+        "Context gate blocks generic Continue"
+    )
+    expect(
+        evaluateFolderOrPermissionDialogAX(
+            title: "Enable telemetry?",
+            body: "Help improve diagnostics.",
+            buttons: ["Not now", "Turn on"]
+        ) == .ignore(reason: "not_folder_permission_dialog"),
+        "Context gate blocks generic Turn on"
+    )
+
+    // 11. Negative blacklist veto on destructive dialogs
+    let destructiveCases: [(String, String, [String])] = [
+        ("删除此对话？", "此操作无法撤销。", ["取消", "删除"]),
+        ("Delete this chat?", "This cannot be undone.", ["Cancel", "Delete"]),
+        ("Remove connected folder?", "Gemini will no longer access files in this folder.", ["Cancel", "Remove"]),
+        ("Disconnect folder?", "Remove access to this folder.", ["Cancel", "Continue"]),
+        ("Quit Gemini?", "Unsaved work may be lost.", ["Cancel", "Quit"]),
+        ("Reset settings?", "All preferences will be cleared.", ["Cancel", "Reset"]),
+        ("Sign out?", "You will be logged out.", ["Cancel", "Continue"]),
+        ("清除历史记录？", "清除后无法恢复。", ["取消", "继续"]),
+        ("要允许 Gemini 访问并删除旧文件吗？", "包含危险操作。", ["不允许", "允许"]),
+    ]
+    for (t, b, btns) in destructiveCases {
+        let dec = evaluateFolderOrPermissionDialogAX(title: t, body: b, buttons: btns)
+        if case .ignore(let r) = dec, r.hasPrefix("blacklist_veto:") {
+            passed += 1
+        } else {
+            failed += 1
+            fputs("FAIL: destructive veto failed for '\(t)' -> \(dec)\n", stderr)
+        }
+    }
+
+    print("selftest-folder-dialog: passed=\(passed) failed=\(failed)")
+    return failed == 0
+}
+
+if CommandLine.arguments.contains("--selftest-folder-dialog") {
+    exit(runFolderDialogSelfTest() ? 0 : 1)
+}
+
 func emitJSONAndExit(_ obj: [String: Any], code: Int32 = 0) -> Never {
     if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
        let s = String(data: data, encoding: .utf8) {
@@ -12865,6 +13445,32 @@ while true {
             }
             guard let wins = winsVal as? [AXUIElement] else { continue }
             let chatWins = wins.filter { isRealGeminiChatWindow($0) }
+            // Fast modal sweep across ALL standalone AXDialog/AXSystemDialog windows and ALL chat windows' AXSheets
+            if !shouldYieldToDispatchOrStop() {
+                for mw in wins {
+                    let mr = str(mw, "AXRole")
+                    let msr = str(mw, "AXSubrole")
+                    if isModalDialogWindowRoleAX(role: mr, subrole: msr) {
+                        let dRes = tryResolveFolderOrPermissionDialogAX(in: mw, isSystemTCC: false, allowRejectionDismiss: false)
+                        if dRes.acted {
+                            log("PRESS[弹窗] [\(dRes.reason ?? "dialog")] -> \(dRes.label ?? "?")")
+                        }
+                    }
+                }
+                for cw in chatWins {
+                    let sheets = collectFolderDialogCandidatesAX(in: cw, axApp: nil)
+                    for sh in sheets {
+                        let sRes = tryResolveFolderOrPermissionDialogAX(in: sh, isSystemTCC: false, allowRejectionDismiss: false)
+                        if sRes.acted {
+                            log("PRESS[弹窗] [\(sRes.reason ?? "sheet")] -> \(sRes.label ?? "?")")
+                        }
+                    }
+                }
+                let tccRes = sweepSystemTCCFolderDialogAX()
+                if tccRes.acted {
+                    log("PRESS[弹窗] [\(tccRes.reason ?? "tcc")] -> \(tccRes.label ?? "?")")
+                }
+            }
             let hasDedicatedSecondaryWin = dedicatedWorkerWindowEnabled && chatWins.count >= 2
             let daemonWins: [AXUIElement]
             if dedicatedWorkerWindowEnabled && chatWins.count > 2 {
