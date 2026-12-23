@@ -4033,7 +4033,7 @@ func dismissStaleDialogsAX(axApp: AXUIElement, geminiPID: pid_t, window: AXUIEle
     }
 
     if let w = window,
-       let sheet = axFindFirst(w, maxDepth: 5, maxNodes: 180, skipLargeMessageScroll: true, pred: { _, role, _ in role == "AXSheet" }) {
+       let sheet = findDialogOrSheetFastAX(in: w, axApp: axApp, allowPopover: false) {
         if let cancelBtn = axFindFirst(sheet, maxDepth: 7, maxNodes: 120, pred: { el, role, ident in
             if ident == "action-button-2" || ident == "CancelButton" { return true }
             guard role == "AXButton" else { return false }
@@ -4043,7 +4043,7 @@ func dismissStaleDialogsAX(axApp: AXUIElement, geminiPID: pid_t, window: AXUIEle
         }) {
             _ = AXUIElementPerformAction(cancelBtn, "AXPress" as CFString)
             _ = axWaitUntil(timeoutSec: 1.5, intervalMs: 50) {
-                axFindFirst(w, maxDepth: 5, maxNodes: 180, skipLargeMessageScroll: true, pred: { _, role, _ in role == "AXSheet" }) == nil
+                findDialogOrSheetFastAX(in: w, axApp: axApp, allowPopover: false) == nil
             }
         }
     }
@@ -4504,25 +4504,34 @@ func findOpenContextMenuItemAX(
         cellCursor = parent
     }
 
-    // 2. 扫描主窗口与 axApp 顶层弹出的 AXMenu
+    // 1.5 快速直查 axApp 顶层 AXMenu（O(3) 节点，避免重走整棵窗口/侧边栏树）
+    var candidateMenus: [AXUIElement] = []
+    if let appKids = attr(axApp, "AXChildren") as? [AXUIElement] {
+        for c in appKids where str(c, "AXRole") == "AXMenu" {
+            candidateMenus.append(c)
+        }
+    }
+    // 2. 使用已屏蔽 AXMenuBar / AXOutline / 聊天长列表的有界扫描补充兜底
     for root in [window, axApp] {
-        let menus = axFindAllMatching(root, maxDepth: 16, maxNodes: 1500, skipLargeMessageScroll: true, pred: { _, role, _ in
-            role == "AXMenu"
-        })
-        for m in menus {
-            let mid = str(m, "AXIdentifier")
-            let hitItem = findTargetMenuItemInMenuAX(m, needles: needles)
-            let fw = Double(copyFrame(m)?.width ?? 0)
-            if let it = hitItem,
-               isMatchingConversationContextMenuAX(
-                   menuId: mid,
-                   hasTargetItem: true,
-                   frameWidth: fw,
-                   targetSidebarId: targetSidebarId,
-                   inTargetCell: false
-               ) {
-                return (m, it)
+        for m in collectNonMenuBarPopupMenusAX(in: root, maxDepth: 12, maxNodes: 400, includePopovers: false) {
+            if !candidateMenus.contains(where: { CFEqual($0, m) }) {
+                candidateMenus.append(m)
             }
+        }
+    }
+    for m in candidateMenus {
+        let mid = str(m, "AXIdentifier")
+        let hitItem = findTargetMenuItemInMenuAX(m, needles: needles)
+        let fw = Double(copyFrame(m)?.width ?? 0)
+        if let it = hitItem,
+           isMatchingConversationContextMenuAX(
+               menuId: mid,
+               hasTargetItem: true,
+               frameWidth: fw,
+               targetSidebarId: targetSidebarId,
+               inTargetCell: false
+           ) {
+            return (m, it)
         }
     }
     return nil
@@ -4536,9 +4545,63 @@ func triggerContextMenuItemAX(
     targetSidebarId: String,
     needles: [String],
     snapshot: inout DesktopSnapshotAX?,
-    didElevateFocus: inout Bool
+    didElevateFocus: inout Bool,
+    expectDialog: Bool = false
 ) -> Bool {
+    func hasExpectedDialogNow() -> Bool {
+        return expectDialog && findDialogOrSheetFastAX(in: window, axApp: axApp, allowPopover: false) != nil
+    }
+
+    func pressMenuItemNonBlocking(_ item: AXUIElement, openSem: DispatchSemaphore) -> Bool {
+        if hasExpectedDialogNow() {
+            return true
+        }
+        let itemSem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var pressErr: AXError? = nil
+        DispatchQueue.global(qos: .userInteractive).async {
+            AXUIElementSetMessagingTimeout(item, 1.2)
+            let err = AXUIElementPerformAction(item, "AXPress" as CFString)
+            lock.lock()
+            pressErr = err
+            lock.unlock()
+            itemSem.signal()
+        }
+
+        var timedOut = true
+        var resultOk = false
+        let deadline = Date().addingTimeInterval(1.4)
+        while Date() < deadline {
+            if hasExpectedDialogNow() {
+                return true
+            }
+            if itemSem.wait(timeout: .now()) == .success {
+                timedOut = false
+                lock.lock()
+                let err = pressErr ?? .failure
+                lock.unlock()
+                if err == .success {
+                    _ = openSem.wait(timeout: .now() + 0.08)
+                    resultOk = true
+                } else if err == .cannotComplete && hasExpectedDialogNow() {
+                    resultOk = true
+                } else {
+                    resultOk = false
+                }
+                break
+            }
+            usleep(25_000)
+        }
+        if timedOut {
+            return hasExpectedDialogNow()
+        }
+        return resultOk
+    }
+
     func attemptTriggerSequence(on currentBtn: AXUIElement, pollTimeoutSec: Double) -> Bool {
+        if hasExpectedDialogNow() {
+            return true
+        }
         _ = AXUIElementPerformAction(currentBtn, "AXScrollToVisible" as CFString)
         usleep(60_000)
 
@@ -4552,7 +4615,7 @@ func triggerContextMenuItemAX(
                 _ = AXUIElementPerformAction(moreBtn, "AXPress" as CFString)
                 semMore.signal()
             }
-            _ = axWaitUntil(timeoutSec: pollTimeoutSec, intervalMs: 35) {
+            _ = axWaitUntil(timeoutSec: pollTimeoutSec, intervalMs: 30) {
                 foundPair = findOpenContextMenuItemAX(
                     axApp: axApp,
                     window: window,
@@ -4563,11 +4626,10 @@ func triggerContextMenuItemAX(
                 return foundPair != nil
             }
             if let pair = foundPair {
-                let err = AXUIElementPerformAction(pair.item, "AXPress" as CFString)
-                _ = semMore.wait(timeout: .now() + 0.6)
-                if err == .success { return true }
+                if pressMenuItemNonBlocking(pair.item, openSem: semMore) { return true }
             }
-            _ = semMore.wait(timeout: .now() + 0.2)
+            _ = semMore.wait(timeout: .now() + 0.15)
+            if hasExpectedDialogNow() { return true }
         }
 
         // 策略 B: 对会话按钮异步调用 AXShowMenu（即使返回 -25204，SwiftUI 同级 AXMenu 也会暴露菜单项）
@@ -4577,7 +4639,7 @@ func triggerContextMenuItemAX(
             _ = AXUIElementPerformAction(currentBtn, "AXShowMenu" as CFString)
             semBtn.signal()
         }
-        _ = axWaitUntil(timeoutSec: pollTimeoutSec, intervalMs: 35) {
+        _ = axWaitUntil(timeoutSec: pollTimeoutSec, intervalMs: 30) {
             foundPair = findOpenContextMenuItemAX(
                 axApp: axApp,
                 window: window,
@@ -4588,11 +4650,10 @@ func triggerContextMenuItemAX(
             return foundPair != nil
         }
         if let pair = foundPair {
-            let err = AXUIElementPerformAction(pair.item, "AXPress" as CFString)
-            _ = semBtn.wait(timeout: .now() + 0.6)
-            if err == .success { return true }
+            if pressMenuItemNonBlocking(pair.item, openSem: semBtn) { return true }
         }
-        _ = semBtn.wait(timeout: .now() + 0.2)
+        _ = semBtn.wait(timeout: .now() + 0.15)
+        if hasExpectedDialogNow() { return true }
 
         // 策略 C: 对父级 AXCell / AXRow 调用 AXShowMenu
         if let parent = axParentElement(currentBtn) {
@@ -4602,7 +4663,7 @@ func triggerContextMenuItemAX(
                 _ = AXUIElementPerformAction(parent, "AXShowMenu" as CFString)
                 semParent.signal()
             }
-            _ = axWaitUntil(timeoutSec: pollTimeoutSec, intervalMs: 35) {
+            _ = axWaitUntil(timeoutSec: pollTimeoutSec, intervalMs: 30) {
                 foundPair = findOpenContextMenuItemAX(
                     axApp: axApp,
                     window: window,
@@ -4613,19 +4674,21 @@ func triggerContextMenuItemAX(
                 return foundPair != nil
             }
             if let pair = foundPair {
-                let err = AXUIElementPerformAction(pair.item, "AXPress" as CFString)
-                _ = semParent.wait(timeout: .now() + 0.6)
-                if err == .success { return true }
+                if pressMenuItemNonBlocking(pair.item, openSem: semParent) { return true }
             }
-            _ = semParent.wait(timeout: .now() + 0.2)
+            _ = semParent.wait(timeout: .now() + 0.15)
+            if hasExpectedDialogNow() { return true }
         }
 
-        cancelAllMenus(in: [window, axApp])
+        cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
         return false
     }
 
     // 第一阶段：纯后台零抢焦点触发
     if attemptTriggerSequence(on: rowBtn, pollTimeoutSec: 1.1) {
+        return true
+    }
+    if hasExpectedDialogNow() {
         return true
     }
 
@@ -4639,12 +4702,62 @@ func triggerContextMenuItemAX(
     return attemptTriggerSequence(on: refreshedBtn, pollTimeoutSec: 1.4)
 }
 
-func waitForSheetAX(in window: AXUIElement, timeoutSec: Double = 3.0) -> AXUIElement? {
-    var sheet: AXUIElement? = nil
-    _ = axWaitUntil(timeoutSec: timeoutSec, intervalMs: 45) {
-        if let sh = axFindFirst(window, maxDepth: 8, maxNodes: 400, skipLargeMessageScroll: true, pred: { _, role, _ in
-            role == "AXSheet" || role == "AXDialog" || role == "AXPopover"
+func isModalDialogWindowRoleAX(role: String, subrole: String) -> Bool {
+    if role == "AXSheet" || role == "AXDialog" || role == "AXAlert" {
+        return true
+    }
+    return subrole == "AXDialog" || subrole == "AXSystemDialog" || subrole == "AXSheet"
+}
+
+func findDialogOrSheetFastAX(
+    in window: AXUIElement,
+    axApp: AXUIElement? = nil,
+    allowPopover: Bool = false
+) -> AXUIElement? {
+    // Priority 0: direct AXChildren of window (<1ms, skips 100+ sidebar rows)
+    if let kids = attr(window, "AXChildren") as? [AXUIElement] {
+        for k in kids {
+            let (r, _, err) = copyRoleAndId(k)
+            if err != .success { continue }
+            let sr = str(k, "AXSubrole")
+            if isModalDialogWindowRoleAX(role: r, subrole: sr) {
+                return k
+            }
+        }
+    }
+    // Priority 1: standalone modal / alert window in axApp.AXWindows
+    if let appEl = axApp, let wins = attr(appEl, "AXWindows") as? [AXUIElement] {
+        for w in wins where !CFEqual(w, window) {
+            let (r, _, err) = copyRoleAndId(w)
+            if err != .success { continue }
+            let sr = str(w, "AXSubrole")
+            if isModalDialogWindowRoleAX(role: r, subrole: sr) {
+                return w
+            }
+        }
+    }
+    // Priority 2: bounded subtree search excluding sidebar & transcript
+    if let sh = axFindFirst(window, maxDepth: 8, maxNodes: 300, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, _ in
+        let sr = str(el, "AXSubrole")
+        return isModalDialogWindowRoleAX(role: role, subrole: sr)
+    }) {
+        return sh
+    }
+    // Priority 3: optional popover fallback
+    if allowPopover {
+        if let pop = axFindFirst(window, maxDepth: 8, maxNodes: 300, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { _, role, _ in
+            role == "AXPopover"
         }) {
+            return pop
+        }
+    }
+    return nil
+}
+
+func waitForSheetAX(in window: AXUIElement, axApp: AXUIElement? = nil, timeoutSec: Double = 3.0, allowPopover: Bool = false) -> AXUIElement? {
+    var sheet: AXUIElement? = nil
+    _ = axWaitUntil(timeoutSec: timeoutSec, intervalMs: 25) {
+        if let sh = findDialogOrSheetFastAX(in: window, axApp: axApp, allowPopover: allowPopover) {
             sheet = sh
             return true
         }
@@ -4666,20 +4779,49 @@ func isRenameConfirmButtonAX(id: String, title: String, desc: String, enabled: B
     return !vals.isDisjoint(with: ["确认", "重命名", "确定", "保存", "完成", "confirm", "rename", "ok", "save", "done"])
 }
 
+func isSheetConfirmButtonMatchAX(
+    ident: String,
+    title: String,
+    desc: String,
+    childText: String,
+    preferredLabels: [String]
+) -> Bool {
+    let cancelSet: Set<String> = ["Cancel", "取消", "Keep", "保留", "放弃", "放棄", "Discard"]
+    let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    let d = desc.trimmingCharacters(in: .whitespacesAndNewlines)
+    let c = childText.trimmingCharacters(in: .whitespacesAndNewlines)
+    let lbl = !t.isEmpty ? t : (!d.isEmpty ? d : c)
+    if cancelSet.contains(where: { lbl.caseInsensitiveCompare($0) == .orderedSame })
+        || ident == "action-button-2"
+        || ident == "CancelButton" {
+        return false
+    }
+    if isRenameConfirmButtonAX(id: ident, title: t, desc: d, enabled: true) {
+        return true
+    }
+    return preferredLabels.contains(where: { lbl.localizedCaseInsensitiveContains($0) })
+}
+
 func findSheetConfirmButton(_ sheet: AXUIElement, preferredLabels: [String]) -> AXUIElement? {
     let btns = axFindAllMatching(sheet, maxDepth: 8, maxNodes: 250, pred: { _, role, _ in role == "AXButton" })
-    let cancelSet: Set<String> = ["Cancel", "取消", "Keep", "保留", "放弃", "Discard"]
+    let cancelSet: Set<String> = ["Cancel", "取消", "Keep", "保留", "放弃", "放棄", "Discard"]
     var fallback: AXUIElement? = nil
     for b in btns {
         guard isElementEnabled(b) else { continue }
         let ident = str(b, "AXIdentifier")
         let (t, d) = copyTitleAndDesc(b)
-        let lbl = (t.isEmpty ? d : t).trimmingCharacters(in: .whitespacesAndNewlines)
-        if cancelSet.contains(where: { lbl.caseInsensitiveCompare($0) == .orderedSame }) || ident == "action-button-2" || ident == "CancelButton" {
+        let tTrim = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dTrim = d.trimmingCharacters(in: .whitespacesAndNewlines)
+        let childText = (tTrim.isEmpty && dTrim.isEmpty)
+            ? collectDescendantStaticTextsAX(b, maxDepth: 2, maxNodes: 6).joined(separator: " ")
+            : ""
+        let lbl = !tTrim.isEmpty ? tTrim : (!dTrim.isEmpty ? dTrim : childText.trimmingCharacters(in: .whitespacesAndNewlines))
+        if cancelSet.contains(where: { lbl.caseInsensitiveCompare($0) == .orderedSame })
+            || ident == "action-button-2"
+            || ident == "CancelButton" {
             continue
         }
-        if isRenameConfirmButtonAX(id: ident, title: t, desc: d, enabled: true)
-            || preferredLabels.contains(where: { lbl.localizedCaseInsensitiveContains($0) }) {
+        if isSheetConfirmButtonMatchAX(ident: ident, title: t, desc: d, childText: childText, preferredLabels: preferredLabels) {
             return b
         }
         if fallback == nil { fallback = b }
@@ -4769,7 +4911,8 @@ func nativeRenameConversationAX(
         targetSidebarId: row.id,
         needles: ["重命名", "Rename"],
         snapshot: &snapshot,
-        didElevateFocus: &didElevateFocus
+        didElevateFocus: &didElevateFocus,
+        expectDialog: true
     ) else {
         return ["ok": false, "status": "failed", "code": "menu_not_found", "error": "context menu Rename/重命名 not found"]
     }
@@ -4939,17 +5082,50 @@ func nativeDeleteConversationAX(
         window: activeWin,
         rowBtn: row.el,
         targetSidebarId: row.id,
-        needles: ["删除", "Delete", "Remove"],
+        needles: ["删除", "刪除", "Delete", "Remove"],
         snapshot: &snapshot,
-        didElevateFocus: &didElevateFocus
+        didElevateFocus: &didElevateFocus,
+        expectDialog: true
     ) else {
         return ["ok": false, "status": "failed", "code": "menu_not_found", "error": "context menu Delete/删除 not found"]
     }
-    if let sheet = waitForSheetAX(in: activeWin, timeoutSec: 2.5),
-       let confirmBtn = findSheetConfirmButton(sheet, preferredLabels: ["删除", "Delete", "永久删除", "确认", "Confirm", "确定", "OK"]) {
-        _ = AXUIElementPerformAction(confirmBtn, "AXPress" as CFString)
+    let deletePreferredLabels = ["删除", "刪除", "Delete", "永久删除", "永久刪除", "确认", "確認", "Confirm", "确定", "確定", "OK"]
+    var matchedConfirmBtn: AXUIElement? = nil
+    var activeSheet: AXUIElement? = nil
+    _ = axWaitUntil(timeoutSec: 2.5, intervalMs: 25) {
+        guard let sh = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false) else {
+            return false
+        }
+        activeSheet = sh
+        if let btn = findSheetConfirmButton(sh, preferredLabels: deletePreferredLabels) {
+            matchedConfirmBtn = btn
+            return true
+        }
+        return false
     }
-    let gone = axWaitUntil(timeoutSec: 2.8, intervalMs: 100) {
+    if let confirmBtn = matchedConfirmBtn ?? activeSheet.flatMap({ findSheetConfirmButton($0, preferredLabels: deletePreferredLabels) }) {
+        AXUIElementSetMessagingTimeout(confirmBtn, 1.5)
+        _ = AXUIElementPerformAction(confirmBtn, "AXPress" as CFString)
+        let closed = axWaitUntil(timeoutSec: 0.45, intervalMs: 30) {
+            findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false) == nil
+        }
+        if !closed, let stillSheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false) {
+            if let retryBtn = findSheetConfirmButton(stillSheet, preferredLabels: deletePreferredLabels) {
+                AXUIElementSetMessagingTimeout(retryBtn, 1.5)
+                if AXUIElementPerformAction(retryBtn, "AXPress" as CFString) != .success,
+                   let frame = copyFrame(retryBtn), frame.width > 2, frame.height > 2 {
+                    let pt = CGPoint(x: frame.midX, y: frame.midY)
+                    if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+                       let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                        down.postToPid(app.processIdentifier)
+                        usleep(30_000)
+                        up.postToPid(app.processIdentifier)
+                    }
+                }
+            }
+        }
+    }
+    let gone = axWaitUntil(timeoutSec: 2.8, intervalMs: 80) {
         let rowsNow = listSidebarRowsAX(in: activeWin)
         return !rowsNow.contains(where: { $0.id == row.id })
     }
@@ -10663,6 +10839,28 @@ func runHealthAndMountSelfTest() -> Bool {
                 hasMultipleChildRows: false
             ),
         "H74 AXScrollArea 下透明 FlippedDocumentView 时 ClosureMenuItemView 行绝不当作容器跳过"
+    )
+    check(
+        isModalDialogWindowRoleAX(role: "AXSheet", subrole: "")
+            && isModalDialogWindowRoleAX(role: "AXDialog", subrole: "")
+            && isModalDialogWindowRoleAX(role: "AXAlert", subrole: "")
+            && isModalDialogWindowRoleAX(role: "AXWindow", subrole: "AXDialog")
+            && isModalDialogWindowRoleAX(role: "AXWindow", subrole: "AXSystemDialog")
+            && isModalDialogWindowRoleAX(role: "AXWindow", subrole: "AXSheet")
+            && !isModalDialogWindowRoleAX(role: "AXWindow", subrole: "AXStandardWindow")
+            && !isModalDialogWindowRoleAX(role: "AXPopover", subrole: "")
+            && isSheetConfirmButtonMatchAX(ident: "", title: "Delete", desc: "", childText: "", preferredLabels: ["删除", "Delete"])
+            && isSheetConfirmButtonMatchAX(ident: "", title: "删除", desc: "", childText: "", preferredLabels: ["删除", "Delete"])
+            && isSheetConfirmButtonMatchAX(ident: "", title: "刪除", desc: "", childText: "", preferredLabels: ["刪除", "Delete"])
+            && isSheetConfirmButtonMatchAX(ident: "", title: "", desc: "", childText: "Delete", preferredLabels: ["Delete"])
+            && isSheetConfirmButtonMatchAX(ident: "action-button-1", title: "", desc: "", childText: "", preferredLabels: ["Delete"])
+            && !isSheetConfirmButtonMatchAX(ident: "", title: "Cancel", desc: "", childText: "", preferredLabels: ["Cancel", "Delete"])
+            && !isSheetConfirmButtonMatchAX(ident: "", title: "取消", desc: "", childText: "", preferredLabels: ["取消", "删除"])
+            && !isSheetConfirmButtonMatchAX(ident: "", title: "Keep", desc: "", childText: "", preferredLabels: ["Keep", "Delete"])
+            && !isSheetConfirmButtonMatchAX(ident: "", title: "保留", desc: "", childText: "", preferredLabels: ["保留", "删除"])
+            && !isSheetConfirmButtonMatchAX(ident: "action-button-2", title: "Delete", desc: "", childText: "", preferredLabels: ["Delete"])
+            && !isSheetConfirmButtonMatchAX(ident: "CancelButton", title: "Delete", desc: "", childText: "", preferredLabels: ["Delete"]),
+        "H75 删除确认弹窗角色识别与 Delete/删除/SwiftUI子文本按钮精准匹配（严防误触 Cancel/Keep）"
     )
 
     if failures.isEmpty {

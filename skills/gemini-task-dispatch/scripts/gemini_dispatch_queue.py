@@ -8813,13 +8813,16 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
         return 1, json.dumps({"status": "failed", "code": "ax_failed", "detail": "empty_sidebar_read"}, ensure_ascii=False)
 
     root = queue_root()
-    batch_started_at = time.monotonic()
+    batch_started_at = time.time()
     deleted: list[dict[str, str]] = []
     skipped_protected = 0
+    attempted_rows = 0
+    consecutive_failures = 0
+    last_row_error = ""
     for row in raw_rows:
         if len(deleted) >= max_delete:
             break
-        if deleted:
+        if deleted or attempted_rows > 0:
             yield_reason = _should_yield_delete_batch(root, opts, batch_started_at)
             if yield_reason:
                 return 0, json.dumps(
@@ -8840,9 +8843,23 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
         if not ok_safe:
             skipped_protected += 1
             continue
-        rc_d, d_data, _ = _run_gemini_allow_json(["--ax-delete", "--conv-id", cid], timeout_s=15.0)
+        attempted_rows += 1
+        rc_d, d_data, d_err = _run_gemini_allow_json(["--ax-delete", "--conv-id", cid], timeout_s=15.0)
         if rc_d == 0 and d_data.get("ok"):
             deleted.append({"conversation_id": cid, "title": clean})
+            consecutive_failures = 0
+        else:
+            consecutive_failures += 1
+            last_row_error = str(d_data.get("detail") or d_data.get("error") or d_err or f"rc={rc_d}").strip()
+            if consecutive_failures >= 3 and not deleted:
+                return 1, json.dumps(
+                    {
+                        "status": "failed",
+                        "code": str(d_data.get("code") or "ax_failed"),
+                        "detail": last_row_error or "repeated native-ax delete row failures",
+                    },
+                    ensure_ascii=False,
+                )
     return 0, json.dumps(
         {
             "status": "deleted",

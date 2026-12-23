@@ -4620,6 +4620,48 @@ class NativeAXBackendTests(unittest.TestCase):
                 self.assertEqual(out_dl["outcome"], "deleted")
                 self.assertEqual(out_dl["deleted_count"], 1)
 
+    def test_native_ax_batch_delete_yields_after_failed_row_and_passes_epoch_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": td}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            seen_started_at: list[float] = []
+            delete_calls: list[list[str]] = []
+
+            def fake_allow_json(args, timeout_s=25.0):
+                if "--list-sidebar" in args:
+                    return 0, {
+                        "ok": True,
+                        "rows": [
+                            {"conversation_id": "c_done_1", "raw_label": "[已完成][Demo]第一条"},
+                            {"conversation_id": "c_done_2", "raw_label": "[已完成][Demo]第二条"},
+                        ],
+                    }, ""
+                if "--ax-delete" in args:
+                    delete_calls.append(list(args))
+                    return 1, {"ok": False, "code": "ax_failed", "error": "timed out"}, ""
+                return 1, {}, "unexpected"
+
+            def fake_should_yield(r, opts, started_at):
+                seen_started_at.append(started_at)
+                return "higher_priority_dispatch_ready:q_disp_1"
+
+            dl_job = {
+                "id": "q_del_yield",
+                "kind": "delete",
+                "prefixes": ["[已完成][Demo]"],
+                "max_delete": 50,
+            }
+            with mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow_json), \
+                 mock.patch.object(q, "_should_yield_delete_batch", side_effect=fake_should_yield):
+                rc, payload = q.native_ax_delete_executor(dl_job, q.Options(use_guard=False, backend="auto"))
+            self.assertEqual(rc, 0)
+            res = json.loads(payload)
+            self.assertEqual(res["status"], "yielded")
+            self.assertEqual(res["deleted_count"], 0)
+            self.assertEqual(res["detail"], "higher_priority_dispatch_ready:q_disp_1")
+            self.assertEqual(len(delete_calls), 1)
+            self.assertTrue(seen_started_at and seen_started_at[0] > 1_700_000_000)
+
     def test_auto_does_not_fallback_to_cua_on_menu_window_or_openpanel_errors(self) -> None:
         for code in ("menu_not_found", "no_chat_window", "need_open_panel", "ax_failed", "sidebar_row_not_found"):
             with tempfile.TemporaryDirectory() as td, mock.patch.dict(
