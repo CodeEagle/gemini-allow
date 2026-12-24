@@ -6095,6 +6095,217 @@ class TestGemini1159FolderDialogCompatibility(unittest.TestCase):
             assert del_job is not None
             self.assertIn(res_r["id"], del_job["depends_on"])
 
+
+class TestAutoCleanupAndSidebarReconcile(unittest.TestCase):
+    def test_cmd_add_auto_enqueues_project_terminal_cleanup_and_dedupes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            repo = Path(tmp) / "ProjAlpha"
+            repo.mkdir()
+            q.ensure_dirs(q.queue_root())
+
+            rc1, res1 = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--title", "[进行中][ProjAlpha]Wave1任务",
+                    "--dir", str(repo),
+                    "--prompt", "run task 1",
+                ])
+            )
+            self.assertEqual(rc1, 0, res1)
+            ac1 = res1.get("auto_cleanup") or {}
+            self.assertTrue(ac1.get("enqueued"), ac1)
+            self.assertEqual(ac1.get("project"), "ProjAlpha")
+            del_jobs = [j for j in q.list_jobs(q.queue_root(), "pending") if q.job_kind(j) == "delete"]
+            self.assertEqual(len(del_jobs), 1)
+            dj = del_jobs[0]
+            self.assertEqual(dj["priority"], q.DEFAULT_DELETE_PRIORITY)
+            self.assertGreater(float(dj["not_before"]), time.time())
+            self.assertIn("[已完成][ProjAlpha]", dj["prefixes"])
+            self.assertIn("[已完结][ProjAlpha]", dj["prefixes"])
+            self.assertIn("[已废弃][ProjAlpha]", dj["prefixes"])
+            self.assertIn("[已完成][Review][ProjAlpha]", dj["prefixes"])
+            self.assertIn("[已废弃][Relay][ProjAlpha]", dj["prefixes"])
+
+            # Second dispatch for the same project deduplicates cleanup job
+            rc2, res2 = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--title", "[进行中][ProjAlpha]Wave2任务",
+                    "--dir", str(repo),
+                    "--prompt", "run task 2",
+                ])
+            )
+            self.assertEqual(rc2, 0, res2)
+            ac2 = res2.get("auto_cleanup") or {}
+            self.assertFalse(ac2.get("enqueued"))
+            self.assertEqual(ac2.get("reason"), "duplicate_or_cooldown")
+            del_jobs_after = [j for j in q.list_jobs(q.queue_root(), "pending") if q.job_kind(j) == "delete"]
+            self.assertEqual(len(del_jobs_after), 1)
+
+            # --no-cleanup-terminal and --allow-mgmt-title must NOT enqueue cleanup for a new project
+            rc3, res3 = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--title", "[进行中][ProjBeta]保留历史",
+                    "--dir", str(repo),
+                    "--prompt", "run beta",
+                    "--no-cleanup-terminal",
+                ])
+            )
+            self.assertEqual(rc3, 0, res3)
+            self.assertFalse((res3.get("auto_cleanup") or {}).get("enqueued"))
+            rc4, res4 = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--allow-mgmt-title",
+                    "--title", "[管理] ProjGamma",
+                    "--dir", str(repo),
+                    "--prompt", "init mgmt",
+                ])
+            )
+            self.assertEqual(rc4, 0, res4)
+            self.assertNotIn("auto_cleanup", res4)
+            del_jobs_final = [j for j in q.list_jobs(q.queue_root(), "pending") if q.job_kind(j) == "delete"]
+            self.assertEqual(len(del_jobs_final), 1)
+
+    def test_reconcile_sidebar_fixes_unnamed_and_stale_closed_in_progress(self) -> None:
+        assert q.tracker is not None
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            ledger_file = q.tracker.get_paths()["ledger_file"]
+            q.tracker.save_ledger(
+                ledger_file,
+                {
+                    "version": 1,
+                    "updated_at": time.time(),
+                    "tasks": [
+                        {
+                            "id": "c_unnamed_1",
+                            "conversation_id": "c_unnamed_1",
+                            "title": "[进行中][ProjA]修复导出链路",
+                            "status": "已完成",
+                            "closed": True,
+                            "updated_at": 100.0,
+                        },
+                        {
+                            "id": "c_stale_2",
+                            "conversation_id": "c_stale_2",
+                            "title": "[进行中][ProjA]旧波次卡死任务",
+                            "status": "已废弃",
+                            "closed": True,
+                            "updated_at": 100.0,
+                        },
+                        {
+                            "id": "c_active_3",
+                            "conversation_id": "c_active_3",
+                            "title": "[进行中][ProjA]仍在运行",
+                            "status": "已废弃",
+                            "closed": True,
+                            "updated_at": 100.0,
+                        },
+                    ],
+                },
+            )
+            fake_rows = [
+                {"conversation_id": "c_mgmt_0", "raw_label": "[管理] ProjA, Pinned", "title": "[管理] ProjA"},
+                {"conversation_id": "c_unnamed_1", "raw_label": "你是ProjA工程师...", "title": "你是ProjA工程师..."},
+                {"conversation_id": "c_stale_2", "raw_label": "[进行中][ProjA]旧波次卡死任务", "title": "[进行中][ProjA]旧波次卡死任务"},
+                {"conversation_id": "c_active_3", "raw_label": "[进行中][ProjA]仍在运行, In progress", "title": "[进行中][ProjA]仍在运行"},
+                {"conversation_id": "c_untracked_4", "raw_label": "[进行中][ProjA]未入账且已停下", "title": "[进行中][ProjA]未入账且已停下"},
+            ]
+            res = q.reconcile_sidebar_titles(root, dry_run=False, sidebar_rows=fake_rows)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["matched_candidates"], 2)
+            self.assertEqual(res["enqueued_count"], 2)
+            self.assertEqual(len(res["untracked_stopped_in_progress"]), 1)
+            self.assertEqual(res["untracked_stopped_in_progress"][0]["conversation_id"], "c_untracked_4")
+
+            ren_jobs = {j["conversation_id"]: j for j in q.list_jobs(root, "pending") if q.job_kind(j) == "rename"}
+            self.assertEqual(set(ren_jobs.keys()), {"c_unnamed_1", "c_stale_2"})
+            self.assertEqual(ren_jobs["c_unnamed_1"]["title"], "[已完成][ProjA]修复导出链路")
+            self.assertEqual(ren_jobs["c_stale_2"]["title"], "[已废弃][ProjA]旧波次卡死任务")
+
+    def test_reconcile_tracker_slots_enqueues_abandoned_sidebar_rename(self) -> None:
+        assert q.tracker is not None
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            fake_patrol_res = {
+                "ok": True,
+                "reconciled_count": 1,
+                "reconciled_tasks": [
+                    {
+                        "id": "c_zombie_9",
+                        "conversation_id": "c_zombie_9",
+                        "title": "[进行中][Demo]僵尸任务",
+                        "status": "已废弃",
+                    }
+                ],
+            }
+            with mock.patch.object(q.tracker, "cmd_patrol", return_value=(0, fake_patrol_res)):
+                res = q._reconcile_tracker_slots(root)
+            self.assertIn("sidebar_rename_job_ids", res)
+            ren_jobs = [j for j in q.list_jobs(root, "pending") if q.job_kind(j) == "rename"]
+            self.assertEqual(len(ren_jobs), 1)
+            self.assertEqual(ren_jobs[0]["conversation_id"], "c_zombie_9")
+            self.assertEqual(ren_jobs[0]["title"], "[已废弃][Demo]僵尸任务")
+
+    def test_native_ax_needs_focus_defers_while_active_and_retries_when_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            repo = Path(tmp) / "RepoFocus"
+            repo.mkdir()
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            rc, added = q.cmd_add(add_args(title="[进行中][RepoFocus]后台无感派发", dir=str(repo), prompt="do work"))
+            self.assertEqual(rc, 0, added)
+            job = q.list_jobs(root, "pending")[0]
+
+            seen_args_active: list[list[str]] = []
+
+            def fake_allow_needs_focus(args, timeout_s=25.0):
+                seen_args_active.append(list(args))
+                return 1, {"ok": False, "code": "needs_focus", "error": "Folders menu requires focus"}, ""
+
+            opts = q.Options(use_guard=False, use_agent_display=False, min_idle=0.0, backend="native-ax")
+            with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+                 mock.patch.object(q, "gemini_allow_supports_window_ids", return_value=True), \
+                 mock.patch.object(q, "probe_idle_seconds", return_value=2.0), \
+                 mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow_needs_focus):
+                out_active = q.run_job(root, job, opts)
+
+            self.assertEqual(out_active["outcome"], "deferred_needs_focus")
+            self.assertEqual(len(seen_args_active), 1)
+            self.assertIn("--no-focus-steal", seen_args_active[0])
+            deferred_job = q.read_json(q.job_file(root, "pending", job["id"]))
+            assert deferred_job is not None
+            self.assertEqual(deferred_job["attempts"], 0)
+            self.assertGreater(float(deferred_job["not_before"]), time.time())
+
+            # Simulate idle >= 15s: retries with --allow-focus-steal and succeeds
+            deferred_job["not_before"] = 0
+            q.write_json_atomic(q.job_file(root, "pending", job["id"]), deferred_job)
+            seen_args_idle: list[list[str]] = []
+
+            def fake_allow_idle_ok(args, timeout_s=25.0):
+                seen_args_idle.append(list(args))
+                if "--no-focus-steal" in args:
+                    return 1, {"ok": False, "code": "needs_focus", "error": "Folders menu requires focus"}, ""
+                return 0, {"ok": True, "status": "dispatched", "conversation_id": "c_focus_ok", "title": deferred_job["title"]}, ""
+
+            with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+                 mock.patch.object(q, "gemini_allow_supports_window_ids", return_value=True), \
+                 mock.patch.object(q, "probe_idle_seconds", return_value=25.0), \
+                 mock.patch.object(q, "register_in_tracker", return_value=None), \
+                 mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow_idle_ok):
+                out_idle = q.run_job(root, deferred_job, opts)
+
+            self.assertEqual(out_idle["outcome"], "dispatched")
+            self.assertEqual(len(seen_args_idle), 2)
+            self.assertIn("--no-focus-steal", seen_args_idle[0])
+            self.assertIn("--allow-focus-steal", seen_args_idle[1])
+
+
 if __name__ == "__main__":
     unittest.main()
 

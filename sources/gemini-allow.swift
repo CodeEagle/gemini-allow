@@ -39,6 +39,8 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
       --ax-rename           Rename a sidebar conversation via native AX (requires --title and --conv-id or --match-title).
       --ax-delete           Delete a terminal sidebar conversation via native AX with 4-layer safety firewall.
       --ax-dispatch         Dispatch a new Task conversation via native AX (--dir, --title, --prompt-file, [--model neon|carbon|helium|hydrogen|auto], native NSOpenPanel mount).
+      --no-focus-steal      Keep AX subcommands (--ax-dispatch/--ax-rename/--ax-delete) strictly background without app.activate/AXRaise (default; returns code=needs_focus if foreground is required).
+      --allow-focus-steal   Allow short focus elevation with desktop snapshot/restore when background AX fails.
       --probe               Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
       --probe-chat <id>     Switch to sidebar conversation <id>, inspect latest rows and exit.
       --selftest-quota      Run offline self-tests for the quota limit/recovery detector and exit.
@@ -118,6 +120,7 @@ var daemonPollIntervalMs = 900
 var minCrossChatSwitchGapSec: Double = 4.0
 var dedicatedWorkerWindowEnabled = true
 var ignoreQuotaConfigEnabled = false
+var noFocusStealConfigRaw: String? = nil
 var autoContinueEnabled = true
 var autoContinueDiagWatchEnabled = true
 var autoContinueStructuralEnabled = true
@@ -313,6 +316,7 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             case "SLOW_TIMEOUT_STREAK": if let n = Int(val), n > 0 { slowTimeoutStreakThreshold = n }
             case "AUTO_RESTART_COOLDOWN_SEC": if let n = Int(val), n >= 0 { autoRestartCooldownSec = n }
             case "AUTO_RESTART_MAX_UPTIME_SEC": if let n = Int(val), n >= 0 { autoRestartMaxUptimeSec = n }
+            case "NO_FOCUS_STEAL": noFocusStealConfigRaw = val
             default: break
         }
     }
@@ -535,8 +539,70 @@ let micButtonId = "mic_button"
 let stopButtonId = "stop_button"
 
 func isSettingsSearchElement(_ ident: String, desc: String, ph: String) -> Bool {
-    return ident == settingsSearchFieldId || desc == "搜索设置" || ph == "搜索"
+    return ident == settingsSearchFieldId
+        || desc == "搜索设置"
+        || desc.caseInsensitiveCompare("Search settings") == .orderedSame
+        || ph == "搜索"
+        || ph.caseInsensitiveCompare("Search settings") == .orderedSame
 }
+
+private let geminiSettingsWindowTitlesLower: [String] = [
+    "设置", "settings", "usage limits", "用量限额",
+    "connected folders", "已关联的文件夹",
+    "gemini sign in", "sign in", "登录",
+    "about gemini", "关于 gemini",
+    "keyboard shortcuts", "快捷键"
+]
+
+func isGeminiChatWindowTitlePrefix(_ rawTitle: String) -> Bool {
+    let t = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !t.isEmpty else { return false }
+    if t.caseInsensitiveCompare("Gemini") == .orderedSame { return true }
+    let prefixes = ["Gemini –", "Gemini —", "Gemini -", "Gemini:"]
+    return prefixes.contains(where: { t.range(of: $0, options: [.anchored, .caseInsensitive]) != nil })
+}
+
+func isSettingsWindowTitle(_ rawTitle: String) -> Bool {
+    let t = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !t.isEmpty, !isGeminiChatWindowTitlePrefix(t) else { return false }
+    let low = t.lowercased()
+    return geminiSettingsWindowTitlesLower.contains(where: { low == $0 || low.hasPrefix($0) })
+}
+
+func isRenameTextFieldCandidateAX(role: String, ident: String, desc: String, placeholder: String) -> Bool {
+    guard role == "AXTextField" || role == "AXTextArea" else { return false }
+    if ident == settingsSearchFieldId || ident == composerInputId { return false }
+    let dLow = desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let pLow = placeholder.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    for blocked in ["search", "搜索", "ask gemini", "assign a task", "问问", "分配任务"] {
+        if dLow.contains(blocked) || pLow.contains(blocked) { return false }
+    }
+    return true
+}
+
+func parseNoFocusStealPolicyAX(args: [String], envVal: String?, configVal: String? = nil) -> Bool {
+    if args.contains("--allow-focus-steal") { return false }
+    if args.contains("--no-focus-steal") { return true }
+    if let rawEnv = envVal?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawEnv.isEmpty {
+        if ["0", "false", "no", "off"].contains(rawEnv) { return false }
+        if ["1", "true", "yes", "on"].contains(rawEnv) { return true }
+    }
+    if let rawCfg = configVal?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !rawCfg.isEmpty {
+        if ["0", "false", "no", "off"].contains(rawCfg) { return false }
+        if ["1", "true", "yes", "on"].contains(rawCfg) { return true }
+    }
+    return true
+}
+
+func shouldAllowFocusElevationAX(noFocusSteal: Bool, requestedActivate: Bool) -> Bool {
+    return !noFocusSteal && requestedActivate
+}
+
+var axNoFocusStealEnabled: Bool = parseNoFocusStealPolicyAX(
+    args: CommandLine.arguments,
+    envVal: ProcessInfo.processInfo.environment["GEMINI_ALLOW_NO_FOCUS_STEAL"],
+    configVal: noFocusStealConfigRaw
+)
 
 func isStopButton(_ trimmed: String, ident: String) -> Bool {
     if ident == stopButtonId { return true }
@@ -4218,7 +4284,7 @@ func prepareWindowForModalPopupAX(app: NSRunningApplication, axApp: AXUIElement,
         _ = AXUIElementSetAttributeValue(window, "AXMinimized" as CFString, kCFBooleanFalse)
         usleep(100_000)
     }
-    if activateApp {
+    if shouldAllowFocusElevationAX(noFocusSteal: axNoFocusStealEnabled, requestedActivate: activateApp) {
         if #available(macOS 14.0, *) {
             _ = app.activate()
         } else {
@@ -5329,7 +5395,11 @@ func triggerContextMenuItemAX(
         return true
     }
 
-    // 第二阶段：针对隐藏/最小化/失焦冷窗口，先拍快照短暂唤醒窗口触发菜单（操作完成后由调用方恢复原焦点）
+    // 第二阶段：默认严禁抢焦点；仅允许抢焦点时才拍快照短暂唤醒窗口重试，否则纯后台刷新行句柄重试一次
+    if axNoFocusStealEnabled {
+        let refreshedBtn = listSidebarRowsAX(in: window).first(where: { $0.id == targetSidebarId })?.el ?? rowBtn
+        return attemptTriggerSequence(on: refreshedBtn, pollTimeoutSec: 1.4)
+    }
     if snapshot == nil {
         snapshot = captureDesktopSnapshotAX(app: app, window: window)
     }
@@ -5362,19 +5432,31 @@ func findDialogOrSheetFastAX(
             }
         }
     }
-    // Priority 1: standalone modal / alert window in axApp.AXWindows
+    // Priority 1: standalone modal / alert / popover window in axApp.AXWindows
     if let appEl = axApp, let wins = attr(appEl, "AXWindows") as? [AXUIElement] {
         for w in wins where !CFEqual(w, window) {
             let (r, _, err) = copyRoleAndId(w)
             if err != .success { continue }
             let sr = str(w, "AXSubrole")
-            if isModalDialogWindowRoleAX(role: r, subrole: sr) {
+            if isModalDialogWindowRoleAX(role: r, subrole: sr)
+                || (allowPopover && (r == "AXPopover" || sr == "AXPopover")) {
                 return w
+            }
+            if allowPopover && !isGeminiChatWindowTitlePrefix(str(w, "AXTitle")) {
+                let hasRenameConfirm = axFindFirst(w, maxDepth: 6, maxNodes: 80, pred: { el, role, ident in
+                    guard role == "AXButton" else { return false }
+                    if ident == "action-button-1" || ident == "action-button-2" || ident == "CancelButton" { return true }
+                    let (t, d) = copyTitleAndDesc(el)
+                    return isRenameConfirmButtonAX(id: ident, title: t, desc: d, enabled: true)
+                }) != nil
+                if hasRenameConfirm {
+                    return w
+                }
             }
         }
     }
     // Priority 2: bounded subtree search excluding sidebar & transcript
-    if let sh = axFindFirst(window, maxDepth: 8, maxNodes: 300, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, _ in
+    if let sh = axFindFirst(window, maxDepth: 10, maxNodes: 400, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, _ in
         let sr = str(el, "AXSubrole")
         return isModalDialogWindowRoleAX(role: role, subrole: sr)
     }) {
@@ -5382,7 +5464,7 @@ func findDialogOrSheetFastAX(
     }
     // Priority 3: optional popover fallback
     if allowPopover {
-        if let pop = axFindFirst(window, maxDepth: 8, maxNodes: 300, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { _, role, _ in
+        if let pop = axFindFirst(window, maxDepth: 10, maxNodes: 400, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { _, role, _ in
             role == "AXPopover"
         }) {
             return pop
@@ -5554,24 +5636,48 @@ func nativeRenameConversationAX(
         return ["ok": false, "status": "failed", "code": "menu_not_found", "error": "context menu Rename/重命名 not found"]
     }
 
-    // 对齐 geminidock：同时兼容 AXApp 独立浮窗（1.159.4+）、AXSheet/AXDialog/AXPopover 与侧栏行内 AXTextField
+    // 对齐 geminidock：同时兼容 AXApp 独立浮窗（1.159.4+）、AXSheet/AXDialog/AXPopover、FocusedUIElement 与侧栏行内 AXTextField
     var renameContainer: AXUIElement? = nil
     var renameField: AXUIElement? = nil
+    var renameIsModal = false
     let sidebarRoot = findSidebarRootContainerAX(in: activeWin)
-    func findRenameTarget() -> (container: AXUIElement, field: AXUIElement)? {
+    func findRenameTarget() -> (container: AXUIElement, field: AXUIElement, isModal: Bool)? {
         if let sheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: true),
-           let tf = axFindFirst(sheet, maxDepth: 8, maxNodes: 200, pred: { _, role, ident in
-               (role == "AXTextField" || role == "AXTextArea") && ident != settingsSearchFieldId
+           let tf = axFindFirst(sheet, maxDepth: 12, maxNodes: 400, pred: { el, role, ident in
+               isRenameTextFieldCandidateAX(
+                   role: role,
+                   ident: ident,
+                   desc: str(el, "AXDescription"),
+                   placeholder: str(el, "AXPlaceholderValue")
+               )
            }) {
-            return (sheet, tf)
+            return (sheet, tf, true)
+        }
+        if let focusedObj = attr(axApp, "AXFocusedUIElement"), CFGetTypeID(focusedObj) == AXUIElementGetTypeID() {
+            let focusedEl = (focusedObj as! AXUIElement)
+            let (fRole, fId, fErr) = copyRoleAndId(focusedEl)
+            if fErr == .success && isRenameTextFieldCandidateAX(
+                role: fRole,
+                ident: fId,
+                desc: str(focusedEl, "AXDescription"),
+                placeholder: str(focusedEl, "AXPlaceholderValue")
+            ) {
+                if let sheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: true) {
+                    return (sheet, focusedEl, true)
+                }
+                return (sidebarRoot, focusedEl, false)
+            }
         }
         if let tf = axFindFirst(sidebarRoot, maxDepth: 16, maxNodes: 900, skipLargeMessageScroll: true, pred: { el, role, ident in
-            guard role == "AXTextField", ident != settingsSearchFieldId else { return false }
-            let desc = str(el, "AXDescription").lowercased()
-            let ph = str(el, "AXPlaceholderValue").lowercased()
-            return !desc.contains("search") && !desc.contains("搜索") && !ph.contains("search") && !ph.contains("搜索")
+            guard role == "AXTextField" else { return false }
+            return isRenameTextFieldCandidateAX(
+                role: role,
+                ident: ident,
+                desc: str(el, "AXDescription"),
+                placeholder: str(el, "AXPlaceholderValue")
+            )
         }) {
-            return (sidebarRoot, tf)
+            return (sidebarRoot, tf, false)
         }
         return nil
     }
@@ -5579,21 +5685,27 @@ func nativeRenameConversationAX(
         if let hit = findRenameTarget() {
             renameContainer = hit.container
             renameField = hit.field
+            renameIsModal = hit.isModal
             return true
         }
         return false
     }
     if renameField == nil {
-        if snapshot == nil {
-            snapshot = captureDesktopSnapshotAX(app: app, window: activeWin)
+        postKeyComboCGEvent(keyCode: 53, flags: [], targetPID: app.processIdentifier, useHID: false)
+        usleep(80_000)
+        if !axNoFocusStealEnabled {
+            if snapshot == nil {
+                snapshot = captureDesktopSnapshotAX(app: app, window: activeWin)
+            }
+            prepareWindowForModalPopupAX(app: app, axApp: axApp, window: activeWin, activateApp: true)
+            didElevateFocus = true
         }
-        prepareWindowForModalPopupAX(app: app, axApp: axApp, window: activeWin, activateApp: true)
-        didElevateFocus = true
+        let refreshedBtn = listSidebarRowsAX(in: activeWin).first(where: { $0.id == row.id })?.el ?? row.el
         if triggerContextMenuItemAX(
             app: app,
             axApp: axApp,
             window: activeWin,
-            rowBtn: row.el,
+            rowBtn: refreshedBtn,
             targetSidebarId: row.id,
             needles: ["重命名", "Rename"],
             snapshot: &snapshot,
@@ -5604,6 +5716,7 @@ func nativeRenameConversationAX(
                 if let hit = findRenameTarget() {
                     renameContainer = hit.container
                     renameField = hit.field
+                    renameIsModal = hit.isModal
                     return true
                 }
                 return false
@@ -5612,12 +5725,15 @@ func nativeRenameConversationAX(
     }
 
     guard let tf = renameField else {
+        if axNoFocusStealEnabled && !app.isActive {
+            return ["ok": false, "status": "failed", "code": "needs_focus", "error": "rename text field not found in background (no-focus-steal)"]
+        }
         return ["ok": false, "status": "failed", "code": "ax_failed", "error": "rename text field (AXSheet/inline) not found"]
     }
 
     _ = AXUIElementSetAttributeValue(tf, "AXFocused" as CFString, kCFBooleanTrue)
     guard AXUIElementSetAttributeValue(tf, "AXValue" as CFString, cleanNew as CFTypeRef) == .success else {
-        if let container = renameContainer,
+        if renameIsModal, let container = renameContainer,
            let cancelBtn = axFindFirst(container, maxDepth: 8, maxNodes: 150, pred: { el, role, ident in
                if ident == "CancelButton" || ident == "action-button-2" { return true }
                guard role == "AXButton" else { return false }
@@ -5632,34 +5748,56 @@ func nativeRenameConversationAX(
     usleep(120_000)
 
     var confirmed = false
-    if let container = renameContainer,
+    if renameIsModal, let container = renameContainer,
        let confirmBtn = findSheetConfirmButton(container, preferredLabels: ["重命名", "Rename", "保存", "Save", "确认", "Confirm", "确定", "完成", "Done", "OK"]) {
         if AXUIElementPerformAction(confirmBtn, "AXPress" as CFString) == .success {
             confirmed = true
+            _ = axWaitUntil(timeoutSec: 0.6, intervalMs: 40) { findRenameTarget() == nil }
         }
     }
-    if !confirmed {
+    if !confirmed || findRenameTarget() != nil {
         if AXUIElementPerformAction(tf, "AXConfirm" as CFString) == .success {
             confirmed = true
         }
+        usleep(150_000)
     }
-    if !confirmed {
-        postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: app.processIdentifier, useHID: didElevateFocus)
+    if !confirmed || findRenameTarget() != nil {
+        let allowHID = shouldAllowFocusElevationAX(noFocusSteal: axNoFocusStealEnabled, requestedActivate: didElevateFocus)
+        postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: app.processIdentifier, useHID: allowHID)
         confirmed = true
     }
 
+    _ = axWaitUntil(timeoutSec: 1.5, intervalMs: 60) {
+        findRenameTarget() == nil
+    }
+
+    func matchesRenamedRow(_ r: NativeSidebarRow) -> Bool {
+        if r.cleanLabel == cleanNew || r.rawLabel.contains(cleanNew) { return true }
+        if r.cleanLabel.count >= 16 {
+            let prefix = String(r.cleanLabel.trimmingCharacters(in: CharacterSet(charactersIn: "….")))
+            if !prefix.isEmpty && cleanNew.hasPrefix(prefix) { return true }
+        }
+        return false
+    }
+
     var verifiedTitle = ""
-    let ok = axWaitUntil(timeoutSec: 2.5, intervalMs: 100) {
+    var ok = axWaitUntil(timeoutSec: 2.5, intervalMs: 100) {
         let rowsNow = listSidebarRowsAX(in: activeWin)
         if let updated = rowsNow.first(where: { $0.id == row.id }) ?? matchSidebarRow(rowsNow, convId: row.convId, matchTitle: nil) {
             verifiedTitle = updated.cleanLabel
-            if updated.cleanLabel == cleanNew || updated.rawLabel.contains(cleanNew) { return true }
-            if updated.cleanLabel.count >= 16 {
-                let prefix = String(updated.cleanLabel.trimmingCharacters(in: CharacterSet(charactersIn: "….")))
-                if !prefix.isEmpty && cleanNew.hasPrefix(prefix) { return true }
-            }
+            return matchesRenamedRow(updated)
         }
         return false
+    }
+    if ok {
+        usleep(350_000)
+        let settleRows = listSidebarRowsAX(in: activeWin)
+        if let settled = settleRows.first(where: { $0.id == row.id }) ?? matchSidebarRow(settleRows, convId: row.convId, matchTitle: nil) {
+            verifiedTitle = settled.cleanLabel
+            if !matchesRenamedRow(settled) {
+                ok = false
+            }
+        }
     }
     if !ok {
         return [
@@ -5781,19 +5919,23 @@ func nativeDeleteConversationAX(
             }
         }
     }
+    var sheetClosed = false
     if let confirmBtn = matchedConfirmBtn ?? activeSheet.flatMap({ findSheetConfirmButton($0, preferredLabels: deletePreferredLabels) }) {
         AXUIElementSetMessagingTimeout(confirmBtn, 1.5)
         _ = AXUIElementPerformAction(confirmBtn, "AXPress" as CFString)
         let closed = axWaitUntil(timeoutSec: 0.45, intervalMs: 30) {
             findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false) == nil
         }
+        sheetClosed = closed
         if !closed, let stillSheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false),
            let retryBtn = findSheetConfirmButton(stillSheet, preferredLabels: deletePreferredLabels) {
             clickCenterCGEvent(retryBtn)
             let closedAfterCG = axWaitUntil(timeoutSec: 0.4, intervalMs: 30) {
                 findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false) == nil
             }
-            if !closedAfterCG, let wakeSheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false) {
+            sheetClosed = closedAfterCG
+            if !closedAfterCG, !axNoFocusStealEnabled,
+               let wakeSheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false) {
                 if snapshot == nil {
                     snapshot = captureDesktopSnapshotAX(app: app, window: activeWin)
                 }
@@ -5806,12 +5948,18 @@ func nativeDeleteConversationAX(
                 }
             }
         }
+    } else if axNoFocusStealEnabled && !app.isActive {
+        return ["ok": false, "status": "failed", "code": "needs_focus", "error": "delete confirmation sheet not accessible in background (no-focus-steal)"]
     }
     let gone = axWaitUntil(timeoutSec: 4.5, intervalMs: 80) {
         let rowsNow = listSidebarRowsAX(in: activeWin)
         return !rowsNow.contains(where: { $0.id == row.id })
     }
     if !gone {
+        if axNoFocusStealEnabled && !app.isActive && !sheetClosed {
+            dismissStaleDialogsAX(axApp: axApp, geminiPID: app.processIdentifier, window: activeWin)
+            return ["ok": false, "status": "failed", "code": "needs_focus", "error": "delete confirmation requires foreground focus (no-focus-steal)"]
+        }
         return ["ok": false, "status": "failed", "code": "ax_failed", "error": "delete verification timed out for \(row.convId)"]
     }
     return [
@@ -7303,7 +7451,7 @@ func completeOpenPanelFolderSelectionAX(
     snapshot: inout DesktopSnapshotAX?,
     didElevateFocus: inout Bool,
     minExpectedCount: Int = 0
-) -> (ok: Bool, error: String?) {
+) -> (ok: Bool, code: String, error: String?) {
     let geminiPID = app.processIdentifier
     var openHandle: OpenPanelHandleAX? = nil
     let panelAppeared = axWaitUntil(timeoutSec: 3.5, intervalMs: 50) {
@@ -7311,7 +7459,10 @@ func completeOpenPanelFolderSelectionAX(
         return openHandle != nil
     }
     guard panelAppeared, let initialPanel = openHandle else {
-        return (false, "NSOpenPanel did not appear after selecting Add new folder")
+        if axNoFocusStealEnabled && !app.isActive {
+            return (false, "needs_focus", "NSOpenPanel requires foreground focus (no-focus-steal)")
+        }
+        return (false, "ax_failed", "NSOpenPanel did not appear after selecting Add new folder")
     }
 
     let preFields = collectOpenPanelCandidateFieldsAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow)
@@ -7327,6 +7478,7 @@ func completeOpenPanelFolderSelectionAX(
     )
 
     func triggerForegroundGoToFolderShortcut() {
+        guard !axNoFocusStealEnabled else { return }
         if !didElevateFocus {
             if snapshot == nil {
                 snapshot = captureDesktopSnapshotAX(app: app, window: mainWindow)
@@ -7350,7 +7502,7 @@ func completeOpenPanelFolderSelectionAX(
         if initialPanel.pid != geminiPID {
             postKeyComboCGEvent(keyCode: 5, flags: [.maskCommand, .maskShift], targetPID: geminiPID, useHID: false)
         }
-        _ = axWaitUntil(timeoutSec: 0.45, intervalMs: 40) {
+        _ = axWaitUntil(timeoutSec: 0.55, intervalMs: 40) {
             pathFieldHit = findGoToFolderPathFieldAX(
                 axApp: axApp,
                 geminiPID: geminiPID,
@@ -7362,8 +7514,8 @@ func completeOpenPanelFolderSelectionAX(
         }
     }
 
-    // 2. 若 XPC NSRemoteOpenPanel 需前台焦点才响应 ⇧⌘G，则保存快照短暂切前台投递并支持自动二次重试（选完立即恢复）
-    if pathFieldHit == nil {
+    // 2. 若 XPC NSRemoteOpenPanel 需前台焦点才响应 ⇧⌘G：no-focus-steal 模式下直接返回 needs_focus 延后到空闲再执行，绝不抢焦点
+    if pathFieldHit == nil && !axNoFocusStealEnabled {
         triggerForegroundGoToFolderShortcut()
         _ = axWaitUntil(timeoutSec: 1.2, intervalMs: 45) {
             pathFieldHit = findGoToFolderPathFieldAX(
@@ -7376,7 +7528,7 @@ func completeOpenPanelFolderSelectionAX(
             return pathFieldHit != nil
         }
     }
-    if pathFieldHit == nil {
+    if pathFieldHit == nil && !axNoFocusStealEnabled {
         triggerForegroundGoToFolderShortcut()
         _ = axWaitUntil(timeoutSec: 1.0, intervalMs: 45) {
             pathFieldHit = findGoToFolderPathFieldAX(
@@ -7391,8 +7543,12 @@ func completeOpenPanelFolderSelectionAX(
     }
 
     guard var pf = pathFieldHit else {
+        postKeyComboCGEvent(keyCode: 53, flags: [], targetPID: initialPanel.pid, useHID: false)
         dismissStaleDialogsAX(axApp: axApp, geminiPID: geminiPID, window: mainWindow)
-        return (false, "GoToFolder PathTextField not reachable in NSOpenPanel")
+        if axNoFocusStealEnabled && !app.isActive {
+            return (false, "needs_focus", "NSOpenPanel requires foreground focus (no-focus-steal)")
+        }
+        return (false, "ax_failed", "GoToFolder PathTextField not reachable in NSOpenPanel")
     }
 
     func writeAndVerifyPathField(_ field: (el: AXUIElement, pid: pid_t)) -> (ok: Bool, readBack: String) {
@@ -7407,33 +7563,34 @@ func completeOpenPanelFolderSelectionAX(
         if setErr == .success && isValidOpenPanelPathReadbackAX(readBack: rb, targetFolder: targetFolder) {
             return (true, rb)
         }
-        // 仅当该控件确实可写且已获焦时才走键盘直输，防止焦点仍在文件列表导致敲在 'AGENTS.md' 上
         guard isAttributeSettable(field.el, "AXValue") else {
             return (false, rb)
         }
-        if !didElevateFocus {
-            if snapshot == nil {
-                snapshot = captureDesktopSnapshotAX(app: app, window: mainWindow)
+        if !axNoFocusStealEnabled {
+            if !didElevateFocus {
+                if snapshot == nil {
+                    snapshot = captureDesktopSnapshotAX(app: app, window: mainWindow)
+                }
+                prepareWindowForModalPopupAX(app: app, axApp: axApp, window: mainWindow, activateApp: true)
+                didElevateFocus = true
             }
-            prepareWindowForModalPopupAX(app: app, axApp: axApp, window: mainWindow, activateApp: true)
-            didElevateFocus = true
-        }
-        _ = AXUIElementSetAttributeValue(field.el, "AXFocused" as CFString, kCFBooleanTrue)
-        usleep(60_000)
-        if axBoolVal(field.el, "AXFocused") == true {
-            _ = AXUIElementSetAttributeValue(field.el, "AXValue" as CFString, "" as CFTypeRef)
-            postKeyComboCGEvent(keyCode: 0, flags: [.maskCommand], targetPID: field.pid, useHID: true)
-            usleep(40_000)
-            postUnicodeTextCGEvent(targetFolder, targetPID: field.pid, useHID: true)
-            usleep(130_000)
-            rb = str(field.el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+            _ = AXUIElementSetAttributeValue(field.el, "AXFocused" as CFString, kCFBooleanTrue)
+            usleep(60_000)
+            if axBoolVal(field.el, "AXFocused") == true {
+                _ = AXUIElementSetAttributeValue(field.el, "AXValue" as CFString, "" as CFTypeRef)
+                postKeyComboCGEvent(keyCode: 0, flags: [.maskCommand], targetPID: field.pid, useHID: true)
+                usleep(40_000)
+                postUnicodeTextCGEvent(targetFolder, targetPID: field.pid, useHID: true)
+                usleep(130_000)
+                rb = str(field.el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
         return (isValidOpenPanelPathReadbackAX(readBack: rb, targetFolder: targetFolder), rb)
     }
 
     // 3. 零剪贴板写入目标路径并严格校验 AXValue 包含 '/' 或 '~' 目标前缀（绝不接受 'AGENTS.md'）
     var writeRes = writeAndVerifyPathField(pf)
-    if !writeRes.ok {
+    if !writeRes.ok && !axNoFocusStealEnabled {
         // GoToFolder 可能尚未真正聚焦展开，重新投递一次前台 ⇧⌘G 再重定位可写路径框
         triggerForegroundGoToFolderShortcut()
         var refreshedPf: (el: AXUIElement, pid: pid_t)? = nil
@@ -7454,8 +7611,12 @@ func completeOpenPanelFolderSelectionAX(
     }
 
     guard writeRes.ok else {
+        postKeyComboCGEvent(keyCode: 53, flags: [], targetPID: initialPanel.pid, useHID: false)
         dismissStaleDialogsAX(axApp: axApp, geminiPID: geminiPID, window: mainWindow)
-        return (false, "GoToFolder PathTextField readback invalid ('\(writeRes.readBack)' vs '\(targetFolder)')")
+        if axNoFocusStealEnabled && !app.isActive {
+            return (false, "needs_focus", "NSOpenPanel requires foreground focus (no-focus-steal)")
+        }
+        return (false, "ax_failed", "GoToFolder PathTextField readback invalid ('\(writeRes.readBack)' vs '\(targetFolder)')")
     }
 
     // 4. 确认前往目录（先 AXConfirm 并等待 GoToWindow 表单收起，仅未收起时才在前台补发一次 Return，避免双回车误触）
@@ -7479,7 +7640,7 @@ func completeOpenPanelFolderSelectionAX(
         ) {
             let curVal = str(stillPf.el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
             if isValidOpenPanelPathReadbackAX(readBack: curVal, targetFolder: targetFolder) || curVal.hasPrefix("/") || curVal.hasPrefix("~") {
-                if !didElevateFocus {
+                if !axNoFocusStealEnabled && !didElevateFocus {
                     if snapshot == nil {
                         snapshot = captureDesktopSnapshotAX(app: app, window: mainWindow)
                     }
@@ -7488,7 +7649,8 @@ func completeOpenPanelFolderSelectionAX(
                 }
                 _ = AXUIElementSetAttributeValue(stillPf.el, "AXFocused" as CFString, kCFBooleanTrue)
                 usleep(50_000)
-                postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: stillPf.pid, useHID: true)
+                let allowHID = shouldAllowFocusElevationAX(noFocusSteal: axNoFocusStealEnabled, requestedActivate: didElevateFocus)
+                postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: stillPf.pid, useHID: allowHID)
                 goToDismissed = axWaitUntil(timeoutSec: 0.7, intervalMs: 45) {
                     findGoToFolderPathFieldAX(
                         axApp: axApp,
@@ -7509,16 +7671,17 @@ func completeOpenPanelFolderSelectionAX(
         okHit = findOpenPanelOKButtonAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow)
         return okHit != nil
     }
+    let allowHIDOk = shouldAllowFocusElevationAX(noFocusSteal: axNoFocusStealEnabled, requestedActivate: didElevateFocus)
     if let okBtn = okHit {
         _ = AXUIElementPerformAction(okBtn.btn, "AXPress" as CFString)
     } else {
-        postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: initialPanel.pid, useHID: didElevateFocus)
+        postKeyComboCGEvent(keyCode: 36, flags: [], targetPID: initialPanel.pid, useHID: allowHIDOk)
     }
 
     let closedFirst = axWaitUntil(timeoutSec: 1.0, intervalMs: 60) {
         findOpenPanelAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow) == nil
     }
-    if !closedFirst {
+    if !closedFirst && !axNoFocusStealEnabled {
         if !didElevateFocus {
             if snapshot == nil {
                 snapshot = captureDesktopSnapshotAX(app: app, window: mainWindow)
@@ -7537,12 +7700,17 @@ func completeOpenPanelFolderSelectionAX(
     }
 
     if findOpenPanelAX(axApp: axApp, geminiPID: geminiPID, mainWindow: mainWindow) != nil {
+        postKeyComboCGEvent(keyCode: 53, flags: [], targetPID: initialPanel.pid, useHID: false)
         dismissStaleDialogsAX(axApp: axApp, geminiPID: geminiPID, window: mainWindow)
-        return (false, "NSOpenPanel failed to confirm folder '\(targetFolder)'")
+        if axNoFocusStealEnabled && !app.isActive {
+            return (false, "needs_focus", "NSOpenPanel requires foreground focus (no-focus-steal)")
+        }
+        return (false, "ax_failed", "NSOpenPanel failed to confirm folder '\(targetFolder)'")
     }
 
     let folderBase = URL(fileURLWithPath: targetFolder).lastPathComponent
-    return handleFolderAllowSheetAX(window: mainWindow, axApp: axApp, expectedBasename: folderBase, minExpectedCount: minExpectedCount)
+    let allowRes = handleFolderAllowSheetAX(window: mainWindow, axApp: axApp, expectedBasename: folderBase, minExpectedCount: minExpectedCount)
+    return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
 }
 
 struct FolderMenuRowTargetAX {
@@ -7995,21 +8163,19 @@ func attachSingleFolderAX(
     }
 
     func openFolderMenu(activateFirst: Bool) -> (inspected: FolderMenuInspectResult?, sem: DispatchSemaphore?) {
-        if activateFirst {
+        let effActivate = shouldAllowFocusElevationAX(noFocusSteal: axNoFocusStealEnabled, requestedActivate: activateFirst)
+        if effActivate {
             if snapshot == nil {
                 snapshot = captureDesktopSnapshotAX(app: app, window: window)
             }
             prepareWindowForModalPopupAX(app: app, axApp: axApp, window: window, activateApp: true)
             didElevateFocus = true
-        } else {
-            // 若隐藏/最小化但无需抢焦点，先确保窗口未处于挂起态以便菜单构建（快照兜底还原）
-            if app.isHidden || axBoolVal(window, "AXMinimized") == true {
-                if snapshot == nil {
-                    snapshot = captureDesktopSnapshotAX(app: app, window: window)
-                }
-                prepareWindowForModalPopupAX(app: app, axApp: axApp, window: window, activateApp: false)
-                didElevateFocus = true
+        } else if app.isHidden || axBoolVal(window, "AXMinimized") == true {
+            if snapshot == nil {
+                snapshot = captureDesktopSnapshotAX(app: app, window: window)
             }
+            prepareWindowForModalPopupAX(app: app, axApp: axApp, window: window, activateApp: false)
+            didElevateFocus = true
         }
         guard let triggerHit = locateFolderTriggerBtn() else {
             lastTriggerMissing = true
@@ -8030,7 +8196,7 @@ func attachSingleFolderAX(
         }
         var res: FolderMenuInspectResult? = nil
         var sawPopupAt: Date? = nil
-        let waitSec = activateFirst ? 2.0 : 1.3
+        let waitSec = effActivate ? 2.0 : 1.0
         _ = axWaitUntil(timeoutSec: waitSec, intervalMs: 25) {
             res = inspectOpenFolderMenu()
             guard let cur = res else { return false }
@@ -8044,12 +8210,31 @@ func attachSingleFolderAX(
             // 菜单壳已出现但目录滚动区尚在异步加载书签行时，短等最多 0.35s 避免过早误判 exactItem == nil
             return Date().timeIntervalSince(sawPopupAt!) >= 0.35
         }
+        if res == nil && !effActivate {
+            DispatchQueue.global(qos: .userInteractive).async {
+                AXUIElementSetMessagingTimeout(fBtn, 4.0)
+                _ = AXUIElementPerformAction(fBtn, "AXShowMenu" as CFString)
+            }
+            sawPopupAt = nil
+            _ = axWaitUntil(timeoutSec: 1.0, intervalMs: 25) {
+                res = inspectOpenFolderMenu()
+                guard let cur = res else { return false }
+                if cur.directOpenPanel || cur.exactItem != nil || cur.hasAnyFolderRow {
+                    return true
+                }
+                if sawPopupAt == nil {
+                    sawPopupAt = Date()
+                    return false
+                }
+                return Date().timeIntervalSince(sawPopupAt!) >= 0.35
+            }
+        }
         return (res, sem)
     }
 
-    // 第一阶段：纯后台弹出 Folders 菜单；若失焦冷窗口未弹出，自动升级第二阶段快照唤醒重试（根治 menu_not_found）
+    // 第一阶段：纯后台弹出 Folders 菜单；仅在允许抢焦点时才升级激活窗口重试，否则直接返回 needs_focus
     var attempt = openFolderMenu(activateFirst: false)
-    if attempt.inspected == nil {
+    if attempt.inspected == nil && !axNoFocusStealEnabled {
         cancelAllMenus(in: [window, axApp])
         if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.4) }
         attempt = openFolderMenu(activateFirst: true)
@@ -8060,6 +8245,9 @@ func attachSingleFolderAX(
         if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.5) }
         if lastTriggerMissing {
             return (false, "menu_not_found", "folder trigger button not found for '\(folderCanon)'")
+        }
+        if axNoFocusStealEnabled && !app.isActive {
+            return (false, "needs_focus", "Folders menu requires focus in background (no-focus-steal)")
         }
         return (false, "menu_not_found", "failed to open populated Folders AXMenu for '\(folderCanon)' (trigger='\(lastTriggerLabel)', containers=\(lastContainerCount))")
     }
@@ -8076,7 +8264,7 @@ func attachSingleFolderAX(
             didElevateFocus: &didElevateFocus,
             minExpectedCount: nextMinChipCount
         )
-        return (opRes.ok, opRes.ok ? "ok" : "ax_failed", opRes.error)
+        return (opRes.ok, opRes.code, opRes.error)
     }
 
     // 路径 A2：ConnectedFolderNSMenu 列表较长首次可见行未命中 exactItem 时，利用内置 TransparentSearchTextField ('Search folders' / '搜索文件夹') 过滤秒选
@@ -8086,7 +8274,7 @@ func attachSingleFolderAX(
         let sfErr = AXUIElementSetAttributeValue(sf, "AXValue" as CFString, query as CFTypeRef)
         usleep(100_000)
         var sfReadBack = str(sf, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
-        if (sfErr != .success || sfReadBack.isEmpty) && !didElevateFocus {
+        if (sfErr != .success || sfReadBack.isEmpty) && !didElevateFocus && !axNoFocusStealEnabled {
             if snapshot == nil {
                 snapshot = captureDesktopSnapshotAX(app: app, window: window)
             }
@@ -8118,7 +8306,7 @@ func attachSingleFolderAX(
             usleep(80_000)
             sfReadBack = str(sf, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if (sfErr != .success || sfReadBack.isEmpty) && didElevateFocus && axBoolVal(sf, "AXFocused") == true {
+        if (sfErr != .success || sfReadBack.isEmpty) && !axNoFocusStealEnabled && didElevateFocus && axBoolVal(sf, "AXFocused") == true {
             postKeyComboCGEvent(keyCode: 0, flags: [.maskCommand], targetPID: geminiPID, useHID: true)
             usleep(30_000)
             postUnicodeTextCGEvent(query, targetPID: geminiPID, useHID: true)
@@ -8290,7 +8478,7 @@ func attachSingleFolderAX(
         return resolved
     }
 
-    if inspected.exactItem == nil && inspected.addItem == nil && !didElevateFocus {
+    if inspected.exactItem == nil && inspected.addItem == nil && !didElevateFocus && !axNoFocusStealEnabled {
         cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
         if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.5) }
         let reopened = openFolderMenu(activateFirst: true)
@@ -8306,7 +8494,7 @@ func attachSingleFolderAX(
                     didElevateFocus: &didElevateFocus,
                     minExpectedCount: nextMinChipCount
                 )
-                return (opRes.ok, opRes.ok ? "ok" : "ax_failed", opRes.error)
+                return (opRes.ok, opRes.code, opRes.error)
             }
             let filteredReopen = applySearchFilterIfNeeded(rInsp)
             inspected = filteredReopen
@@ -8318,6 +8506,9 @@ func attachSingleFolderAX(
 
     cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
     if let s = attempt.sem { _ = s.wait(timeout: .now() + 0.5) }
+    if axNoFocusStealEnabled && !app.isActive && inspected.exactItem == nil {
+        return (false, "needs_focus", "Folders menu resolution requires focus (no-focus-steal; hasSearch=\(inspected.searchField != nil ? 1 : 0))")
+    }
     return (false, "ax_failed", "folder '\(folderCanon)' missing in Folders menu and Add new folder item unavailable (hasSearch=\(inspected.searchField != nil ? 1 : 0), hasRows=\(inspected.hasAnyFolderRow ? 1 : 0), parents=\(inspected.parentCandidates.count), containers=\(lastContainerCount))")
 }
 
@@ -9053,12 +9244,10 @@ func selectModelNativeAX(
         return postCenterClickCGEventAX(el, targetPID: app.processIdentifier)
     }
 
-    // b) 点击模型选择按钮打开弹出面板（优先纯后台 AXPress，冷态未弹出再复用快照短暂唤醒并在派发提交前还原焦点）
-    let openModes: [(useWake: Bool, activateApp: Bool)] = [
-        (false, false),
-        (true, false),
-        (true, true),
-    ]
+    // b) 点击模型选择按钮打开弹出面板（--no-focus-steal 默认严格禁止 activateApp）
+    let openModes: [(useWake: Bool, activateApp: Bool)] = axNoFocusStealEnabled
+        ? [(false, false), (true, false)]
+        : [(false, false), (true, false), (true, true)]
 
     var openedScan: ModelPopupScanAX? = nil
     var lastOpenedContainersCount = 0
@@ -9131,6 +9320,9 @@ func selectModelNativeAX(
         cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
         if let cur = findModelSelectorButtonAX(in: window), cur.activeModel == requestedModel {
             return (true, "ok", requestedModel.rawValue, nil)
+        }
+        if axNoFocusStealEnabled && !app.isActive {
+            return (false, "needs_focus", nil, "model selector popover requires focus (no-focus-steal; containers=\(lastOpenedContainersCount))")
         }
         return (false, "ax_failed", nil, "model selector popover did not open for '\(requestedModel.rawValue)' (containers=\(lastOpenedContainersCount))")
     }
@@ -9216,7 +9408,7 @@ func selectModelNativeAX(
             }
             _ = axWaitUntil(timeoutSec: 1.8, intervalMs: 70) { pollTileTransition() }
             if !switchedNow && detailScan == nil {
-                if !didElevateFocus {
+                if !axNoFocusStealEnabled && !didElevateFocus {
                     if snapshot == nil {
                         snapshot = captureDesktopSnapshotAX(app: app, window: window)
                     }
@@ -9361,10 +9553,11 @@ func nativeDispatchTaskAX(
         return false
     }
 
-    let usedMenuBarTrigger = triggerNewChatViaMenuBarAX()
-    var triggeredNew = usedMenuBarTrigger
+    // 1. 触发新建对话（窗口内按钮纯后台 AXPress 优先 -> MenuBar 回退，避免唤醒主菜单抢焦点）
+    let usedButtonTrigger = triggerNewChatViaButtonAX()
+    var triggeredNew = usedButtonTrigger
     if !triggeredNew {
-        triggeredNew = triggerNewChatViaButtonAX()
+        triggeredNew = triggerNewChatViaMenuBarAX()
     }
     guard triggeredNew else {
         restoreDesktopIfNeeded()
@@ -9427,7 +9620,7 @@ func nativeDispatchTaskAX(
 
     var composerAppeared = waitForComposerReadyAX(timeoutSec: 1.8)
     if !composerAppeared {
-        let retriedAlt = usedMenuBarTrigger ? triggerNewChatViaButtonAX() : triggerNewChatViaMenuBarAX()
+        let retriedAlt = usedButtonTrigger ? triggerNewChatViaMenuBarAX() : triggerNewChatViaButtonAX()
         if retriedAlt {
             composerAppeared = waitForComposerReadyAX(timeoutSec: 2.5)
         }
@@ -11294,6 +11487,19 @@ func runQuotaSelfTest() -> Bool {
         check(!isAllowConfirmationButton(codeCopyBtn, customAllowNeedles: legacyOnlyNeedles) && !isAllowConfirmationButton(sendWithReturn, customAllowNeedles: legacyOnlyNeedles) && !isAllowConfirmationButton(disabledAllow, customAllowNeedles: legacyOnlyNeedles), "K8f 工具栏/复制/发送/禁用按钮零误触")
     }
 
+    check(
+        parseNoFocusStealPolicyAX(args: [], envVal: nil) == true
+            && parseNoFocusStealPolicyAX(args: ["--allow-focus-steal"], envVal: nil) == false
+            && parseNoFocusStealPolicyAX(args: ["--no-focus-steal"], envVal: "0") == true
+            && parseNoFocusStealPolicyAX(args: [], envVal: "0") == false
+            && parseNoFocusStealPolicyAX(args: [], envVal: "false") == false
+            && parseNoFocusStealPolicyAX(args: [], envVal: "1") == true
+            && shouldAllowFocusElevationAX(noFocusSteal: true, requestedActivate: true) == false
+            && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: true) == true
+            && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: false) == false,
+        "H84 默认 --no-focus-steal 策略与 --allow-focus-steal / 环境变量覆盖及 focus elevation 硬门禁判定精确"
+    )
+
     if failures.isEmpty {
         print("selftest-quota: \(checks) checks PASSED")
         return true
@@ -11564,6 +11770,19 @@ func runEventsSelfTest() -> Bool {
     check(diagWake.wokenByEvent && diagWake.diagDirty && diagElapsed < 0.8, String(format: "E40 kqueue diagnostic 日志写入实时唤醒 (%.3fs)", diagElapsed))
 
     sqlite3_close(handle)
+    check(
+        parseNoFocusStealPolicyAX(args: [], envVal: nil) == true
+            && parseNoFocusStealPolicyAX(args: ["--allow-focus-steal"], envVal: nil) == false
+            && parseNoFocusStealPolicyAX(args: ["--no-focus-steal"], envVal: "0") == true
+            && parseNoFocusStealPolicyAX(args: [], envVal: "0") == false
+            && parseNoFocusStealPolicyAX(args: [], envVal: "false") == false
+            && parseNoFocusStealPolicyAX(args: [], envVal: "1") == true
+            && shouldAllowFocusElevationAX(noFocusSteal: true, requestedActivate: true) == false
+            && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: true) == true
+            && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: false) == false,
+        "H84 默认 --no-focus-steal 策略与 --allow-focus-steal / 环境变量覆盖及 focus elevation 硬门禁判定精确"
+    )
+
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
         return true
@@ -12080,6 +12299,52 @@ func runHealthAndMountSelfTest() -> Bool {
         pureHumanDecision.reason == nil && !pureHumanDecision.blockedByQuota,
         "H80 纯人工方案选择断连提示仍保持拒绝自动发送"
     )
+    check(
+        isSettingsWindowTitle("Usage limits")
+            && isSettingsWindowTitle("用量限额")
+            && isSettingsWindowTitle("Settings")
+            && isSettingsWindowTitle("设置")
+            && isSettingsWindowTitle("Gemini Sign In")
+            && isSettingsWindowTitle("Connected folders")
+            && !isSettingsWindowTitle("Gemini – Usage limits debug")
+            && !isSettingsWindowTitle("Gemini — [进行中]Settings修复")
+            && isSettingsSearchElement("", desc: "Search settings", ph: ""),
+        "H81 Usage limits 等非聊天设置/登录窗口精确识别为非聊天窗且绝不误判含关键词真实对话"
+    )
+    check(
+        isGeminiChatWindowTitlePrefix("Gemini")
+            && isGeminiChatWindowTitlePrefix("Gemini – [管理] BitDance")
+            && isGeminiChatWindowTitlePrefix("Gemini — New chat")
+            && isGeminiChatWindowTitlePrefix("Gemini - Test")
+            && !isGeminiChatWindowTitlePrefix("Usage limits")
+            && !isGeminiChatWindowTitlePrefix("General")
+            && !isGeminiChatWindowTitlePrefix("Account")
+            && !isGeminiChatWindowTitlePrefix("用量限额")
+            && !isGeminiChatWindowTitlePrefix(""),
+        "H82 聊天窗口标题前缀判定精确区分 Gemini 对话窗与独立设置子面板"
+    )
+    check(
+        isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Conversation title", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: composerInputId, desc: "", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: composerInputId, desc: "", placeholder: "Ask Gemini")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: settingsSearchFieldId, desc: "Search settings", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Search", placeholder: "搜索")
+            && !isRenameTextFieldCandidateAX(role: "AXButton", ident: "", desc: "Rename", placeholder: ""),
+        "H83 重命名输入框候选过滤精确放行命名框并排除搜索框与主输入框"
+    )
+
+    check(
+        parseNoFocusStealPolicyAX(args: [], envVal: nil) == true
+            && parseNoFocusStealPolicyAX(args: ["--allow-focus-steal"], envVal: nil) == false
+            && parseNoFocusStealPolicyAX(args: ["--no-focus-steal"], envVal: "0") == true
+            && parseNoFocusStealPolicyAX(args: [], envVal: "0") == false
+            && parseNoFocusStealPolicyAX(args: [], envVal: "false") == false
+            && parseNoFocusStealPolicyAX(args: [], envVal: "1") == true
+            && shouldAllowFocusElevationAX(noFocusSteal: true, requestedActivate: true) == false
+            && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: true) == true
+            && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: false) == false,
+        "H84 默认 --no-focus-steal 策略与 --allow-focus-steal / 环境变量覆盖及 focus elevation 硬门禁判定精确"
+    )
 
     if failures.isEmpty {
         print("selftest-health: \(checks) checks PASSED")
@@ -12420,6 +12685,19 @@ func runModelSelectorSelfTest() -> Bool {
             && quotaGetMore.kind == .switchAction && quotaGetMore.isQuotaLimited
             && quotaZhTw.kind == .switchAction && quotaZhTw.isQuotaLimited,
         "M25 简繁 Periodic Table CTA 与限额/解锁提示识别"
+    )
+
+    check(
+        parseNoFocusStealPolicyAX(args: [], envVal: nil) == true
+            && parseNoFocusStealPolicyAX(args: ["--allow-focus-steal"], envVal: nil) == false
+            && parseNoFocusStealPolicyAX(args: ["--no-focus-steal"], envVal: "0") == true
+            && parseNoFocusStealPolicyAX(args: [], envVal: "0") == false
+            && parseNoFocusStealPolicyAX(args: [], envVal: "false") == false
+            && parseNoFocusStealPolicyAX(args: [], envVal: "1") == true
+            && shouldAllowFocusElevationAX(noFocusSteal: true, requestedActivate: true) == false
+            && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: true) == true
+            && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: false) == false,
+        "H84 默认 --no-focus-steal 策略与 --allow-focus-steal / 环境变量覆盖及 focus elevation 硬门禁判定精确"
     )
 
     if failures.isEmpty {
@@ -12911,9 +13189,14 @@ var unloadedRetryCount: [String: Int] = [:]
 let idleInspectCooldownSec: TimeInterval = 600
 var lastWorkerWindowSpawnAttempt: Date = .distantPast
 
-func isSettingsWindowTitle(_ rawTitle: String) -> Bool {
-    let t = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-    return t.hasPrefix("设置") || t.lowercased().hasPrefix("settings")
+func hasSettingsSearchFieldAX(_ win: AXUIElement) -> Bool {
+    return axFindFirst(win, maxDepth: 8, maxNodes: 80, skipLargeMessageScroll: true, skipSidebarOutline: true, pred: { el, role, elId in
+        if elId == settingsSearchFieldId { return true }
+        if role == "AXTextField" || role == "AXTextArea" {
+            return isSettingsSearchElement(elId, desc: str(el, "AXDescription"), ph: str(el, "AXPlaceholderValue"))
+        }
+        return false
+    }) != nil
 }
 
 func isDispatchQueueBusy() -> Bool {
@@ -12987,6 +13270,21 @@ func isRealGeminiChatWindow(_ win: AXUIElement) -> Bool {
     }
     guard let kids = attr(win, "AXChildren") as? [AXUIElement], !kids.isEmpty else {
         return false
+    }
+    if hasSettingsSearchFieldAX(win) {
+        return false
+    }
+    if !title.isEmpty && !isGeminiChatWindowTitlePrefix(title) {
+        let hasChatUI = axFindFirst(win, maxDepth: 10, maxNodes: 150, skipLargeMessageScroll: true, skipSidebarOutline: false, pred: { _, _, elId in
+            return elId == composerInputId
+                || elId == sendButtonId
+                || elId == stopButtonId
+                || elId == "chat-input-mode-assign"
+                || elId.hasPrefix("sidebar.conversation.")
+        }) != nil
+        if !hasChatUI {
+            return false
+        }
     }
     return true
 }

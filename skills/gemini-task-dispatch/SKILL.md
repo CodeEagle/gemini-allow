@@ -227,6 +227,9 @@ EOF
 ```
 - **文件入队备选方案（严禁写 `/tmp/...`）**：若提示词过长必须落盘，请写入当前仓库内部 `<repo>/.git/gdq_prompt_<slug>.txt`（免触发单仓沙盒越界与 `POLICY_DECISION_DENY`），入队成功后立即删除该临时文件。
 - **入队返回校验**：`cmd_add` 成功 JSON 直接返回 `attached_dirs` 与 `auto_inferred_extra_dirs`，用于当场核验挂载清单。
+- **派发自动清理当前项目终态会话规则（默认开启）**：每次通过 `gemini-dispatch-queue add`（或 MCP `dispatch`）派发新任务时，队列会自动在同锁内去重并入队一个低优先级（`priority=-100`, `not_before=+20s`）后台删除任务，清理当前 `[项目]` 对应的 `[已完成][项目]`、`[已完结][项目]`、`[已废弃][项目]`（含 `[Review]` / `[Relay]` 子前缀），受四层安全防火墙保护，**绝不触碰** `[管理]`、`[进行中]`、`[待开始]`、`[阻塞]` 或其他项目；仅特殊需要保留同项目历史终态会话时传 `--no-cleanup-terminal`（或 MCP `cleanup_terminal=false`），全局可通过 `gemini-dispatch-queue config --auto-cleanup-terminal on|off` 切换。
+- **零抢焦点默认策略（`--no-focus-steal` + `needs_focus` 空闲延迟）**：`gemini-allow`（`--ax-dispatch` / `--ax-rename` / `--ax-delete`）与 `gemini-dispatch-queue` 默认全程启用 `--no-focus-steal`，严禁 `app.activate()`、`AXRaise` 或抢占用户当前输入焦点；若遇 Xcode/AppKit/XPC `NSOpenPanel` 等必须短暂前台响应的弹出窗口，优先返回 `code=needs_focus`——当用户仍在操作（空闲 `< 15s`）时自动将任务无痛延迟 15s 回 `pending/`（不消耗 `attempts`），仅当检测到用户空闲 `>= 15s`（或任务带 `--urgent`）时才自动附带 `--allow-focus-steal` 完成并立即还原原应用与焦点。
+- **侧边栏标题自愈与停止会话收口（`reconcile-sidebar`）**：若个别对话因云端晚生成标题/失焦导致未命名（仅显示提示词前缀或空标题），或台账已在 `gemini-dispatched-tasks.json` 关闭而侧边栏仍停留在 `[进行中]`，可执行 `gemini-dispatch-queue reconcile-sidebar [--dry-run]`（且 `drain` 守护轮询每 10 分钟自动轻扫一次）比对台账自动入队重命名修复，并列出未跟踪的停止 `[进行中]` 会话供核查。
 
 `launchd` (`local.gemini-dispatch-queue`) wakes immediately on `WatchPaths`, protects any unsent draft or active parent chat in `Gemini.app`, dispatches in pure background (`--backend auto` 100% pure `native-ax` via `gemini-allow --ax-dispatch`; explicit `--backend cua` or `agy` retained only as opt-in legacy backends), registers the `c_*` conversation, and moves jobs after `submitted` failure to `review/` (never auto-retrying post-send jobs).
 

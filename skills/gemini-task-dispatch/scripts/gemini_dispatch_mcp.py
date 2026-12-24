@@ -103,6 +103,11 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "no_home": {"type": "boolean", "description": "显式关闭默认 ~ 主目录挂载（谨慎使用）", "default": False},
                 "require_authorized": {"type": "boolean", "description": "若目录不在 Gemini 已授权目录内则拒绝入队", "default": False},
+                "cleanup_terminal": {
+                    "type": "boolean",
+                    "description": "派发时自动入队低优先级后台任务清理当前 [项目] 的 [已完成]/[已完结]/[已废弃] 会话（默认 true）",
+                    "default": True,
+                },
             },
             "required": ["dir", "title", "prompt"],
         },
@@ -249,6 +254,8 @@ def _call_dispatch(args: dict[str, Any]) -> dict[str, Any]:
         cmd.append("--no-home")
     if args.get("require_authorized"):
         cmd.append("--require-authorized")
+    if args.get("cleanup_terminal") is False:
+        cmd.append("--no-cleanup-terminal")
     return _run_json_cmd(cmd)
 
 

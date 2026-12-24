@@ -194,6 +194,9 @@ MODEL_QUOTA_HINT_RE = re.compile(
 DEDUPE_DONE_WINDOW_SEC = 24 * 3600
 LAUNCHD_LABEL = "local.gemini-dispatch-queue"
 DEFAULT_DELETE_PRIORITY = -100
+AUTO_CLEANUP_PROJECT_COOLDOWN_SEC = 180.0
+SIDEBAR_RECONCILE_INTERVAL_SEC = 600.0
+FOCUS_ELEVATION_MIN_IDLE_SEC = float(os.environ.get("GEMINI_QUEUE_FOCUS_IDLE_SEC", "15.0"))
 # Global scheduling priority: P1 dispatch (0) > P2 rename (1) > P3 delete (2, lowest)
 JOB_KIND_PRIORITY_TIER: dict[str, int] = {"dispatch": 0, "rename": 1, "delete": 2}
 RECONNECT_PREEMPT_RE = re.compile(
@@ -2707,7 +2710,7 @@ def open_task_worktrees() -> tuple[int, set[str]]:
     return count, dirs
 
 
-def _reconcile_tracker_slots() -> dict[str, Any]:
+def _reconcile_tracker_slots(root: Optional[Path] = None) -> dict[str, Any]:
     """Run zero-UI --auto-reconcile patrol to reclaim zombie tracker slots before max_open blocks dispatch."""
     if tracker is None:
         return {}
@@ -2720,7 +2723,35 @@ def _reconcile_tracker_slots() -> dict[str, Any]:
                 stale_sec=float(getattr(tracker, "DEFAULT_STALE_RECONCILE_SEC", 14400.0)),
             )
         )
-        return res if isinstance(res, dict) else {}
+        if not isinstance(res, dict):
+            return {}
+        eff_root = root or queue_root()
+        reconciled = res.get("reconciled_tasks") or []
+        if reconciled and eff_root.exists():
+            rename_ids: list[str] = []
+            with queue_lock(eff_root):
+                for rt in reconciled:
+                    if not isinstance(rt, dict):
+                        continue
+                    cid = str(rt.get("conversation_id") or rt.get("id") or "").strip()
+                    st = str(rt.get("status") or "已废弃").strip()
+                    raw_t = str(rt.get("title") or "").strip()
+                    target_title = _canonical_title_with_status(raw_t, st)
+                    if not cid or not target_title:
+                        continue
+                    jid = _enqueue_reconcile_rename_locked(
+                        eff_root,
+                        cid,
+                        target_title,
+                        f"reconcile_stale_tracker:{st}",
+                        close_tracker=False,
+                    )
+                    if jid:
+                        rename_ids.append(jid)
+            if rename_ids:
+                res["sidebar_rename_job_ids"] = rename_ids
+                log(f"QUEUE auto-reconcile enqueued sidebar renames={rename_ids}")
+        return res
     return {}
 
 
@@ -3037,6 +3068,323 @@ def _parse_project_and_base_title(title: str) -> tuple[str, str]:
     if m2:
         return m2.group(1).strip(), m2.group(2).strip()
     return "通用", t
+
+
+def _project_terminal_cleanup_prefixes(project: str) -> list[str]:
+    p = str(project or "").strip()
+    if not p:
+        return []
+    return [
+        f"[已完成][{p}]",
+        f"[已完结][{p}]",
+        f"[已废弃][{p}]",
+        f"[已完成][Review][{p}]",
+        f"[已废弃][Review][{p}]",
+        f"[已完成][Relay][{p}]",
+        f"[已废弃][Relay][{p}]",
+    ]
+
+
+def resolve_effective_auto_cleanup_terminal(
+    cli_flag: Optional[bool] = None,
+    *,
+    ignore_runtime_config: bool = False,
+) -> tuple[bool, str]:
+    if cli_flag is False:
+        return False, "cli"
+    raw_env = (os.environ.get("GEMINI_DISPATCH_AUTO_CLEANUP_TERMINAL") or "").strip().lower()
+    if raw_env in ("0", "false", "no", "off"):
+        return False, "env"
+    if raw_env in ("1", "true", "yes", "on"):
+        return True, "env"
+    if not ignore_runtime_config:
+        val = load_runtime_config().get("auto_cleanup_terminal")
+        if isinstance(val, bool):
+            return val, "queue_config"
+    if cli_flag is True:
+        return True, "cli_default"
+    return False, "compat_default"
+
+
+def _enqueue_project_terminal_cleanup_locked(
+    root: Path,
+    project: str,
+    owner: str,
+    now_ts: float,
+) -> dict[str, Any]:
+    proj = str(project or "").strip()
+    if not proj or proj == "通用":
+        return {"enqueued": False, "reason": "skipped_generic_project", "project": proj}
+    prefixes = _project_terminal_cleanup_prefixes(proj)
+    dedupe_key = hashlib.sha1(f"auto-cleanup-project\0{proj}".encode("utf-8")).hexdigest()[:16]
+    for state in ("pending", "running", "review", "done"):
+        for j in list_jobs(root, state):
+            if j.get("dedupe_key") != dedupe_key:
+                continue
+            if state == "done" and now_ts - float(j.get("finished_at", 0) or 0) > AUTO_CLEANUP_PROJECT_COOLDOWN_SEC:
+                continue
+            return {
+                "enqueued": False,
+                "reason": "duplicate_or_cooldown",
+                "existing_id": j.get("id", ""),
+                "existing_state": state,
+                "project": proj,
+                "prefixes": prefixes,
+            }
+    reserved = {j["id"] for s in STATES for j in list_jobs(root, s) if j.get("id")}
+    del_id = _new_unique_job_id(reserved)
+    del_job: dict[str, Any] = {
+        "version": 1,
+        "kind": "delete",
+        "id": del_id,
+        "created_at": now_ts,
+        "priority": DEFAULT_DELETE_PRIORITY,
+        "urgent": False,
+        "title": f"delete:auto-cleanup[{proj}]",
+        "conversation_id": "",
+        "match_title": "",
+        "prefix": ",".join(prefixes),
+        "prefixes": prefixes,
+        "max_delete": 50,
+        "allow_global_prefix": False,
+        "allow_untagged": False,
+        "allow_retire_mgmt": False,
+        "close_tracker": True,
+        "summary": f"auto-cleanup terminal chats for [{proj}] on new dispatch",
+        "dir": "",
+        "owner": owner or "auto-cleanup-on-dispatch",
+        "depends_on": [],
+        "dedupe_key": dedupe_key,
+        "attempts": 0,
+        "max_attempts": DEFAULT_MAX_ATTEMPTS,
+        "not_before": now_ts + 20.0,
+        "history": [],
+    }
+    add_history(del_job, "added", f"auto-cleanup project={proj}")
+    write_json_atomic(job_file(root, "pending", del_id), del_job)
+    log(f"QUEUE auto-cleanup-add {del_id} project=[{proj}] prefixes={len(prefixes)} not_before=+20s")
+    return {
+        "enqueued": True,
+        "id": del_id,
+        "project": proj,
+        "prefixes": prefixes,
+    }
+
+
+def _canonical_title_with_status(title: str, status: str) -> str:
+    t = str(title or "").strip()
+    st = str(status or "").strip()
+    if not t or not st or _is_protected_mgmt_label(t):
+        return ""
+    updated = re.sub(r"^\[(待开始|进行中|已完成|已完结|已废弃|阻塞)\]", f"[{st}]", t, count=1)
+    if updated == t and not updated.startswith(f"[{st}]"):
+        return ""
+    return updated if RENAME_TITLE_RE.match(updated) else ""
+
+
+def _enqueue_reconcile_rename_locked(
+    root: Path,
+    conv_id: str,
+    new_title: str,
+    reason: str,
+    *,
+    close_tracker: bool = False,
+    priority: int = 40,
+) -> Optional[str]:
+    cid = str(conv_id or "").strip()
+    if cid.startswith("sidebar.conversation."):
+        cid = cid.replace("sidebar.conversation.", "", 1)
+    clean_title = str(new_title or "").strip()
+    if not cid or not clean_title or not RENAME_TITLE_RE.match(clean_title) or _is_protected_mgmt_label(clean_title):
+        return None
+    dedupe_key = hashlib.sha1(f"reconcile-rename\0{cid}\0{clean_title}".encode("utf-8")).hexdigest()[:16]
+    now = time.time()
+    for state in ("pending", "running", "review", "done"):
+        for j in list_jobs(root, state):
+            if j.get("dedupe_key") == dedupe_key:
+                if state == "done" and now - float(j.get("finished_at", 0) or 0) > 1800.0:
+                    continue
+                return None
+            if (
+                state in ("pending", "running")
+                and job_kind(j) == "rename"
+                and str(j.get("conversation_id") or "").strip() == cid
+                and str(j.get("title") or "").strip() == clean_title
+            ):
+                return None
+    reserved = {j["id"] for s in STATES for j in list_jobs(root, s) if j.get("id")}
+    job_id = _new_unique_job_id(reserved)
+    job: dict[str, Any] = {
+        "version": 1,
+        "kind": "rename",
+        "id": job_id,
+        "created_at": now,
+        "priority": int(priority),
+        "urgent": False,
+        "title": clean_title,
+        "conversation_id": cid,
+        "match_title": "",
+        "allow_mgmt_rename": False,
+        "close_tracker": bool(close_tracker),
+        "summary": reason,
+        "dir": "",
+        "owner": "sidebar-reconcile",
+        "depends_on": [],
+        "dedupe_key": dedupe_key,
+        "attempts": 0,
+        "max_attempts": DEFAULT_MAX_ATTEMPTS,
+        "not_before": 0,
+        "history": [],
+    }
+    add_history(job, "added", reason)
+    write_json_atomic(job_file(root, "pending", job_id), job)
+    log(f"QUEUE reconcile-rename-add {job_id} conv={cid} title={clean_title!r} reason={reason}")
+    return job_id
+
+
+def reconcile_sidebar_titles(
+    root: Path,
+    *,
+    dry_run: bool = False,
+    sidebar_rows: Optional[list[dict[str, Any]]] = None,
+    max_jobs: int = 20,
+) -> dict[str, Any]:
+    """Reconcile unnamed/drifted or stale-closed [进行中] sidebar rows against gemini-task-tracker."""
+    ensure_dirs(root)
+    if sidebar_rows is None:
+        rc_ls, ls_data, ls_err = _run_gemini_allow_json(["--list-sidebar"], timeout_s=12.0)
+        if rc_ls != 0 or not isinstance(ls_data, dict) or not ls_data.get("ok"):
+            return {
+                "ok": False,
+                "action": "reconcile-sidebar",
+                "error": str((ls_data or {}).get("error") or ls_err or f"list-sidebar failed (rc={rc_ls})"),
+            }
+        rows = list(ls_data.get("rows") or [])
+    else:
+        rows = list(sidebar_rows)
+
+    tasks_by_cid: dict[str, dict[str, Any]] = {}
+    if tracker is not None:
+        with contextlib.suppress(Exception), _with_tracker_state_dir():
+            paths = tracker.get_paths()
+            ledger = tracker.load_ledger(paths["ledger_file"])
+            for t in ledger.get("tasks", []):
+                if not isinstance(t, dict):
+                    continue
+                for key in (
+                    str(t.get("conversation_id") or "").strip(),
+                    str(t.get("id") or "").strip(),
+                    str(t.get("robin_conversation_id") or "").strip(),
+                ):
+                    if not key:
+                        continue
+                    prev = tasks_by_cid.get(key)
+                    if prev is None or (bool(t.get("closed")) and not bool(prev.get("closed"))) or float(t.get("updated_at") or 0.0) >= float(prev.get("updated_at") or 0.0):
+                        tasks_by_cid[key] = t
+
+    candidates: list[dict[str, Any]] = []
+    untracked_stopped: list[dict[str, str]] = []
+    untracked_unnamed: list[dict[str, str]] = []
+    terminal_set = {"已完成", "已完结", "已废弃", "阻塞"}
+
+    for r in rows:
+        cid = str(r.get("conversation_id") or "").strip()
+        if cid.startswith("sidebar.conversation."):
+            cid = cid.replace("sidebar.conversation.", "", 1)
+        raw_lbl = str(r.get("raw_label") or r.get("title") or "").strip()
+        clean_title = _clean_sidebar_label(str(r.get("clean_label") or r.get("title") or raw_lbl))
+        if not cid or _is_protected_mgmt_label(clean_title) or _is_protected_mgmt_label(raw_lbl):
+            continue
+        is_ui_active = any(sfx in raw_lbl for sfx in ACTIVE_RAW_SUFFIXES)
+        t = tasks_by_cid.get(cid)
+        if t is None:
+            if not clean_title or not RENAME_TITLE_RE.match(clean_title):
+                untracked_unnamed.append({"conversation_id": cid, "observed_title": clean_title})
+            elif ACTIVE_TASK_STATUS_RE.match(clean_title) and not is_ui_active:
+                untracked_stopped.append({"conversation_id": cid, "title": clean_title, "state": "untracked_idle"})
+            continue
+
+        t_closed = bool(t.get("closed"))
+        t_status = str(t.get("status") or "进行中").strip()
+        expected_status = t_status if (t_closed and t_status in terminal_set) else (t_status if t_status in ("待开始", "进行中") else "进行中")
+        expected_title = _canonical_title_with_status(str(t.get("title") or ""), expected_status)
+        if not expected_title:
+            continue
+
+        is_unnamed_or_drifted = (not clean_title) or (not RENAME_TITLE_RE.match(clean_title))
+        is_stale_closed = (
+            t_closed
+            and expected_status in terminal_set
+            and ACTIVE_TASK_STATUS_RE.match(clean_title) is not None
+            and not is_ui_active
+        )
+        if is_unnamed_or_drifted:
+            candidates.append(
+                {
+                    "conversation_id": cid,
+                    "observed_title": clean_title,
+                    "expected_title": expected_title,
+                    "reason": "unnamed_or_drifted",
+                    "close_tracker": False,
+                }
+            )
+        elif is_stale_closed:
+            candidates.append(
+                {
+                    "conversation_id": cid,
+                    "observed_title": clean_title,
+                    "expected_title": expected_title,
+                    "reason": f"tracker_closed:{expected_status}",
+                    "close_tracker": False,
+                }
+            )
+        elif ACTIVE_TASK_STATUS_RE.match(clean_title) and not is_ui_active:
+            untracked_stopped.append({"conversation_id": cid, "title": clean_title, "state": "tracker_open_idle"})
+
+    enqueued: list[dict[str, str]] = []
+    cap = max(1, int(max_jobs or 20))
+    if not dry_run and candidates:
+        with queue_lock(root):
+            for item in candidates[:cap]:
+                jid = _enqueue_reconcile_rename_locked(
+                    root,
+                    item["conversation_id"],
+                    item["expected_title"],
+                    item["reason"],
+                    close_tracker=bool(item.get("close_tracker", False)),
+                )
+                if jid:
+                    enqueued.append(
+                        {
+                            "job_id": jid,
+                            "conversation_id": item["conversation_id"],
+                            "title": item["expected_title"],
+                            "reason": item["reason"],
+                        }
+                    )
+
+    return {
+        "ok": True,
+        "action": "reconcile-sidebar",
+        "dry_run": bool(dry_run),
+        "scanned_rows": len(rows),
+        "matched_candidates": len(candidates),
+        "candidates": candidates,
+        "enqueued_count": len(enqueued),
+        "enqueued": enqueued,
+        "untracked_stopped_in_progress": untracked_stopped,
+        "untracked_unnamed": untracked_unnamed,
+    }
+
+
+def cmd_reconcile_sidebar(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    root = queue_root()
+    res = reconcile_sidebar_titles(
+        root,
+        dry_run=bool(getattr(args, "dry_run", False)),
+        max_jobs=int(getattr(args, "max_jobs", 20) or 20),
+    )
+    return (0 if res.get("ok") else 1), res
 
 
 def _git_isolated_env() -> dict[str, str]:
@@ -3486,6 +3834,20 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         write_json_atomic(job_file(root, "pending", job_id), job)
         position = len(list_jobs(root, "pending"))
 
+        auto_cleanup_info: Optional[dict[str, Any]] = None
+        if not allow_mgmt_title:
+            eff_cleanup, cleanup_src = resolve_effective_auto_cleanup_terminal(
+                getattr(args, "cleanup_terminal", None)
+            )
+            if eff_cleanup:
+                cleanup_proj, _ = _parse_project_and_base_title(title)
+                auto_cleanup_info = _enqueue_project_terminal_cleanup_locked(
+                    root, cleanup_proj, caller_origin, now_ts
+                )
+                auto_cleanup_info["source"] = cleanup_src
+            elif getattr(args, "cleanup_terminal", None) is False or cleanup_src in ("cli", "env", "queue_config"):
+                auto_cleanup_info = {"enqueued": False, "reason": "disabled", "source": cleanup_src}
+
     attached_dirs = _required_folders(job)
     log(
         f"QUEUE add {job_id} title={title!r} dir={directory} model={eff_model or '-'} "
@@ -3505,6 +3867,8 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "auto_inferred_extra_dirs": inferred_extra_dirs,
         "mount_check": mount_check,
     }
+    if auto_cleanup_info is not None:
+        resp["auto_cleanup"] = auto_cleanup_info
     if review_chain_id:
         resp["review_chain_id"] = review_chain_id
         resp["review_model"] = eff_review_model
@@ -5124,6 +5488,8 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     clear_ignore_quota = bool(getattr(args, "clear_ignore_quota", False))
     set_allow_cua_fb = getattr(args, "allow_cua_fallback", None)
     clear_allow_cua_fb = bool(getattr(args, "clear_allow_cua_fallback", False))
+    set_auto_cleanup = getattr(args, "auto_cleanup_terminal", None)
+    clear_auto_cleanup = bool(getattr(args, "clear_auto_cleanup_terminal", False))
     set_default_model = getattr(args, "default_model", None)
     clear_default_model = bool(getattr(args, "clear_default_model", False))
     set_default_review_model = getattr(args, "default_review_model", None)
@@ -5136,6 +5502,8 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --ignore-quota and --clear-ignore-quota"}
     if set_allow_cua_fb is not None and clear_allow_cua_fb:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --allow-cua-fallback and --clear-allow-cua-fallback"}
+    if set_auto_cleanup is not None and clear_auto_cleanup:
+        return 2, {"ok": False, "action": "config", "error": "cannot combine --auto-cleanup-terminal and --clear-auto-cleanup-terminal"}
     if set_default_model is not None and clear_default_model:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --default-model and --clear-default-model"}
     if set_default_review_model is not None and clear_default_review_model:
@@ -5173,6 +5541,8 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         or clear_ignore_quota
         or set_allow_cua_fb is not None
         or clear_allow_cua_fb
+        or set_auto_cleanup is not None
+        or clear_auto_cleanup
         or set_default_model is not None
         or clear_default_model
         or set_default_review_model is not None
@@ -5206,6 +5576,16 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     data["allow_cua_fallback"] = fb_mode in ("on", "1", "true", "yes")
             elif clear_allow_cua_fb:
                 data.pop("allow_cua_fallback", None)
+            if set_auto_cleanup is not None:
+                ac_mode = str(set_auto_cleanup).strip().lower()
+                if ac_mode == "toggle":
+                    cur_ac = data.get("auto_cleanup_terminal")
+                    eff_cur = True if cur_ac is None else bool(cur_ac)
+                    data["auto_cleanup_terminal"] = not eff_cur
+                else:
+                    data["auto_cleanup_terminal"] = ac_mode in ("on", "1", "true", "yes")
+            elif clear_auto_cleanup:
+                data.pop("auto_cleanup_terminal", None)
             if set_default_model is not None:
                 data["default_model"] = norm_def_model
             elif clear_default_model:
@@ -5241,6 +5621,7 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     eff_max_open, max_open_src, _ = resolve_effective_max_open(DEFAULT_MAX_OPEN, ignore_runtime_config=False)
     eff_ignore_quota, ignore_quota_src = resolve_effective_ignore_quota(ignore_runtime_config=False)
     eff_allow_cua_fb, allow_cua_fb_src = resolve_effective_allow_cua_fallback(ignore_runtime_config=False)
+    eff_auto_cleanup, auto_cleanup_src = resolve_effective_auto_cleanup_terminal(cli_flag=True, ignore_runtime_config=False)
     return 0, {
         "ok": True,
         "action": "config",
@@ -5261,6 +5642,9 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "allow_cua_fallback": cfg.get("allow_cua_fallback"),
         "effective_allow_cua_fallback": eff_allow_cua_fb,
         "allow_cua_fallback_source": allow_cua_fb_src,
+        "auto_cleanup_terminal": cfg.get("auto_cleanup_terminal"),
+        "effective_auto_cleanup_terminal": eff_auto_cleanup,
+        "auto_cleanup_terminal_source": auto_cleanup_src,
         "default_model": cfg.get("default_model"),
         "default_review_model": cfg.get("default_review_model"),
         "gemini_allow_supports_window_ids": gemini_allow_supports_window_ids(),
@@ -8637,6 +9021,34 @@ def _run_gemini_allow_json(args: list[str], timeout_s: float = 25.0) -> tuple[in
     return proc.returncode, parsed, err
 
 
+def _run_gemini_allow_with_focus_policy(
+    base_args: list[str],
+    job: dict[str, Any],
+    *,
+    timeout_s: float,
+) -> tuple[int, dict[str, Any], str, bool]:
+    """Run gemini-allow with --no-focus-steal first; retry with --allow-focus-steal only when urgent or user is idle."""
+    rc, data, err = _run_gemini_allow_json(list(base_args) + ["--no-focus-steal"], timeout_s=timeout_s)
+    if str(data.get("code") or "") == "needs_focus":
+        idle_s = probe_idle_seconds()
+        if bool(job.get("urgent")) or idle_s >= FOCUS_ELEVATION_MIN_IDLE_SEC:
+            log(f"QUEUE focus-elevate {job.get('id', '?')} idle={idle_s:.1f}s urgent={bool(job.get('urgent'))}")
+            rc, data, err = _run_gemini_allow_json(list(base_args) + ["--allow-focus-steal"], timeout_s=timeout_s)
+        else:
+            return (
+                1,
+                {
+                    "ok": False,
+                    "status": "deferred_needs_focus",
+                    "code": "needs_focus",
+                    "detail": f"deferred to avoid stealing focus (idle={idle_s:.1f}s < {FOCUS_ELEVATION_MIN_IDLE_SEC:.0f}s)",
+                },
+                err,
+                True,
+            )
+    return rc, data, err, False
+
+
 def native_ax_dispatch_executor(
     job: dict[str, Any],
     prompt_path: Path,
@@ -8667,7 +9079,9 @@ def native_ax_dispatch_executor(
         if rf_norm in (primary_norm, home_norm):
             continue
         args.extend(["--extra-dir", rf_norm])
-    rc, data, err = _run_gemini_allow_json(args, timeout_s=55.0)
+    rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=55.0)
+    if deferred_focus:
+        return 1, json.dumps(data, ensure_ascii=False)
     status = str(data.get("status") or "")
     eff_model_out = str(data.get("model") or req_model or "").strip()
     if rc == 0 and status == "dispatched":
@@ -8725,7 +9139,9 @@ def native_ax_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
         args.extend(["--match-title", match_title])
     if job.get("allow_mgmt_rename"):
         args.append("--allow-mgmt-rename")
-    rc, data, err = _run_gemini_allow_json(args, timeout_s=20.0)
+    rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=20.0)
+    if deferred_focus:
+        return 1, json.dumps(data, ensure_ascii=False)
     if rc == 0 and data.get("ok"):
         return 0, json.dumps(
             {
@@ -8779,7 +9195,9 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
             args.append("--allow-untagged")
         if allow_retire_mgmt:
             args.append("--allow-retire-mgmt")
-        rc, data, err = _run_gemini_allow_json(args, timeout_s=20.0)
+        rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=20.0)
+        if deferred_focus:
+            return 1, json.dumps(data, ensure_ascii=False)
         if not (rc == 0 and data.get("ok")) and str(data.get("code") or "") in ("menu_not_found", "sidebar_row_not_found"):
             _, pos_before, _ = _run_gemini_allow_json(["--sidebar-scroll", "read"], timeout_s=5.0)
             orig_pos = pos_before.get("pos") if isinstance(pos_before, dict) and pos_before.get("ok") else None
@@ -8787,7 +9205,9 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
                 for scroll_pos in ("0.45", "0.80", "1.0", "0.0"):
                     _run_gemini_allow_json(["--sidebar-scroll", scroll_pos], timeout_s=5.0)
                     time.sleep(0.18)
-                    rc, data, err = _run_gemini_allow_json(args, timeout_s=20.0)
+                    rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=20.0)
+                    if deferred_focus:
+                        return 1, json.dumps(data, ensure_ascii=False)
                     if rc == 0 and data.get("ok"):
                         break
                     if str(data.get("code") or "") not in ("menu_not_found", "sidebar_row_not_found"):
@@ -8861,7 +9281,19 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
             skipped_protected += 1
             continue
         attempted_rows += 1
-        rc_d, d_data, d_err = _run_gemini_allow_json(["--ax-delete", "--conv-id", cid], timeout_s=15.0)
+        rc_d, d_data, d_err, deferred_focus = _run_gemini_allow_with_focus_policy(["--ax-delete", "--conv-id", cid], job, timeout_s=15.0)
+        if deferred_focus:
+            if deleted:
+                return 0, json.dumps(
+                    {
+                        "status": "yielded",
+                        "deleted_count": len(deleted),
+                        "deleted": deleted,
+                        "detail": str(d_data.get("detail") or "deferred_needs_focus"),
+                    },
+                    ensure_ascii=False,
+                )
+            return 1, json.dumps(d_data, ensure_ascii=False)
         if rc_d == 0 and d_data.get("ok"):
             deleted.append({"conversation_id": cid, "title": clean})
             consecutive_failures = 0
@@ -8984,7 +9416,7 @@ def parse_executor_output(stdout: str) -> Optional[dict[str, Any]]:
     top = _first_json_object(text)
     if top is None:
         return None
-    valid = ("dispatched", "renamed", "deleted", "yielded", "quota_exhausted", "deferred_user_draft", "failed")
+    valid = ("dispatched", "renamed", "deleted", "yielded", "quota_exhausted", "deferred_user_draft", "deferred_needs_focus", "failed")
     if "status" in top and top.get("status") in valid:
         return top
     structured = top.get("structured_output")
@@ -9001,6 +9433,26 @@ def parse_executor_output(stdout: str) -> Optional[dict[str, Any]]:
 
 
 # --------------------------------------------------------------------------- worker
+
+
+def _defer_job_for_needs_focus(
+    root: Path,
+    job: dict[str, Any],
+    detail: str,
+    *,
+    kind: Optional[str] = None,
+) -> dict[str, Any]:
+    jid = job["id"]
+    with queue_lock(root):
+        job["not_before"] = time.time() + 15.0
+        add_history(job, "deferred_needs_focus", detail)
+        move_job(root, job, "running", "pending")
+        cleanup_sidecars(root, jid)
+    log(f"QUEUE deferred-needs-focus {jid} detail={detail}")
+    out: dict[str, Any] = {"id": jid, "outcome": "deferred_needs_focus"}
+    if kind:
+        out["kind"] = kind
+    return out
 
 
 def backoff_seconds(attempts: int) -> float:
@@ -10160,6 +10612,14 @@ def run_rename_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
     status = (result or {}).get("status")
     log(f"QUEUE rename-executor {jid} rc={rc} status={status} elapsed={elapsed}s")
 
+    if status == "deferred_needs_focus":
+        return _defer_job_for_needs_focus(
+            root,
+            job,
+            str((result or {}).get("detail") or "deferred to avoid stealing focus"),
+            kind="rename",
+        )
+
     if status in ("renamed", "dispatched"):
         conv = str((result or {}).get("conversation_id") or job.get("conversation_id") or "").strip()
         final_title = str((result or {}).get("title") or job["title"]).strip() or job["title"]
@@ -11143,6 +11603,14 @@ def run_delete_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
     status = (result or {}).get("status")
     log(f"QUEUE delete-executor {jid} rc={rc} status={status} elapsed={elapsed}s")
 
+    if status == "deferred_needs_focus":
+        return _defer_job_for_needs_focus(
+            root,
+            job,
+            str((result or {}).get("detail") or "deferred to avoid stealing focus"),
+            kind="delete",
+        )
+
     if status == "yielded":
         deleted_list = list((result or {}).get("deleted") or [])
         if job.get("close_tracker", True):
@@ -11227,6 +11695,7 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
 
     begun = False
     deferred_for_draft = False
+    deferred_for_focus_detail: Optional[str] = None
     captured_wctx: dict[str, Any] = {}
     try:
         if opts.use_guard and guard is not None:
@@ -11259,6 +11728,9 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
             if nat_res.get("status") == "deferred_user_draft":
                 deferred_for_draft = True
                 captured_wctx = {"backend": "native-ax", "draft_preview": str(nat_res.get("detail") or "")}
+                ran_native = True
+            elif nat_res.get("status") == "deferred_needs_focus":
+                deferred_for_focus_detail = str(nat_res.get("detail") or "deferred to avoid stealing focus")
                 ran_native = True
             elif (
                 rc != 0
@@ -11337,6 +11809,9 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
         log(f"QUEUE defer {jid} unsent user draft detected in Gemini.app composer (15s)")
         return {"id": jid, "outcome": "deferred_user_draft"}
 
+    if deferred_for_focus_detail is not None:
+        return _defer_job_for_needs_focus(root, job, deferred_for_focus_detail)
+
     result = parse_executor_output(out)
     phase = read_phase(root, jid)
     res_phase = str((result or {}).get("phase") or "").strip()
@@ -11389,7 +11864,7 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
         cleanup_sidecars(root, jid)
         log(f"QUEUE done {jid} conversation={conv}")
         if job_kind(job) == "dispatch":
-            verify_delay = 3.0 if not renamed_ok else 12.0
+            verify_delay = 3.0 if not renamed_ok else 15.0
             verify_id = f"q_{int(time.time() * 1000)}_{secrets.token_hex(2)}"
             verify_match = observed_title or _prompt_fallback_match_title(str(job.get("prompt") or ""))
             verify_dedupe = hashlib.sha1(
@@ -11486,7 +11961,7 @@ def drain(opts: Options) -> dict[str, Any]:
                     b.startswith("open_cap(") for b in (gates.get("dispatch_blocked_by") or [])
                 ):
                     reconciled_attempted = True
-                    rec_res = _reconcile_tracker_slots()
+                    rec_res = _reconcile_tracker_slots(root)
                     freed = rec_res.get("reconciled_tasks") or []
                     if freed:
                         summary["reconciled"].extend(freed)
@@ -11535,7 +12010,7 @@ def drain(opts: Options) -> dict[str, Any]:
                 if umbrella_guard_id is not None and guard is not None:
                     with contextlib.suppress(Exception):
                         guard.cmd_heartbeat(argparse.Namespace(id=umbrella_guard_id, ttl=300.0))
-                if outcome.get("outcome") in ("quota", "deferred_user_draft"):
+                if outcome.get("outcome") in ("quota", "deferred_user_draft", "deferred_needs_focus"):
                     if outcome.get("outcome") == "quota":
                         summary["blocked_by"] = ["quota_exhausted"]
                     has_ready_aux = any(job_kind(j) in ("rename", "delete") for j in list_jobs(root, "pending"))
@@ -11557,6 +12032,30 @@ def drain(opts: Options) -> dict[str, Any]:
     return summary
 
 
+def _maybe_periodic_sidebar_reconcile(opts: Options) -> Optional[dict[str, Any]]:
+    if opts.dry_run or opts.executor is not None or opts.backend not in ("auto", "native-ax"):
+        return None
+    if os.environ.get("GEMINI_DISPATCH_DISABLE_AUTO_RECONCILE") == "1":
+        return None
+    sdir = state_dir_path()
+    ts_file = sdir / "last-sidebar-reconcile.ts"
+    now = time.time()
+    with contextlib.suppress(OSError, ValueError):
+        if ts_file.exists():
+            prev = float(ts_file.read_text(encoding="utf-8").strip() or "0")
+            if now - prev < SIDEBAR_RECONCILE_INTERVAL_SEC:
+                return None
+    with contextlib.suppress(OSError):
+        sdir.mkdir(parents=True, exist_ok=True)
+        ts_file.write_text(f"{now:.3f}\n", encoding="utf-8")
+    with contextlib.suppress(Exception):
+        rec = reconcile_sidebar_titles(queue_root(), dry_run=False, max_jobs=10)
+        if rec.get("ok") and rec.get("enqueued_count", 0) > 0:
+            log(f"QUEUE periodic sidebar-reconcile enqueued={rec['enqueued_count']}")
+        return rec
+    return None
+
+
 def cmd_drain(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     ignore_rc = bool(getattr(args, "ignore_runtime_config", False))
     eff_max_open, _, _ = resolve_effective_max_open(args.max_open, ignore_runtime_config=ignore_rc)
@@ -11572,6 +12071,7 @@ def cmd_drain(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         backend=eff_backend,
         ignore_runtime_config=ignore_rc,
     )
+    _maybe_periodic_sidebar_reconcile(opts)
     summary = drain(opts)
     if summary["processed"] or summary["recovered"]:
         log(f"QUEUE drain {json.dumps(summary, ensure_ascii=False)}")
@@ -11743,6 +12243,20 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--review-chain-id", default="", help="Optional custom review chain slug (auto-generated rc_<ts>_<hex> if omitted).")
     a.add_argument("--require-authorized", action="store_true", help="Reject enqueue if target dirs are not under Gemini authorized folders.")
     a.add_argument("--force", action="store_true", help="Skip duplicate detection.")
+    a_cln = a.add_mutually_exclusive_group()
+    a_cln.add_argument(
+        "--cleanup-terminal",
+        dest="cleanup_terminal",
+        action="store_true",
+        default=True,
+        help="Auto-enqueue a low-priority cleanup job for this project's [已完成]/[已完结]/[已废弃] chats (default: enabled).",
+    )
+    a_cln.add_argument(
+        "--no-cleanup-terminal",
+        dest="cleanup_terminal",
+        action="store_false",
+        help="Disable automatic terminal-chat cleanup for this dispatch.",
+    )
 
     rn = sub.add_parser("rename", help="Enqueue a pure-background Gemini.app sidebar rename job (exempt from quota/open_cap).")
     rn.add_argument("--conversation-id", default="", help="Target sidebar conversation ID (e.g. c_644a3590ff0941e5).")
@@ -11903,6 +12417,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Clear dynamic allow_cua_fallback override from <state_dir>/queue-config.json.",
     )
+    cfg_ac_grp = cfg_p.add_mutually_exclusive_group()
+    cfg_ac_grp.add_argument(
+        "--auto-cleanup-terminal",
+        choices=["on", "off", "toggle", "true", "false"],
+        help="Set or toggle automatic per-project terminal-chat cleanup on dispatch in <state_dir>/queue-config.json.",
+    )
+    cfg_ac_grp.add_argument(
+        "--clear-auto-cleanup-terminal",
+        action="store_true",
+        help="Clear dynamic auto_cleanup_terminal override from <state_dir>/queue-config.json.",
+    )
     cfg_dm_grp = cfg_p.add_mutually_exclusive_group()
     cfg_dm_grp.add_argument(
         "--default-model",
@@ -11978,6 +12503,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("resume-limit", help="Manually clear quota limit pause state and allow queue drain to resume.")
     rm = sub.add_parser("resolve-mount", help="Check whether --dir is covered by Gemini.app authorized folders.")
     rm.add_argument("--dir", required=True, help="Directory path to check.")
+    rsb = sub.add_parser("reconcile-sidebar", help="Reconcile unnamed/drifted or stale-closed [进行中] sidebar rows with tracker.")
+    rsb.add_argument("--dry-run", action="store_true", help="Inspect mismatched/stopped rows without enqueuing renames.")
+    rsb.add_argument("--max-jobs", type=int, default=20, help="Maximum rename jobs to enqueue (default 20).")
     return p
 
 
@@ -12036,6 +12564,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[int, dict[str, Any]]]] 
     "uninstall-launchd": cmd_uninstall_launchd,
     "resume-limit": cmd_resume_limit,
     "resolve-mount": cmd_resolve_mount,
+    "reconcile-sidebar": cmd_reconcile_sidebar,
 }
 
 
