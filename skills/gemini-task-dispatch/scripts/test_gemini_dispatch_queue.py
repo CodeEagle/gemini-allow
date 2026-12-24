@@ -6261,6 +6261,288 @@ class ModelAndReviewChainTests(unittest.TestCase):
             self.assertEqual(out["outcome"], "review")
             self.assertTrue(q.job_file(root, "review", res_add["id"]).exists())
 
+
+class WorktreeBusyFixTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name) / "state"
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "GEMINI_DISPATCH_STATE_DIR": str(self.state),
+                "GEMINI_TASK_STATE_DIR": str(self.state),
+                "GEMINI_DISPATCH_QUEUE_DIR": str(self.state / "queue"),
+                "GEMINI_QUEUE_DIR": str(self.state / "queue"),
+            },
+        )
+        self.env_patch.start()
+        self.root = q.queue_root()
+        q.ensure_dirs(self.root)
+        self.monorepo = Path(self.tmp.name) / "TryJoyMono"
+        self.monorepo.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self) -> None:
+        self.env_patch.stop()
+        self.tmp.cleanup()
+
+    def _add(self, title: str, directory: str, prompt: str, **kwargs: Any) -> dict[str, Any]:
+        parser = q.build_parser()
+        argv = [
+            "add",
+            "--title",
+            title,
+            "--dir",
+            directory,
+            "--prompt",
+            prompt,
+            "--no-home",
+            "--no-cleanup-terminal",
+        ]
+        for k, v in kwargs.items():
+            flag = "--" + k.replace("_", "-")
+            if isinstance(v, bool):
+                if v:
+                    argv.append(flag)
+            elif isinstance(v, list):
+                for item in v:
+                    argv.extend([flag, str(item)])
+            elif v is not None and str(v) != "":
+                argv.extend([flag, str(v)])
+        args = parser.parse_args(argv)
+        rc, out = q.cmd_add(args)
+        self.assertEqual(rc, 0, out)
+        return out
+
+    def _init_git_repo(self, repo: Path) -> None:
+        import subprocess
+        repo.mkdir(parents=True, exist_ok=True)
+        env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": os.environ.get("PATH", "")}
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], env=env, check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], env=env, check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], env=env, check=True)
+        (repo / "README.md").write_text("ok\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], env=env, check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], env=env, check=True)
+
+    def test_shared_monorepo_config_allows_distinct_worktrees_and_blocks_same(self) -> None:
+        parser = q.build_parser()
+        rc_cfg, cfg_out = q.cmd_config(
+            parser.parse_args(["config", "--add-shared-monorepo-dir", str(self.monorepo)])
+        )
+        self.assertEqual(rc_cfg, 0, cfg_out)
+        self.assertIn(q.norm_dir(str(self.monorepo)), cfg_out["shared_monorepo_dirs"])
+
+        wt_a = f"{q.norm_dir(str(self.monorepo))}/.codex-worktrees/wt-a"
+        wt_b = f"{q.norm_dir(str(self.monorepo))}/.codex-worktrees/wt-b"
+        job_a = self._add("[进行中][TryJoy]工作树A任务", str(self.monorepo), f"Work in {wt_a}")
+        job_b = self._add("[进行中][TryJoy]工作树B任务", str(self.monorepo), f"Work in {wt_b}")
+        job_a2 = self._add("[进行中][TryJoy]工作树A冲突任务", str(self.monorepo), f"Also work in {wt_a}")
+
+        q.tracker.register_task_entry(
+            conversation_id="c_holder_a",
+            title="[进行中][TryJoy]工作树A任务",
+            worktree=str(self.monorepo),
+            owner="test",
+            lock_key=wt_a,
+        )
+        ready, skipped = q.eligible_jobs(self.root, q.Options(min_idle=0), {q.norm_dir(str(self.monorepo))})
+        ready_ids = {j["id"] for j in ready}
+        self.assertIn(job_b["id"], ready_ids)
+        self.assertNotIn(job_a["id"], ready_ids)
+        self.assertNotIn(job_a2["id"], ready_ids)
+        self.assertTrue(skipped[job_a["id"]].startswith("worktree_busy(c_holder_a:"))
+        self.assertTrue(skipped[job_a["id"]].endswith(f":{wt_a})"))
+        self.assertTrue(skipped[job_a2["id"]].startswith("worktree_busy(c_holder_a:"))
+
+        rc_rm, rm_out = q.cmd_config(
+            parser.parse_args(["config", "--remove-shared-monorepo-dir", str(self.monorepo)])
+        )
+        self.assertEqual(rc_rm, 0, rm_out)
+        self.assertNotIn(q.norm_dir(str(self.monorepo)), rm_out["shared_monorepo_dirs"])
+
+    def test_review_jobs_use_independent_lock_keys_and_do_not_block_each_other(self) -> None:
+        r1 = self._add(
+            "[进行中][Review][TryJoy]PR1 审查",
+            str(self.monorepo),
+            "Review PR 1",
+            owner="review:rc_pr1",
+        )
+        r2 = self._add(
+            "[进行中][Review][TryJoy]PR2 审查",
+            str(self.monorepo),
+            "Review PR 2",
+            owner="review:rc_pr2",
+        )
+        q.tracker.register_task_entry(
+            conversation_id="c_exec_root",
+            title="[进行中][TryJoy]父目录任务",
+            worktree=str(self.monorepo),
+            owner="test",
+        )
+        q.tracker.register_task_entry(
+            conversation_id="c_rev_pr1",
+            title="[进行中][Review][TryJoy]PR1 审查",
+            worktree=str(self.monorepo),
+            owner="review:rc_pr1",
+            lock_key="review:rc_pr1",
+        )
+        ready, skipped = q.eligible_jobs(self.root, q.Options(min_idle=0), {q.norm_dir(str(self.monorepo))})
+        ready_ids = {j["id"] for j in ready}
+        self.assertIn(r2["id"], ready_ids)
+        self.assertNotIn(r1["id"], ready_ids)
+        self.assertIn("review:rc_pr1", skipped[r1["id"]])
+
+    def test_cmd_review_preserves_effective_dir_extra_dirs_and_lock_key(self) -> None:
+        wt_dir = Path(self.tmp.name) / "effective_wt"
+        extra_dir = Path(self.tmp.name) / "extra_dep"
+        extra_dir.mkdir(parents=True, exist_ok=True)
+        self._init_git_repo(wt_dir)
+
+        chain_id = "rc_preserve_test_1"
+        cpath = q.review_chain_file_path(chain_id)
+        cpath.parent.mkdir(parents=True, exist_ok=True)
+        exec_job_id = "q_exec_r1_test"
+        exec_job = {
+            "version": 1,
+            "kind": "dispatch",
+            "id": exec_job_id,
+            "created_at": time.time(),
+            "priority": 10,
+            "title": "[进行中][Demo]保留目录配置",
+            "dir": str(wt_dir),
+            "branch": "feat/keep",
+            "extra_dirs": [str(extra_dir)],
+            "needs_home": True,
+            "owner": "test",
+            "lock_key": str(wt_dir),
+            "allow_concurrent_dir": True,
+            "review_chain_id": chain_id,
+            "review_model": "carbon",
+            "review_round": 1,
+            "review_role": "exec",
+        }
+        q.write_json_atomic(q.job_file(self.root, "done", exec_job_id), exec_job)
+        q.write_json_atomic(
+            cpath,
+            {
+                "version": 1,
+                "chain_id": chain_id,
+                "status": "executing",
+                "round": 1,
+                "max_review_rounds": 3,
+                "keep_review_history": 1,
+                "exec_model": "neon",
+                "review_model": "carbon",
+                "project": "Demo",
+                "base_title": "保留目录配置",
+                "active_title": "[进行中][Demo]保留目录配置",
+                "dir": str(self.monorepo),
+                "branch": "main",
+                "extra_dirs": [],
+                "needs_home": True,
+                "owner": "test",
+                "priority": 10,
+                "original_prompt": "do work",
+                "rounds": [{"round": 1, "exec_job_id": exec_job_id}],
+                "completed_history": [],
+            },
+        )
+        parser = q.build_parser()
+        rc_sub, sub_out = q.cmd_review(
+            parser.parse_args(
+                [
+                    "review",
+                    "--chain-id",
+                    chain_id,
+                    "--phase",
+                    "submit",
+                    "--current-conv-id",
+                    "c_exec_r1",
+                    "--summary",
+                    "ready for R1",
+                    "--delay-sec",
+                    "0",
+                ]
+            )
+        )
+        self.assertEqual(rc_sub, 0, sub_out)
+        rev_job = q.read_json(q.job_file(self.root, "pending", sub_out["next_job_id"]))
+        self.assertEqual(rev_job["dir"], q.norm_dir(str(wt_dir)))
+        self.assertEqual(rev_job["extra_dirs"], [q.norm_dir(str(extra_dir))])
+        self.assertEqual(rev_job["lock_key"], f"review:{chain_id}")
+        self.assertTrue(rev_job.get("allow_concurrent_dir"))
+
+        rc_rw, rw_out = q.cmd_review(
+            parser.parse_args(
+                [
+                    "review",
+                    "--chain-id",
+                    chain_id,
+                    "--phase",
+                    "rework",
+                    "--current-conv-id",
+                    "c_rev_r1",
+                    "--feedback",
+                    "fix issue",
+                    "--delay-sec",
+                    "0",
+                ]
+            )
+        )
+        self.assertEqual(rc_rw, 0, rw_out)
+        fix_job = q.read_json(q.job_file(self.root, "pending", rw_out["next_job_id"]))
+        self.assertEqual(fix_job["dir"], q.norm_dir(str(wt_dir)))
+        self.assertEqual(fix_job["extra_dirs"], [q.norm_dir(str(extra_dir))])
+        self.assertEqual(fix_job["lock_key"], q.norm_dir(str(wt_dir)))
+        self.assertTrue(fix_job.get("allow_concurrent_dir"))
+
+    def test_drain_triggers_zombie_reconcile_on_worktree_busy_below_max_open(self) -> None:
+        parser = q.build_parser()
+        rc_cfg, cfg_out = q.cmd_config(
+            parser.parse_args(["config", "--worktree-busy-reconcile-sec", "600"])
+        )
+        self.assertEqual(rc_cfg, 0, cfg_out)
+        self.assertEqual(cfg_out["effective_worktree_busy_reconcile_sec"], 600.0)
+
+        cache_base = Path(self.tmp.name) / "cache"
+        db_dir = cache_base / "user0"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        logs_dir = Path(self.tmp.name) / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        import sqlite3
+        conn = sqlite3.connect(db_dir / "ChatInfo2.store")
+        conn.execute("CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZLASTUPDATEDTIME REAL)")
+        conn.execute("CREATE TABLE ZCHATMESSAGESTOREDMODEL (ZCHATUUID TEXT, ZMESSAGEINDEX INTEGER, ZISUSERTURN INTEGER, ZCREATEDTIME REAL, ZBYTESIZE INTEGER, ZHASTASKARTIFACTS INTEGER)")
+        conn.commit()
+        conn.close()
+
+        repo = Path(self.tmp.name) / "busy_repo"
+        repo.mkdir(parents=True, exist_ok=True)
+        q.tracker.register_task_entry(
+            conversation_id="c_zombie_wt",
+            title="[进行中][Demo]僵尸占锁",
+            worktree=str(repo),
+            owner="test",
+        )
+        self._add("[进行中][Demo]等待解锁", str(repo), "run after zombie freed")
+
+        def ok_exec(job, prompt_path, opts):
+            return 0, json.dumps({"status": "dispatched", "conversation_id": "c_after_heal", "title": job["title"]})
+
+        with mock.patch.dict(os.environ, {"GEMINI_CACHE_BASE": str(cache_base), "GEMINI_DIAG_LOGS_DIR": str(logs_dir)}), \
+             mock.patch.object(q, "probe_gemini_running", return_value=True), \
+             mock.patch.object(q, "probe_screen_locked", return_value=False), \
+             mock.patch.object(q, "probe_quota_available", return_value={"available": True, "source": "test"}), \
+             mock.patch.object(q, "probe_idle_seconds", return_value=999.0):
+            summary = q.drain(q.Options(max_open=10, min_idle=0.0, use_guard=False, executor=ok_exec))
+
+        self.assertEqual(len(summary["reconciled"]), 1)
+        self.assertEqual(summary["reconciled"][0]["conversation_id"], "c_zombie_wt")
+        self.assertEqual(len(summary["processed"]), 1)
+        self.assertEqual(summary["processed"][0]["outcome"], "dispatched")
+
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -785,6 +785,8 @@ def register_task_entry(
     owner: str = "",
     status: str = "进行中",
     notes: str = "",
+    lock_key: str = "",
+    allow_concurrent_dir: bool = False,
 ) -> dict[str, Any]:
     """Register or update a tracked Gemini task in the persistent ledger."""
     if (title or "").strip().startswith("[管理]"):
@@ -792,6 +794,7 @@ def register_task_entry(
     if status not in ACTIVE_STATUSES:
         raise ValueError(f"Initial task status must be one of {ACTIVE_STATUSES}, got: {status!r}")
     conv_id = conversation_id.strip()
+    norm_lock_key = str(lock_key or "").strip()
     resolved_id = (task_id or "").strip() or conv_id or f"tsk-{int(time.time())}-{uuid.uuid4().hex[:8]}"
     paths = get_paths()
     now = time.time()
@@ -817,6 +820,10 @@ def register_task_entry(
                 existing["owner"] = owner
             if notes:
                 existing["notes"] = notes
+            if norm_lock_key:
+                existing["lock_key"] = norm_lock_key
+            if allow_concurrent_dir:
+                existing["allow_concurrent_dir"] = True
             existing["status"] = status
             existing["closed"] = False
             existing["closed_at"] = None
@@ -844,6 +851,10 @@ def register_task_entry(
                 "last_ui_state": None,
                 "last_git": None,
             }
+            if norm_lock_key:
+                entry["lock_key"] = norm_lock_key
+            if allow_concurrent_dir:
+                entry["allow_concurrent_dir"] = True
             ledger["tasks"].append(entry)
 
         save_ledger(paths["ledger_file"], ledger)
@@ -877,6 +888,8 @@ def cmd_register(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             owner=args.owner,
             status=args.status,
             notes=args.notes,
+            lock_key=getattr(args, "lock_key", "") or "",
+            allow_concurrent_dir=bool(getattr(args, "allow_concurrent_dir", False)),
         )
     except ValueError as exc:
         return EXIT_REJECTED, {"ok": False, "action": "register", "error": str(exc)}
@@ -974,6 +987,9 @@ def _evaluate_auto_reconcile(
         return True, str(task["status"]), "auto-reconcile: ledger_terminal"
     if title_status in TERMINAL_STATUSES:
         return True, title_status, "auto-reconcile: title_terminal"
+    db_title_status = parse_title_status(str((db_rec or {}).get("title") or ""))
+    if db_title_status in TERMINAL_STATUSES and (sidebar_row is None or sidebar_row.get("ui_state") != "in_progress"):
+        return True, db_title_status, "auto-reconcile: db_title_terminal"
     if db_accessible and conv_id and db_rec is None and (sidebar_row is None or sidebar_row.get("ui_state") != "in_progress"):
         return True, "已废弃", "auto-reconcile: missing_from_db"
     if not no_ui and sidebar_row is None and conv_id and (not db_accessible or db_rec is None):
@@ -1075,6 +1091,8 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         {
                             "id": task["id"],
                             "conversation_id": conv_id,
+                            "worktree": task.get("worktree") or "",
+                            "lock_key": task.get("lock_key") or "",
                             "status": close_status,
                             "reason": close_reason,
                         }
@@ -1397,6 +1415,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_reg.add_argument("--owner", default="", help="Caller conversation ID or owner.")
     p_reg.add_argument("--status", default="进行中", choices=list(ACTIVE_STATUSES), help="Initial active status.")
     p_reg.add_argument("--notes", default="", help="Optional task notes.")
+    p_reg.add_argument("--lock-key", default="", help="Optional concurrency lock key decoupled from worktree path.")
+    p_reg.add_argument("--allow-concurrent-dir", action="store_true", help="Allow concurrent tasks on the same directory unless sharing lock_key/branch.")
 
     p_list = sub.add_parser("list", help="List tracked tasks.")
     p_list.add_argument("--all", action="store_true", help="Include closed terminal tasks.")

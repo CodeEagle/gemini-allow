@@ -165,6 +165,13 @@ QUEUE_CONFIG_FILENAME = "queue-config.json"
 MODEL_BLOCKS_FILENAME = "model-blocks.json"
 DEFAULT_MODEL_QUOTA_COOLDOWN_SEC = 240.0 * 60.0
 DEFAULT_MODEL_NOT_FOUND_COOLDOWN_SEC = 360.0 * 60.0
+DEFAULT_WORKTREE_BUSY_RECONCILE_SEC = 1800.0
+CONCRETE_WORKTREE_ABS_RE = re.compile(
+    r"(?<![A-Za-z0-9_~])(/(?:Volumes|Users|opt|tmp|private|var)/[^\s\"'`:;,()<>\[\]{}]*?/(?:\.codex-worktrees|worktrees)/[^/\s\"'`:;,()<>\[\]{}]+)"
+)
+CONCRETE_WORKTREE_REL_RE = re.compile(
+    r"(?<![A-Za-z0-9_~./-])((?:\.codex-worktrees|worktrees)/[^/\s\"'`:;,()<>\[\]{}]+)"
+)
 DEFAULT_MIN_IDLE_SEC = float(os.environ.get("GEMINI_QUEUE_MIN_IDLE_SEC", "3.0"))
 DEFAULT_MAX_JOBS_PER_RUN = 5
 DEFAULT_MAX_ATTEMPTS = 3
@@ -572,7 +579,68 @@ def load_runtime_config() -> dict[str, Any]:
                 out[mkey] = norm_m
             else:
                 out.pop(mkey, None)
+    for dkey in ("shared_monorepo_dirs", "concurrent_dirs"):
+        if dkey in out:
+            raw_dirs = out.get(dkey)
+            if isinstance(raw_dirs, list):
+                cleaned_dirs: list[str] = []
+                for item in raw_dirs:
+                    s = str(item or "").strip()
+                    if not s:
+                        continue
+                    nd = norm_dir(s)
+                    if nd and nd not in cleaned_dirs:
+                        cleaned_dirs.append(nd)
+                if cleaned_dirs:
+                    out[dkey] = cleaned_dirs
+                else:
+                    out.pop(dkey, None)
+            else:
+                out.pop(dkey, None)
+    if "worktree_busy_reconcile_sec" in out:
+        val = out.get("worktree_busy_reconcile_sec")
+        if isinstance(val, bool) or val is None:
+            out.pop("worktree_busy_reconcile_sec", None)
+        else:
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                out.pop("worktree_busy_reconcile_sec", None)
+            else:
+                if fval >= 60.0:
+                    out["worktree_busy_reconcile_sec"] = fval
+                else:
+                    out.pop("worktree_busy_reconcile_sec", None)
     return out
+
+
+def resolve_effective_shared_monorepo_dirs(*, ignore_runtime_config: bool = False) -> set[str]:
+    if ignore_runtime_config:
+        return set()
+    cfg = load_runtime_config()
+    out: set[str] = set()
+    for dkey in ("shared_monorepo_dirs", "concurrent_dirs"):
+        for item in cfg.get(dkey) or []:
+            s = str(item or "").strip()
+            if s:
+                out.add(norm_dir(s))
+    return out
+
+
+def resolve_effective_worktree_busy_reconcile_sec(
+    *, ignore_runtime_config: bool = False
+) -> tuple[float, str]:
+    if not ignore_runtime_config:
+        cfg_val = load_runtime_config().get("worktree_busy_reconcile_sec")
+        if isinstance(cfg_val, (int, float)) and not isinstance(cfg_val, bool) and float(cfg_val) >= 60.0:
+            return float(cfg_val), "queue_config"
+    env_raw = os.environ.get("GEMINI_DISPATCH_WORKTREE_BUSY_RECONCILE_SEC", "").strip()
+    if env_raw:
+        with contextlib.suppress(ValueError):
+            fval = float(env_raw)
+            if fval >= 60.0:
+                return fval, "env"
+    return DEFAULT_WORKTREE_BUSY_RECONCILE_SEC, "default"
 
 
 def resolve_effective_task_model(
@@ -2736,7 +2804,159 @@ def probe_quota_available() -> dict[str, Any]:
     return {"available": True, "source": "fallback_state_file"}
 
 
-def open_task_worktrees() -> tuple[int, set[str]]:
+def _normalize_lock_key_value(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if s.startswith("/") or s.startswith("~"):
+        return norm_dir(s)
+    return s
+
+
+def _clean_extracted_wt_path(raw: str) -> str:
+    cleaned = str(raw or "").strip().rstrip(".,;:)]}'\"`")
+    if not cleaned:
+        return ""
+    return norm_dir(cleaned)
+
+
+def _extract_concrete_worktree_path(target_dir: str, extra_dirs: Any, prompt: str) -> str:
+    """Extract a concrete .codex-worktrees/<name> or worktrees/<name> path from dir, extra_dirs, or prompt."""
+    candidates: list[str] = []
+    if target_dir:
+        m_td = CONCRETE_WORKTREE_ABS_RE.search(target_dir)
+        if m_td:
+            return _clean_extracted_wt_path(m_td.group(1))
+    if isinstance(extra_dirs, (list, tuple)):
+        for ed in extra_dirs:
+            s = str(ed or "").strip()
+            if not s:
+                continue
+            m_ed = CONCRETE_WORKTREE_ABS_RE.search(norm_dir(s))
+            if m_ed:
+                candidates.append(_clean_extracted_wt_path(m_ed.group(1)))
+    if candidates:
+        return candidates[0]
+    prompt_txt = str(prompt or "")
+    if prompt_txt:
+        m_abs = CONCRETE_WORKTREE_ABS_RE.search(prompt_txt)
+        if m_abs:
+            return _clean_extracted_wt_path(m_abs.group(1))
+        if target_dir:
+            m_rel = CONCRETE_WORKTREE_REL_RE.search(prompt_txt)
+            if m_rel:
+                rel_wt = str(m_rel.group(1)).strip().rstrip(".,;:)]}'\"`")
+                if rel_wt:
+                    return norm_dir(str(Path(target_dir) / rel_wt))
+    return ""
+
+
+def _is_review_job(job: dict[str, Any]) -> bool:
+    role = str(job.get("review_role") or "").strip().lower()
+    if role == "exec":
+        return False
+    if role == "review":
+        return True
+    owner = str(job.get("owner") or "").strip().lower()
+    title = str(job.get("title") or "").strip()
+    if owner.startswith("review:") or "[Review]" in title:
+        return True
+    if str(job.get("review_chain_id") or "").strip():
+        return True
+    return False
+
+
+def _is_review_tracker_entry(entry: dict[str, Any]) -> bool:
+    lk = str(entry.get("lock_key") or "").strip().lower()
+    if lk.startswith("review:"):
+        return True
+    title = str(entry.get("title") or "").strip()
+    if "[Review]" in title:
+        return True
+    owner = str(entry.get("owner") or "").strip().lower()
+    if owner.startswith("review:") and "[Fix-R" not in title:
+        return True
+    return False
+
+
+def resolve_job_lock_key(
+    job: dict[str, Any],
+    *,
+    shared_monorepo_dirs: Optional[set[str]] = None,
+    ignore_runtime_config: bool = False,
+) -> Optional[str]:
+    """Resolve the concurrency mutex key for a dispatch job (None means concurrently allowed)."""
+    explicit = _normalize_lock_key_value(str(job.get("lock_key") or ""))
+    if explicit:
+        return explicit
+    if _is_review_job(job):
+        cid = str(job.get("review_chain_id") or "").strip()
+        if not cid:
+            owner = str(job.get("owner") or "").strip()
+            if owner.lower().startswith("review:"):
+                cid = owner.split(":", 1)[1].strip()
+        if not cid:
+            cid = str(job.get("id") or "").strip() or "default"
+        return f"review:{cid}"
+    raw_dir = str(job.get("dir") or "").strip()
+    target_dir = norm_dir(raw_dir) if raw_dir else ""
+    shared = (
+        shared_monorepo_dirs
+        if shared_monorepo_dirs is not None
+        else resolve_effective_shared_monorepo_dirs(ignore_runtime_config=ignore_runtime_config)
+    )
+    allow_concurrent = bool(job.get("allow_concurrent_dir", False))
+    is_shared = bool(target_dir and target_dir in shared)
+    concrete_wt = _extract_concrete_worktree_path(target_dir, job.get("extra_dirs") or [], str(job.get("prompt") or ""))
+    if concrete_wt:
+        if (
+            is_shared
+            or allow_concurrent
+            or (target_dir and (concrete_wt == target_dir or concrete_wt.startswith(target_dir.rstrip("/") + "/")))
+        ):
+            return concrete_wt
+    if is_shared or allow_concurrent:
+        branch = str(job.get("branch") or "").strip()
+        if branch and target_dir:
+            return f"{target_dir}#branch:{branch}"
+        return None
+    return target_dir or None
+
+
+def resolve_tracker_entry_lock_key(
+    entry: dict[str, Any],
+    *,
+    shared_monorepo_dirs: Optional[set[str]] = None,
+    ignore_runtime_config: bool = False,
+) -> Optional[str]:
+    """Resolve the concurrency mutex key held by an open tracker ledger entry."""
+    explicit = _normalize_lock_key_value(str(entry.get("lock_key") or ""))
+    if explicit:
+        return explicit
+    if _is_review_tracker_entry(entry):
+        owner = str(entry.get("owner") or "").strip()
+        cid = owner.split(":", 1)[1].strip() if owner.lower().startswith("review:") else ""
+        if not cid:
+            cid = str(entry.get("conversation_id") or entry.get("id") or "").strip() or "default"
+        return f"review:{cid}"
+    raw_wt = str(entry.get("worktree") or "").strip()
+    wt = norm_dir(raw_wt) if raw_wt else ""
+    if not wt:
+        return None
+    shared = (
+        shared_monorepo_dirs
+        if shared_monorepo_dirs is not None
+        else resolve_effective_shared_monorepo_dirs(ignore_runtime_config=ignore_runtime_config)
+    )
+    if wt in shared or bool(entry.get("allow_concurrent_dir", False)):
+        branch = str(entry.get("branch") or "").strip()
+        if branch:
+            return f"{wt}#branch:{branch}"
+        return None
+    return wt
+
+
+def _load_tracker_ledger() -> dict[str, Any]:
     ledger: Optional[dict[str, Any]] = None
     if tracker is not None:
         with contextlib.suppress(Exception), _with_tracker_state_dir():
@@ -2744,6 +2964,55 @@ def open_task_worktrees() -> tuple[int, set[str]]:
             ledger = tracker.load_ledger(paths["ledger_file"])
     if ledger is None:
         ledger = read_json(state_dir_path() / "gemini-dispatched-tasks.json") or {}
+    return ledger if isinstance(ledger, dict) else {}
+
+
+def open_task_lock_holders(
+    *,
+    shared_monorepo_dirs: Optional[set[str]] = None,
+    ignore_runtime_config: bool = False,
+    now: Optional[float] = None,
+) -> dict[str, dict[str, Any]]:
+    """Return active lock holders from open tracker entries keyed by resolved lock_key."""
+    cur_now = time.time() if now is None else float(now)
+    shared = (
+        shared_monorepo_dirs
+        if shared_monorepo_dirs is not None
+        else resolve_effective_shared_monorepo_dirs(ignore_runtime_config=ignore_runtime_config)
+    )
+    ledger = _load_tracker_ledger()
+    holders: dict[str, dict[str, Any]] = {}
+    for t in ledger.get("tasks", []):
+        if not isinstance(t, dict) or t.get("closed"):
+            continue
+        lk = resolve_tracker_entry_lock_key(
+            t,
+            shared_monorepo_dirs=shared,
+            ignore_runtime_config=ignore_runtime_config,
+        )
+        if not lk:
+            continue
+        holder_id = str(t.get("conversation_id") or t.get("id") or "unknown").strip() or "unknown"
+        ref_ts = float(t.get("updated_at") or t.get("created_at") or cur_now)
+        age_min = max(0, int((cur_now - ref_ts) // 60))
+        if lk not in holders:
+            holders[lk] = {
+                "holder_id": holder_id,
+                "age_min": age_min,
+                "lock_key": lk,
+                "worktree": str(t.get("worktree") or ""),
+                "source": "tracker",
+            }
+    return holders
+
+
+def _is_worktree_busy_reason(reason: str) -> bool:
+    s = str(reason or "")
+    return s == "worktree_busy" or s.startswith("worktree_busy(")
+
+
+def open_task_worktrees() -> tuple[int, set[str]]:
+    ledger = _load_tracker_ledger()
     count = 0
     dirs: set[str] = set()
     for t in ledger.get("tasks", []):
@@ -2755,23 +3024,76 @@ def open_task_worktrees() -> tuple[int, set[str]]:
     return count, dirs
 
 
-def _reconcile_tracker_slots(root: Optional[Path] = None) -> dict[str, Any]:
-    """Run zero-UI --auto-reconcile patrol to reclaim zombie tracker slots before max_open blocks dispatch."""
+def _reconcile_tracker_slots(
+    root: Optional[Path] = None,
+    *,
+    stale_sec: Optional[float] = None,
+    reason_tag: str = "",
+    allow_sidebar_ax: bool = False,
+) -> dict[str, Any]:
+    """Run zero-UI --auto-reconcile patrol to reclaim zombie tracker slots before max_open or worktree_busy blocks dispatch."""
     if tracker is None:
         return {}
+    eff_stale = (
+        float(stale_sec)
+        if stale_sec is not None
+        else float(getattr(tracker, "DEFAULT_STALE_RECONCILE_SEC", 14400.0))
+    )
     with contextlib.suppress(Exception), _with_tracker_state_dir():
         _, res = tracker.cmd_patrol(
             argparse.Namespace(
                 fixture=None,
                 no_ui=True,
                 auto_reconcile=True,
-                stale_sec=float(getattr(tracker, "DEFAULT_STALE_RECONCILE_SEC", 14400.0)),
+                stale_sec=eff_stale,
             )
         )
         if not isinstance(res, dict):
-            return {}
+            res = {}
+        reconciled = list(res.get("reconciled_tasks") or [])
+        if allow_sidebar_ax and not reconciled and hasattr(tracker, "probe_sidebar_native_ax"):
+            with contextlib.suppress(Exception):
+                sb = tracker.probe_sidebar_native_ax()
+                rows = (sb or {}).get("rows") if isinstance(sb, dict) else None
+                if isinstance(rows, dict) and rows:
+                    term_statuses = set(getattr(tracker, "TERMINAL_STATUSES", ("已完成", "已完结", "已废弃", "阻塞")))
+                    ledger = _load_tracker_ledger()
+                    for t in ledger.get("tasks", []):
+                        if not isinstance(t, dict) or t.get("closed"):
+                            continue
+                        cid = str(t.get("conversation_id") or "").strip()
+                        if not cid:
+                            continue
+                        row = rows.get(cid)
+                        if (
+                            isinstance(row, dict)
+                            and row.get("title_status") in term_statuses
+                            and row.get("ui_state") != "in_progress"
+                        ):
+                            st_term = str(row["title_status"])
+                            rc_c, _ = tracker.cmd_close(
+                                argparse.Namespace(
+                                    id=cid,
+                                    status=st_term,
+                                    summary=f"auto-reconcile({reason_tag or 'sidebar'}): sidebar_terminal",
+                                    verify_sidebar=False,
+                                    fixture=None,
+                                )
+                            )
+                            if rc_c == 0:
+                                reconciled.append(
+                                    {
+                                        "id": t.get("id") or cid,
+                                        "conversation_id": cid,
+                                        "title": t.get("title") or "",
+                                        "status": st_term,
+                                        "reason": "auto-reconcile: sidebar_terminal",
+                                    }
+                                )
+                    if reconciled:
+                        res["reconciled_tasks"] = reconciled
+                        res["reconciled_count"] = len(reconciled)
         eff_root = root or queue_root()
-        reconciled = res.get("reconciled_tasks") or []
         if reconciled and eff_root.exists():
             rename_ids: list[str] = []
             with queue_lock(eff_root):
@@ -2929,14 +3251,35 @@ def eligible_jobs(
         j["id"] for j in list_jobs(root, "failed") if job_kind(j) in ("rename", "delete")
     }
     satisfied_dep_ids = done_ids | failed_aux_ids
-    running_dirs = {
-        norm_dir(str(j.get("dir") or ""))
-        for j in list_jobs(root, "running")
-        if job_kind(j) == "dispatch" and j.get("dir")
-    }
-    busy = running_dirs | open_dirs
-    active_model_blocks = load_active_model_blocks(now=now)
     ignore_rc = bool(getattr(opts, "ignore_runtime_config", False))
+    shared_dirs = resolve_effective_shared_monorepo_dirs(ignore_runtime_config=ignore_rc)
+    busy_holders = open_task_lock_holders(
+        shared_monorepo_dirs=shared_dirs,
+        ignore_runtime_config=ignore_rc,
+        now=now,
+    )
+    for rj in list_jobs(root, "running"):
+        if job_kind(rj) != "dispatch":
+            continue
+        rlk = resolve_job_lock_key(
+            rj,
+            shared_monorepo_dirs=shared_dirs,
+            ignore_runtime_config=ignore_rc,
+        )
+        if not rlk:
+            continue
+        ref_ts = float(rj.get("started_at") or rj.get("created_at") or now)
+        busy_holders[rlk] = {
+            "holder_id": f"running:{rj['id']}",
+            "age_min": max(0, int((now - ref_ts) // 60)),
+            "lock_key": rlk,
+            "worktree": str(rj.get("dir") or ""),
+            "source": "running",
+        }
+    # Backward-compatibility for callers/tests passing synthetic open_dirs without ledger rows.
+    open_dirs_unbacked = {norm_dir(str(d)) for d in (open_dirs or set()) if str(d or "").strip()}
+    open_dirs_unbacked -= shared_dirs
+    active_model_blocks = load_active_model_blocks(now=now)
     ready: list[dict[str, Any]] = []
     skipped: dict[str, str] = {}
     pending = sorted(
@@ -2967,13 +3310,23 @@ def eligible_jobs(
                 breason = str(active_model_blocks[bkey].get("reason") or "unavailable")
                 skipped[jid] = f"model_blocked:{bkey}:{breason}"
                 continue
-            target_dir = norm_dir(str(job.get("dir") or ""))
+            target_dir = norm_dir(str(job.get("dir") or "")) if str(job.get("dir") or "").strip() else ""
             if (opts.executor is None or job.get("wait_for_dir")) and target_dir and not Path(target_dir).is_dir():
                 skipped[jid] = "dir_not_ready"
                 continue
-            if target_dir in busy:
-                skipped[jid] = "worktree_busy"
-                continue
+            j_lock = resolve_job_lock_key(
+                job,
+                shared_monorepo_dirs=shared_dirs,
+                ignore_runtime_config=ignore_rc,
+            )
+            if j_lock:
+                if j_lock in busy_holders:
+                    holder = busy_holders[j_lock]
+                    skipped[jid] = f"worktree_busy({holder['holder_id']}:{holder['age_min']}m:{j_lock})"
+                    continue
+                if j_lock in open_dirs_unbacked:
+                    skipped[jid] = "worktree_busy"
+                    continue
         ready.append(job)
     return ready, skipped
 
@@ -3837,6 +4190,8 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return 2, {"ok": False, "action": "add", "error": f"invalid --review-chain-id: {raw_chain_id!r}"}
 
     directory = norm_dir(args.dir)
+    explicit_lock_key = _normalize_lock_key_value(str(getattr(args, "lock_key", "") or ""))
+    allow_concurrent_dir = bool(getattr(args, "allow_concurrent_dir", False))
     no_home = bool(getattr(args, "no_home", False))
     needs_home = not no_home
     if eff_review_model and not needs_home:
@@ -3949,6 +4304,9 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "needs_home": needs_home,
                 "owner": caller_origin,
                 "priority": int(args.priority),
+                "lock_key": explicit_lock_key,
+                "exec_lock_key": explicit_lock_key or _extract_concrete_worktree_path(directory, merged_extra_dirs, prompt),
+                "allow_concurrent_dir": allow_concurrent_dir,
                 "base_commit": base_commit,
                 "last_reviewed_commit": "",
                 "original_prompt": prompt,
@@ -3997,6 +4355,10 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "not_before": 0,
             "history": [],
         }
+        if explicit_lock_key:
+            job["lock_key"] = explicit_lock_key
+        if allow_concurrent_dir:
+            job["allow_concurrent_dir"] = True
         if eff_model:
             job["model"] = eff_model
         if review_chain_id:
@@ -4936,6 +5298,17 @@ def _enqueue_review_history_prunes(
     return delete_job_ids
 
 
+def _find_job_by_id(root: Path, job_id: str) -> Optional[dict[str, Any]]:
+    jid = str(job_id or "").strip()
+    if not jid:
+        return None
+    for st_name in ("done", "running", "review", "pending", "failed"):
+        data = read_json(job_file(root, st_name, jid))
+        if isinstance(data, dict) and str(data.get("id") or "") == jid:
+            return data
+    return None
+
+
 def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     """Atomic Execution ⇄ Code Review closed-loop handoff (submit -> review -> approve | rework | max-rounds block)."""
     root = queue_root()
@@ -5009,11 +5382,26 @@ def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "status": cur_status,
         }
 
-    directory = norm_dir(str(chain.get("dir") or ""))
+    round_num = int(chain.get("round") or 1)
+    active_round_job: Optional[dict[str, Any]] = None
+    last_exec_job: Optional[dict[str, Any]] = None
+    for rnd in chain.get("rounds") or []:
+        if isinstance(rnd, dict) and int(rnd.get("round") or 0) == round_num:
+            ejid = str(rnd.get("exec_job_id") or "").strip()
+            rjid = str(rnd.get("review_job_id") or "").strip()
+            if ejid:
+                last_exec_job = _find_job_by_id(root, ejid)
+            if phase == "submit":
+                active_round_job = last_exec_job
+            elif rjid:
+                active_round_job = _find_job_by_id(root, rjid)
+            break
+
+    cli_dir = str(getattr(args, "dir", "") or "").strip()
+    job_dir = str((active_round_job or {}).get("dir") or "").strip()
+    directory = norm_dir(cli_dir or job_dir or str(chain.get("dir") or ""))
     if not directory or not Path(directory).is_dir():
         return 2, {"ok": False, "action": "review", "error": f"target dir not found: {directory}"}
-
-    round_num = int(chain.get("round") or 1)
     max_rounds = int(chain.get("max_review_rounds") or DEFAULT_MAX_REVIEW_ROUNDS)
     keep_history_arg = getattr(args, "keep_review_history", None)
     keep_history = (
@@ -5092,9 +5480,36 @@ def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     exec_model = str(chain.get("exec_model") or "")
     review_model = str(chain.get("review_model") or "carbon")
     owner = str(chain.get("owner") or "").strip() or f"review:{chain_id}"
-    branch = str(chain.get("branch") or "")
-    extra_dirs = [str(d) for d in (chain.get("extra_dirs") or []) if str(d).strip()]
-    needs_home = bool(chain.get("needs_home", True))
+    branch = str((active_round_job or {}).get("branch") or chain.get("branch") or "")
+    cli_extra_dirs = [norm_dir(str(d)) for d in (getattr(args, "extra_dir", None) or []) if str(d).strip()]
+    raw_extra_dirs = (
+        cli_extra_dirs
+        or [str(d) for d in ((active_round_job or {}).get("extra_dirs") or []) if str(d).strip()]
+        or [str(d) for d in (chain.get("extra_dirs") or []) if str(d).strip()]
+    )
+    extra_dirs: list[str] = []
+    for d in raw_extra_dirs:
+        nd = norm_dir(d)
+        if nd and nd not in extra_dirs:
+            extra_dirs.append(nd)
+    needs_home = bool((active_round_job or {}).get("needs_home", chain.get("needs_home", True)))
+    allow_concurrent_dir = bool(
+        (active_round_job or {}).get("allow_concurrent_dir", chain.get("allow_concurrent_dir", False))
+    )
+    cli_lock_key = _normalize_lock_key_value(str(getattr(args, "lock_key", "") or ""))
+    exec_lock_key = (
+        _normalize_lock_key_value(str((last_exec_job or {}).get("lock_key") or ""))
+        or _normalize_lock_key_value(str(chain.get("exec_lock_key") or ""))
+        or _normalize_lock_key_value(str(chain.get("lock_key") or ""))
+    )
+    if exec_lock_key.lower().startswith("review:"):
+        exec_lock_key = ""
+    if phase == "submit" and cli_lock_key:
+        review_lock_key = cli_lock_key
+    else:
+        review_lock_key = f"review:{chain_id}"
+    if phase == "rework" and cli_lock_key:
+        exec_lock_key = cli_lock_key
 
     is_max_round_block = bool(phase == "rework" and round_num >= max_rounds)
     close_tracker_status = "阻塞" if is_max_round_block else "已完成"
@@ -5234,6 +5649,7 @@ def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "extra_dirs": extra_dirs,
                 "needs_home": needs_home,
                 "owner": owner,
+                "lock_key": review_lock_key,
                 "depends_on": [rename_job_id],
                 "dedupe_key": next_dedupe,
                 "prompt": review_prompt,
@@ -5247,6 +5663,8 @@ def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "not_before": now + delay_sec + 4.0,
                 "history": [],
             }
+            if allow_concurrent_dir:
+                review_job["allow_concurrent_dir"] = True
             add_history(review_job, "added", f"review {chain_id} R{round_num} dispatch ({review_model})")
             write_json_atomic(job_file(root, "pending", next_job_id), review_job)
 
@@ -5328,6 +5746,10 @@ def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "not_before": now + delay_sec + 4.0,
                 "history": [],
             }
+            if exec_lock_key:
+                fix_job["lock_key"] = exec_lock_key
+            if allow_concurrent_dir:
+                fix_job["allow_concurrent_dir"] = True
             if exec_model:
                 fix_job["model"] = exec_model
             add_history(fix_job, "added", f"review {chain_id} R{round_num}->Fix-R{next_round} ({exec_model or 'default'})")
@@ -5360,6 +5782,14 @@ def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             chain["active_title"] = next_title
             chain["last_reviewed_commit"] = head_commit or str(cur_round_rec.get("submitted_commit") or "")
 
+        chain["dir"] = directory
+        chain["branch"] = branch
+        chain["extra_dirs"] = extra_dirs
+        chain["needs_home"] = needs_home
+        if allow_concurrent_dir:
+            chain["allow_concurrent_dir"] = True
+        if exec_lock_key:
+            chain["exec_lock_key"] = exec_lock_key
         chain["keep_review_history"] = keep_history
         chain["rounds"] = rounds_list
         chain["completed_history"] = completed_history
@@ -5706,6 +6136,11 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     clear_default_model = bool(getattr(args, "clear_default_model", False))
     set_default_review_model = getattr(args, "default_review_model", None)
     clear_default_review_model = bool(getattr(args, "clear_default_review_model", False))
+    add_shared_dirs = [str(d) for d in (getattr(args, "add_shared_monorepo_dir", None) or []) if str(d).strip()]
+    remove_shared_dirs = [str(d) for d in (getattr(args, "remove_shared_monorepo_dir", None) or []) if str(d).strip()]
+    clear_shared_dirs = bool(getattr(args, "clear_shared_monorepo_dirs", False))
+    set_wt_reconcile_sec = getattr(args, "worktree_busy_reconcile_sec", None)
+    clear_wt_reconcile_sec = bool(getattr(args, "clear_worktree_busy_reconcile_sec", False))
     set_relay = getattr(args, "relay", None)
     show_flag = bool(getattr(args, "show", False))
     if set_max_open is not None and clear_max_open:
@@ -5722,6 +6157,13 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --default-model and --clear-default-model"}
     if set_default_review_model is not None and clear_default_review_model:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --default-review-model and --clear-default-review-model"}
+    if set_wt_reconcile_sec is not None and clear_wt_reconcile_sec:
+        return 2, {"ok": False, "action": "config", "error": "cannot combine --worktree-busy-reconcile-sec and --clear-worktree-busy-reconcile-sec"}
+    if (add_shared_dirs or remove_shared_dirs) and clear_shared_dirs:
+        return 2, {"ok": False, "action": "config", "error": "cannot combine --clear-shared-monorepo-dirs with --add/--remove-shared-monorepo-dir"}
+    if set_wt_reconcile_sec is not None:
+        if isinstance(set_wt_reconcile_sec, bool) or float(set_wt_reconcile_sec) < 60.0:
+            return 2, {"ok": False, "action": "config", "error": "--worktree-busy-reconcile-sec must be >= 60"}
     if set_max_open is not None:
         if isinstance(set_max_open, bool) or int(set_max_open) < 1:
             return 2, {"ok": False, "action": "config", "error": "--max-open must be >= 1"}
@@ -5763,6 +6205,11 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         or clear_default_model
         or set_default_review_model is not None
         or clear_default_review_model
+        or bool(add_shared_dirs)
+        or bool(remove_shared_dirs)
+        or clear_shared_dirs
+        or set_wt_reconcile_sec is not None
+        or clear_wt_reconcile_sec
     ):
         new_iq_bool: Optional[bool] = None
         with queue_lock(root):
@@ -5819,6 +6266,31 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 data["default_review_model"] = norm_def_rev_model
             elif clear_default_review_model:
                 data.pop("default_review_model", None)
+            if clear_shared_dirs:
+                data.pop("shared_monorepo_dirs", None)
+                data.pop("concurrent_dirs", None)
+            elif add_shared_dirs or remove_shared_dirs:
+                cur_shared: list[str] = []
+                for dkey in ("shared_monorepo_dirs", "concurrent_dirs"):
+                    for item in data.get(dkey) or []:
+                        nd = norm_dir(str(item))
+                        if nd and nd not in cur_shared:
+                            cur_shared.append(nd)
+                for item in add_shared_dirs:
+                    nd = norm_dir(item)
+                    if nd and nd not in cur_shared:
+                        cur_shared.append(nd)
+                rm_set = {norm_dir(item) for item in remove_shared_dirs if item.strip()}
+                cur_shared = [d for d in cur_shared if d not in rm_set]
+                data.pop("concurrent_dirs", None)
+                if cur_shared:
+                    data["shared_monorepo_dirs"] = cur_shared
+                else:
+                    data.pop("shared_monorepo_dirs", None)
+            if set_wt_reconcile_sec is not None:
+                data["worktree_busy_reconcile_sec"] = float(set_wt_reconcile_sec)
+            elif clear_wt_reconcile_sec:
+                data.pop("worktree_busy_reconcile_sec", None)
             if data:
                 cfg_path.parent.mkdir(parents=True, exist_ok=True)
                 write_json_atomic(cfg_path, data)
@@ -5848,6 +6320,8 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     eff_allow_cua_fb, allow_cua_fb_src = resolve_effective_allow_cua_fallback(ignore_runtime_config=False)
     eff_allow_locked, allow_locked_src = resolve_effective_allow_screen_locked(ignore_runtime_config=False)
     eff_auto_cleanup, auto_cleanup_src = resolve_effective_auto_cleanup_terminal(cli_flag=True, ignore_runtime_config=False)
+    eff_shared_dirs = sorted(resolve_effective_shared_monorepo_dirs(ignore_runtime_config=False))
+    eff_wt_rec_sec, wt_rec_sec_src = resolve_effective_worktree_busy_reconcile_sec(ignore_runtime_config=False)
     return 0, {
         "ok": True,
         "action": "config",
@@ -5876,6 +6350,10 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "auto_cleanup_terminal_source": auto_cleanup_src,
         "default_model": cfg.get("default_model"),
         "default_review_model": cfg.get("default_review_model"),
+        "shared_monorepo_dirs": eff_shared_dirs,
+        "worktree_busy_reconcile_sec": cfg.get("worktree_busy_reconcile_sec"),
+        "effective_worktree_busy_reconcile_sec": eff_wt_rec_sec,
+        "worktree_busy_reconcile_sec_source": wt_rec_sec_src,
         "gemini_allow_supports_window_ids": gemini_allow_supports_window_ids(),
         "relay": relay_state,
     }
@@ -9775,6 +10253,7 @@ def recover_orphans(root: Path) -> list[dict[str, str]]:
 def register_in_tracker(job: dict[str, Any], conversation_id: str, title: str) -> dict[str, Any]:
     if tracker is None:
         raise RuntimeError("gemini_task_tracker module unavailable")
+    eff_lock_key = resolve_job_lock_key(job) or ""
     with _with_tracker_state_dir():
         return tracker.register_task_entry(
             conversation_id=conversation_id,
@@ -9784,6 +10263,8 @@ def register_in_tracker(job: dict[str, Any], conversation_id: str, title: str) -
             owner=job.get("owner") or "dispatch-queue",
             status="进行中",
             notes=f"queue:{job['id']}",
+            lock_key=eff_lock_key,
+            allow_concurrent_dir=bool(job.get("allow_concurrent_dir", False)),
         )
 
 
@@ -12425,6 +12906,7 @@ def drain(opts: Options) -> dict[str, Any]:
         "blocked_by": [],
     }
     reconciled_attempted = False
+    worktree_reconciled_attempted = False
     with worker_lock(root) as acquired:
         if not acquired:
             summary["skipped"] = "worker_busy"
@@ -12485,7 +12967,41 @@ def drain(opts: Options) -> dict[str, Any]:
                 dispatch_blocked = gates.get("dispatch_blocked_by") or []
                 ready, skipped = eligible_jobs(root, opts, gates["open_dirs"], allow_dispatch=not dispatch_blocked)
                 summary["skipped"] = skipped
+                if (
+                    not ready
+                    and not dispatch_blocked
+                    and not worktree_reconciled_attempted
+                    and any(_is_worktree_busy_reason(str(v)) for v in skipped.values())
+                ):
+                    worktree_reconciled_attempted = True
+                    wt_stale_sec, _ = resolve_effective_worktree_busy_reconcile_sec(
+                        ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False))
+                    )
+                    rec_res = _reconcile_tracker_slots(
+                        root,
+                        stale_sec=wt_stale_sec,
+                        reason_tag="worktree_busy",
+                        allow_sidebar_ax=(opts.executor is None),
+                    )
+                    freed = rec_res.get("reconciled_tasks") or []
+                    if freed:
+                        summary["reconciled"].extend(freed)
+                        log(
+                            f"QUEUE worktree_busy auto-reconcile freed={len(freed)} "
+                            f"stale_sec={wt_stale_sec:.0f} ids={[r.get('id') for r in freed]}"
+                        )
+                        gates = evaluate_global_gates(opts)
+                        dispatch_blocked = gates.get("dispatch_blocked_by") or []
+                        ready, skipped = eligible_jobs(
+                            root, opts, gates["open_dirs"], allow_dispatch=not dispatch_blocked
+                        )
+                        summary["skipped"] = skipped
                 if not ready:
+                    wt_busy_skips = {
+                        k: v for k, v in skipped.items() if _is_worktree_busy_reason(str(v))
+                    }
+                    if wt_busy_skips:
+                        log(f"QUEUE drain skipped worktree_busy={json.dumps(wt_busy_skips, ensure_ascii=False)}")
                     if dispatch_blocked:
                         summary["blocked_by"] = dispatch_blocked
                     elif any(str(v).startswith("model_blocked:") for v in skipped.values()):
@@ -12756,6 +13272,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--needs-home", action="store_true", default=True, help="Attach ~ (default: enabled for all tasks; kept for backward compatibility).")
     a.add_argument("--no-home", action="store_true", help="Explicitly disable default ~ mount (blocked if prompt needs ~ or git push/fetch/gh).")
     a.add_argument("--extra-dir", action="append", help="Additional directory to mention/attach.")
+    a.add_argument("--lock-key", default="", help="Optional concurrency lock key decoupled from --dir.")
+    a.add_argument("--allow-concurrent-dir", action="store_true", help="Allow concurrent dispatch on the same --dir unless sharing lock_key/branch.")
     a.add_argument("--depends-on", action="append", help="Job id that must be done first (repeatable).")
     a.add_argument("--dedupe-key", default="")
     a.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
@@ -12863,6 +13381,9 @@ def build_parser() -> argparse.ArgumentParser:
     rv.add_argument("--feedback-file", default="", help="Path to Markdown/text file with rework issues (copied to <state_dir>/review-chains/<chain_id>-R<round>-feedback.md).")
     rv.add_argument("--keep-review-history", type=int, default=None, help="Override max completed chain conversations retained in sidebar.")
     rv.add_argument("--delay-sec", type=float, default=12.0, help="Seconds before archiving current session (default 12.0; next dispatch at +4s).")
+    rv.add_argument("--dir", default="", help="Optional override target directory (defaults to effective round job/chain dir).")
+    rv.add_argument("--extra-dir", action="append", help="Optional override extra directories for next-round job.")
+    rv.add_argument("--lock-key", default="", help="Optional override concurrency lock key for next-round job.")
     rv.add_argument("--priority", type=int, default=None, help="Priority for enqueued review/fix job (default max(20, initial_priority + 10)).")
     rv.add_argument("--allow-dirty", action="store_true", default=False, help="Bypass git status --porcelain clean check (emergency/tests only).")
 
@@ -12985,6 +13506,37 @@ def build_parser() -> argparse.ArgumentParser:
         "--clear-default-review-model",
         action="store_true",
         help="Clear global default_review_model from <state_dir>/queue-config.json.",
+    )
+    cfg_p.add_argument(
+        "--add-shared-monorepo-dir",
+        "--add-concurrent-dir",
+        dest="add_shared_monorepo_dir",
+        action="append",
+        help="Add a shared monorepo directory that allows concurrent dispatch across distinct lock_keys/worktrees.",
+    )
+    cfg_p.add_argument(
+        "--remove-shared-monorepo-dir",
+        "--remove-concurrent-dir",
+        dest="remove_shared_monorepo_dir",
+        action="append",
+        help="Remove a shared monorepo directory from <state_dir>/queue-config.json.",
+    )
+    cfg_p.add_argument(
+        "--clear-shared-monorepo-dirs",
+        action="store_true",
+        help="Clear shared_monorepo_dirs from <state_dir>/queue-config.json.",
+    )
+    cfg_wt_grp = cfg_p.add_mutually_exclusive_group()
+    cfg_wt_grp.add_argument(
+        "--worktree-busy-reconcile-sec",
+        type=float,
+        default=None,
+        help=f"Stale threshold in seconds for automatic zombie-lock reconciliation on worktree_busy (default {int(DEFAULT_WORKTREE_BUSY_RECONCILE_SEC)}).",
+    )
+    cfg_wt_grp.add_argument(
+        "--clear-worktree-busy-reconcile-sec",
+        action="store_true",
+        help="Clear worktree_busy_reconcile_sec override from <state_dir>/queue-config.json.",
     )
     cfg_p.add_argument(
         "--relay",

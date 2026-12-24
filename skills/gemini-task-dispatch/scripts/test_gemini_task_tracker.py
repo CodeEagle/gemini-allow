@@ -574,5 +574,41 @@ class GeminiTaskTrackerTests(unittest.TestCase):
             self.assertEqual(res["reason"], code)
 
 
+class LockKeyAndStaleReconcileTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.env = {
+            "GEMINI_DISPATCH_STATE_DIR": self.tmp.name,
+            "GEMINI_TASK_STATE_DIR": self.tmp.name,
+        }
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_register_persists_lock_key_and_allow_concurrent_dir(self) -> None:
+        from unittest import mock
+        import gemini_task_tracker as tracker
+
+        with mock.patch.dict(os.environ, self.env):
+            entry = tracker.register_task_entry(
+                conversation_id="c_lock_test_1",
+                title="[进行中][TryJoy]并发子工作树",
+                worktree="/Volumes/ORICO/Development/TryJoy.c/TryJoyMono",
+                branch="feat/a",
+                owner="test",
+                lock_key="/Volumes/ORICO/Development/TryJoy.c/TryJoyMono/.codex-worktrees/wt-a",
+                allow_concurrent_dir=True,
+            )
+            self.assertEqual(
+                entry["lock_key"],
+                "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono/.codex-worktrees/wt-a",
+            )
+            self.assertTrue(entry["allow_concurrent_dir"])
+            paths = tracker.get_paths()
+            ledger = tracker.load_ledger(paths["ledger_file"])
+            self.assertEqual(ledger["tasks"][0]["lock_key"], entry["lock_key"])
+            self.assertTrue(ledger["tasks"][0]["allow_concurrent_dir"])
+
+
 if __name__ == "__main__":
     unittest.main()
