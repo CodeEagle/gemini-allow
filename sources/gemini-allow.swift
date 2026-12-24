@@ -5360,19 +5360,16 @@ func nativeRenameConversationAX(
         return ["ok": false, "status": "failed", "code": "menu_not_found", "error": "context menu Rename/重命名 not found"]
     }
 
-    // 对齐 geminidock：同时兼容 AXSheet/AXDialog/AXPopover 弹窗输入框与侧栏行内 AXTextField
+    // 对齐 geminidock：同时兼容 AXApp 独立浮窗（1.159.4+）、AXSheet/AXDialog/AXPopover 与侧栏行内 AXTextField
     var renameContainer: AXUIElement? = nil
     var renameField: AXUIElement? = nil
     let sidebarRoot = findSidebarRootContainerAX(in: activeWin)
-    _ = axWaitUntil(timeoutSec: 2.5, intervalMs: 40) {
-        if let sheet = axFindFirst(activeWin, maxDepth: 8, maxNodes: 400, skipLargeMessageScroll: true, pred: { _, role, _ in
-            role == "AXSheet" || role == "AXDialog" || role == "AXPopover"
-        }), let tf = axFindFirst(sheet, maxDepth: 8, maxNodes: 200, pred: { _, role, ident in
-            (role == "AXTextField" || role == "AXTextArea") && ident != settingsSearchFieldId
-        }) {
-            renameContainer = sheet
-            renameField = tf
-            return true
+    func findRenameTarget() -> (container: AXUIElement, field: AXUIElement)? {
+        if let sheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: true),
+           let tf = axFindFirst(sheet, maxDepth: 8, maxNodes: 200, pred: { _, role, ident in
+               (role == "AXTextField" || role == "AXTextArea") && ident != settingsSearchFieldId
+           }) {
+            return (sheet, tf)
         }
         if let tf = axFindFirst(sidebarRoot, maxDepth: 16, maxNodes: 900, skipLargeMessageScroll: true, pred: { el, role, ident in
             guard role == "AXTextField", ident != settingsSearchFieldId else { return false }
@@ -5380,11 +5377,44 @@ func nativeRenameConversationAX(
             let ph = str(el, "AXPlaceholderValue").lowercased()
             return !desc.contains("search") && !desc.contains("搜索") && !ph.contains("search") && !ph.contains("搜索")
         }) {
-            renameContainer = sidebarRoot
-            renameField = tf
+            return (sidebarRoot, tf)
+        }
+        return nil
+    }
+    _ = axWaitUntil(timeoutSec: 2.5, intervalMs: 40) {
+        if let hit = findRenameTarget() {
+            renameContainer = hit.container
+            renameField = hit.field
             return true
         }
         return false
+    }
+    if renameField == nil {
+        if snapshot == nil {
+            snapshot = captureDesktopSnapshotAX(app: app, window: activeWin)
+        }
+        prepareWindowForModalPopupAX(app: app, axApp: axApp, window: activeWin, activateApp: true)
+        didElevateFocus = true
+        if triggerContextMenuItemAX(
+            app: app,
+            axApp: axApp,
+            window: activeWin,
+            rowBtn: row.el,
+            targetSidebarId: row.id,
+            needles: ["重命名", "Rename"],
+            snapshot: &snapshot,
+            didElevateFocus: &didElevateFocus,
+            expectDialog: true
+        ) {
+            _ = axWaitUntil(timeoutSec: 2.0, intervalMs: 40) {
+                if let hit = findRenameTarget() {
+                    renameContainer = hit.container
+                    renameField = hit.field
+                    return true
+                }
+                return false
+            }
+        }
     }
 
     guard let tf = renameField else {
@@ -5546,29 +5576,44 @@ func nativeDeleteConversationAX(
         }
         return false
     }
+    func clickCenterCGEvent(_ el: AXUIElement) {
+        if let frame = copyFrame(el), frame.width > 2, frame.height > 2 {
+            let pt = CGPoint(x: frame.midX, y: frame.midY)
+            if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
+               let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
+                down.postToPid(app.processIdentifier)
+                usleep(30_000)
+                up.postToPid(app.processIdentifier)
+            }
+        }
+    }
     if let confirmBtn = matchedConfirmBtn ?? activeSheet.flatMap({ findSheetConfirmButton($0, preferredLabels: deletePreferredLabels) }) {
         AXUIElementSetMessagingTimeout(confirmBtn, 1.5)
         _ = AXUIElementPerformAction(confirmBtn, "AXPress" as CFString)
         let closed = axWaitUntil(timeoutSec: 0.45, intervalMs: 30) {
             findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false) == nil
         }
-        if !closed, let stillSheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false) {
-            if let retryBtn = findSheetConfirmButton(stillSheet, preferredLabels: deletePreferredLabels) {
-                AXUIElementSetMessagingTimeout(retryBtn, 1.5)
-                if AXUIElementPerformAction(retryBtn, "AXPress" as CFString) != .success,
-                   let frame = copyFrame(retryBtn), frame.width > 2, frame.height > 2 {
-                    let pt = CGPoint(x: frame.midX, y: frame.midY)
-                    if let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left),
-                       let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left) {
-                        down.postToPid(app.processIdentifier)
-                        usleep(30_000)
-                        up.postToPid(app.processIdentifier)
-                    }
+        if !closed, let stillSheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false),
+           let retryBtn = findSheetConfirmButton(stillSheet, preferredLabels: deletePreferredLabels) {
+            clickCenterCGEvent(retryBtn)
+            let closedAfterCG = axWaitUntil(timeoutSec: 0.4, intervalMs: 30) {
+                findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false) == nil
+            }
+            if !closedAfterCG, let wakeSheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: false) {
+                if snapshot == nil {
+                    snapshot = captureDesktopSnapshotAX(app: app, window: activeWin)
+                }
+                prepareWindowForModalPopupAX(app: app, axApp: axApp, window: activeWin, activateApp: true)
+                didElevateFocus = true
+                if let wakeBtn = findSheetConfirmButton(wakeSheet, preferredLabels: deletePreferredLabels) {
+                    AXUIElementSetMessagingTimeout(wakeBtn, 1.5)
+                    _ = AXUIElementPerformAction(wakeBtn, "AXPress" as CFString)
+                    clickCenterCGEvent(wakeBtn)
                 }
             }
         }
     }
-    let gone = axWaitUntil(timeoutSec: 2.8, intervalMs: 80) {
+    let gone = axWaitUntil(timeoutSec: 4.5, intervalMs: 80) {
         let rowsNow = listSidebarRowsAX(in: activeWin)
         return !rowsNow.contains(where: { $0.id == row.id })
     }

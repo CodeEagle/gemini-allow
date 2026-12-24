@@ -6070,6 +6070,31 @@ class TestGemini1159FolderDialogCompatibility(unittest.TestCase):
         self.assertIn("func sweepSystemTCCFolderDialogAX(", src)
         self.assertIn("--selftest-folder-dialog", src)
 
+    def test_delete_auto_depends_on_pending_rename_for_same_conversation(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            q.ensure_dirs(q.queue_root())
+            rc_r, res_r = q.cmd_rename(
+                q.build_parser().parse_args([
+                    "rename",
+                    "--conversation-id",
+                    "c_race_test_001",
+                    "--title",
+                    "[已完成][Demo]测试防抢跑重命名",
+                ])
+            )
+            self.assertEqual(rc_r, 0, res_r)
+            rc_d, res_d = q.cmd_delete(
+                q.build_parser().parse_args([
+                    "delete",
+                    "--conversation-id",
+                    "c_race_test_001",
+                ])
+            )
+            self.assertEqual(rc_d, 0, res_d)
+            del_job = q.read_json(q.job_file(q.queue_root(), "pending", res_d["id"]))
+            assert del_job is not None
+            self.assertIn(res_r["id"], del_job["depends_on"])
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -3710,6 +3710,15 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                         "id": j["id"],
                         "state": state,
                     }
+        deps = _clean_depends_on(args.depends_on)
+        if conv_id:
+            for existing in list_jobs(root, "pending") + list_jobs(root, "running"):
+                if (
+                    job_kind(existing) == "rename"
+                    and str(existing.get("conversation_id") or "").strip() == conv_id
+                    and str(existing.get("id") or "") not in deps
+                ):
+                    deps.append(str(existing["id"]))
         job_id = f"q_{int(time.time() * 1000)}_{secrets.token_hex(2)}"
         caller_origin = args.owner or ("gemini-desktop" if ".gemini/users/" in str(Path.cwd()) else "")
         job = {
@@ -3732,7 +3741,7 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "summary": (args.summary or "").strip(),
             "dir": "",
             "owner": caller_origin,
-            "depends_on": _clean_depends_on(args.depends_on),
+            "depends_on": deps,
             "dedupe_key": dedupe_key,
             "attempts": 0,
             "max_attempts": int(args.max_attempts),
