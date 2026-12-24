@@ -8446,7 +8446,7 @@ func attachSingleFolderAX(
                         return (true, "ok", nil)
                     }
                 }
-                return (false, "ax_failed", opRes.error ?? "NSOpenPanel folder mount failed for '\(folderCanon)'")
+                return (false, opRes.code, opRes.error ?? "NSOpenPanel folder mount failed for '\(folderCanon)'")
             }
         }
 

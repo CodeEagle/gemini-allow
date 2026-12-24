@@ -6305,6 +6305,139 @@ class TestAutoCleanupAndSidebarReconcile(unittest.TestCase):
             self.assertIn("--no-focus-steal", seen_args_idle[0])
             self.assertIn("--allow-focus-steal", seen_args_idle[1])
 
+    def test_cmd_review_shared_dir_resolves_exact_conv_id_from_job_and_does_not_close_siblings(self) -> None:
+        assert q.tracker is not None
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            shared_repo = Path(tmp) / "TryJoyMono"
+            self._init_git_repo_simple(shared_repo)
+            root = q.queue_root()
+            q.ensure_dirs(root)
+
+            rc_a, add_a = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--title", "[进行中][PocketFun]Wave 32-A 模块拆分",
+                    "--dir", str(shared_repo),
+                    "--prompt", "implement wave 32-A",
+                    "--model", "neon",
+                    "--review-model", "carbon",
+                ])
+            )
+            self.assertEqual(rc_a, 0, add_a)
+            rc_b, add_b = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--title", "[进行中][PocketFun]Wave 32-B 路由守卫",
+                    "--dir", str(shared_repo),
+                    "--prompt", "implement wave 32-B",
+                    "--model", "neon",
+                    "--review-model", "carbon",
+                ])
+            )
+            self.assertEqual(rc_b, 0, add_b)
+
+            # Move both dispatch jobs to done/ with distinct conversation_ids and register both open in tracker
+            for jid, cid, title in (
+                (add_a["id"], "c_wave_a", "[进行中][PocketFun]Wave 32-A 模块拆分"),
+                (add_b["id"], "c_wave_b", "[进行中][PocketFun]Wave 32-B 路由守卫"),
+            ):
+                p_src = q.job_file(root, "pending", jid)
+                job_obj = q.read_json(p_src)
+                assert job_obj is not None
+                job_obj["finished_at"] = time.time()
+                job_obj["result"] = {"conversation_id": cid, "title": title}
+                q.write_json_atomic(q.job_file(root, "done", jid), job_obj)
+                p_src.unlink()
+            q.tracker.save_ledger(
+                q.tracker.get_paths()["ledger_file"],
+                {
+                    "version": 1,
+                    "updated_at": time.time(),
+                    "tasks": [
+                        {"id": "c_wave_a", "conversation_id": "c_wave_a", "title": "[进行中][PocketFun]Wave 32-A 模块拆分", "worktree": str(shared_repo), "status": "进行中", "closed": False, "updated_at": 100.0},
+                        {"id": "c_wave_b", "conversation_id": "c_wave_b", "title": "[进行中][PocketFun]Wave 32-B 路由守卫", "worktree": str(shared_repo), "status": "进行中", "closed": False, "updated_at": 101.0},
+                    ],
+                },
+            )
+
+            rc_sub, res_sub = q.cmd_review(
+                q.build_parser().parse_args([
+                    "review",
+                    "--chain-id", add_a["review_chain_id"],
+                    "--phase", "submit",
+                    "--summary", "done A",
+                    "--allow-dirty",
+                ])
+            )
+            self.assertEqual(rc_sub, 0, res_sub)
+            self.assertEqual(res_sub["closed_tracker_ids"], ["c_wave_a"])
+            ren_job = q.read_json(q.job_file(root, "pending", res_sub["rename_job_id"]))
+            assert ren_job is not None
+            self.assertEqual(ren_job["conversation_id"], "c_wave_a")
+
+            ledger_after = q.tracker.load_ledger(q.tracker.get_paths()["ledger_file"])
+            by_cid = {t["conversation_id"]: t for t in ledger_after["tasks"]}
+            self.assertTrue(by_cid["c_wave_a"]["closed"])
+            self.assertFalse(by_cid["c_wave_b"]["closed"])
+
+    def test_reconcile_sidebar_heals_finished_review_chain_stuck_in_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            exec_jid = "q_exec_wave32_4"
+            q.write_json_atomic(
+                q.job_file(root, "done", exec_jid),
+                {"id": exec_jid, "kind": "dispatch", "result": {"conversation_id": "c_wave32_4"}},
+            )
+            chain_p = q.review_chain_file_path("rc_wave32_4")
+            chain_p.parent.mkdir(parents=True, exist_ok=True)
+            q.write_json_atomic(
+                chain_p,
+                {
+                    "version": 1,
+                    "chain_id": "rc_wave32_4",
+                    "status": "reviewing",
+                    "round": 1,
+                    "max_review_rounds": 3,
+                    "project": "PocketFun",
+                    "base_title": "Wave 32-4 生命周期桥接",
+                    "rounds": [
+                        {
+                            "round": 1,
+                            "exec_job_id": exec_jid,
+                            "review_job_id": "q_rev_wave32_4",
+                            "verdict": "",
+                        }
+                    ],
+                },
+            )
+            fake_rows = [
+                {
+                    "conversation_id": "c_wave32_4",
+                    "raw_label": "[进行中][PocketFun] Wave 32-4 生命周期桥接",
+                    "title": "[进行中][PocketFun] Wave 32-4 生命周期桥接",
+                }
+            ]
+            res = q.reconcile_sidebar_titles(root, dry_run=False, sidebar_rows=fake_rows)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["enqueued_count"], 1, res)
+            ren_jobs = [j for j in q.list_jobs(root, "pending") if q.job_kind(j) == "rename"]
+            self.assertEqual(len(ren_jobs), 1)
+            self.assertEqual(ren_jobs[0]["conversation_id"], "c_wave32_4")
+            self.assertEqual(ren_jobs[0]["title"], "[已完成][PocketFun]Wave 32-4 生命周期桥接 (R1提交送审)")
+
+    @staticmethod
+    def _init_git_repo_simple(repo: Path) -> None:
+        import subprocess
+        repo.mkdir(parents=True, exist_ok=True)
+        env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": os.environ.get("PATH", "")}
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], env=env, check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], env=env, check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], env=env, check=True)
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], env=env, check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], env=env, check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

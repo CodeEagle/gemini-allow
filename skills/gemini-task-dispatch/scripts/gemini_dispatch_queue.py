@@ -3182,6 +3182,34 @@ def _canonical_title_with_status(title: str, status: str) -> str:
     return updated if RENAME_TITLE_RE.match(updated) else ""
 
 
+def _norm_title_for_match(title: str) -> str:
+    return re.sub(r"\]\s+", "]", str(title or "").strip()).strip()
+
+
+def _resolve_conv_id_from_job_id(root: Path, job_id: str) -> str:
+    jid = str(job_id or "").strip()
+    if not jid:
+        return ""
+    for st in ("done", "running", "review", "pending", "failed"):
+        p = job_file(root, st, jid)
+        if not p.exists():
+            continue
+        data = read_json(p)
+        if not isinstance(data, dict):
+            continue
+        res = data.get("result")
+        raw = ""
+        if isinstance(res, dict):
+            raw = str(res.get("conversation_id") or "").strip()
+        if not raw:
+            raw = str(data.get("conversation_id") or "").strip()
+        if raw.startswith("sidebar.conversation."):
+            raw = raw.replace("sidebar.conversation.", "", 1)
+        if raw:
+            return raw
+    return ""
+
+
 def _enqueue_reconcile_rename_locked(
     root: Path,
     conv_id: str,
@@ -3282,6 +3310,48 @@ def reconcile_sidebar_titles(
                     if prev is None or (bool(t.get("closed")) and not bool(prev.get("closed"))) or float(t.get("updated_at") or 0.0) >= float(prev.get("updated_at") or 0.0):
                         tasks_by_cid[key] = t
 
+    chain_closed_map: dict[str, str] = {}
+    cdir = review_chains_dir_path()
+    if cdir.is_dir():
+        for cp in sorted(cdir.glob("*.json")):
+            cdata = read_json(cp)
+            if not isinstance(cdata, dict) or not cdata.get("chain_id"):
+                continue
+            c_proj = str(cdata.get("project") or "通用").strip() or "通用"
+            c_base = str(cdata.get("base_title") or "").strip()
+            if not c_base:
+                continue
+            c_status = str(cdata.get("status") or "").strip()
+            c_cur_round = int(cdata.get("round") or 1)
+            c_max_rounds = int(cdata.get("max_review_rounds") or DEFAULT_MAX_REVIEW_ROUNDS)
+            for rnd in cdata.get("rounds") or []:
+                if not isinstance(rnd, dict):
+                    continue
+                r_num = int(rnd.get("round") or 1)
+                exec_jid = str(rnd.get("exec_job_id") or "").strip()
+                rev_jid = str(rnd.get("review_job_id") or "").strip()
+                verdict = str(rnd.get("verdict") or "").strip().lower()
+                if exec_jid and (
+                    rev_jid
+                    or c_status in ("reviewing", "approved", "blocked_max_rounds")
+                    or c_cur_round > r_num
+                    or bool(rnd.get("submitted_commit"))
+                ):
+                    exec_cid = _resolve_conv_id_from_job_id(root, exec_jid)
+                    arch_exec = f"[已完成][{c_proj}]{c_base} (R{r_num}提交送审)"
+                    if exec_cid and RENAME_TITLE_RE.match(arch_exec):
+                        chain_closed_map[exec_cid] = arch_exec
+                if rev_jid and verdict in ("approved", "rework", "blocked_max_rounds"):
+                    rev_cid = _resolve_conv_id_from_job_id(root, rev_jid)
+                    if verdict == "approved":
+                        arch_rev = f"[已完成][Review][{c_proj}]{c_base} (R{r_num}通过)"
+                    elif verdict == "blocked_max_rounds" or (c_status == "blocked_max_rounds" and r_num >= c_max_rounds):
+                        arch_rev = f"[阻塞][Review][{c_proj}]{c_base} (达到最大打回轮次R{r_num})"
+                    else:
+                        arch_rev = f"[已完成][Review][{c_proj}]{c_base} (R{r_num}打回)"
+                    if rev_cid and RENAME_TITLE_RE.match(arch_rev):
+                        chain_closed_map[rev_cid] = arch_rev
+
     candidates: list[dict[str, Any]] = []
     untracked_stopped: list[dict[str, str]] = []
     untracked_unnamed: list[dict[str, str]] = []
@@ -3296,6 +3366,27 @@ def reconcile_sidebar_titles(
         if not cid or _is_protected_mgmt_label(clean_title) or _is_protected_mgmt_label(raw_lbl):
             continue
         is_ui_active = any(sfx in raw_lbl for sfx in ACTIVE_RAW_SUFFIXES)
+
+        if cid in chain_closed_map:
+            target_arch = chain_closed_map[cid]
+            needs_chain_fix = (not clean_title) or (not RENAME_TITLE_RE.match(clean_title))
+            if not needs_chain_fix:
+                if target_arch.startswith("[阻塞]"):
+                    needs_chain_fix = clean_title.startswith(("[进行中]", "[待开始]"))
+                else:
+                    needs_chain_fix = ACTIVE_TASK_STATUS_RE.match(clean_title) is not None
+            if needs_chain_fix and not is_ui_active:
+                candidates.append(
+                    {
+                        "conversation_id": cid,
+                        "observed_title": clean_title,
+                        "expected_title": target_arch,
+                        "reason": "review_chain_finished",
+                        "close_tracker": True,
+                    }
+                )
+                continue
+
         t = tasks_by_cid.get(cid)
         if t is None:
             if not clean_title or not RENAME_TITLE_RE.match(clean_title):
@@ -4627,6 +4718,7 @@ def _close_open_tracker_for_worktree_or_conv(
     *,
     close_status: str,
     summary: str,
+    match_title: str = "",
 ) -> tuple[list[str], str]:
     closed_tracker_ids: list[str] = []
     resolved_conv = current_conv_id
@@ -4635,19 +4727,40 @@ def _close_open_tracker_for_worktree_or_conv(
     with contextlib.suppress(Exception), _with_tracker_state_dir():
         t_paths = tracker.get_paths()
         ledger = tracker.load_ledger(t_paths["ledger_file"])
+        open_entries = [
+            entry for entry in ledger.get("tasks", [])
+            if isinstance(entry, dict) and not entry.get("closed")
+        ]
         to_close: list[str] = []
-        for entry in ledger.get("tasks", []):
-            if not isinstance(entry, dict) or entry.get("closed"):
-                continue
-            eid = str(entry.get("conversation_id") or entry.get("id") or "").strip()
-            ewt = norm_dir(str(entry.get("worktree") or "").strip()) if entry.get("worktree") else ""
-            match_conv = bool(
-                resolved_conv
-                and (entry.get("id") == resolved_conv or entry.get("conversation_id") == resolved_conv)
-            )
-            match_wt = bool(ewt and directory and ewt == directory)
-            if (match_conv or match_wt) and eid and eid not in to_close:
-                to_close.append(eid)
+        if resolved_conv:
+            for entry in open_entries:
+                eid = str(entry.get("conversation_id") or entry.get("id") or "").strip()
+                if (entry.get("id") == resolved_conv or entry.get("conversation_id") == resolved_conv) and eid and eid not in to_close:
+                    to_close.append(eid)
+        else:
+            norm_want = _norm_title_for_match(match_title)
+            title_matches: list[str] = []
+            if norm_want:
+                for entry in open_entries:
+                    eid = str(entry.get("conversation_id") or entry.get("id") or "").strip()
+                    norm_e = _norm_title_for_match(str(entry.get("title") or ""))
+                    if not eid or not norm_e:
+                        continue
+                    if norm_e == norm_want or (len(norm_want) >= 16 and norm_e.startswith(norm_want)) or (len(norm_e) >= 16 and norm_want.startswith(norm_e)):
+                        if eid not in title_matches:
+                            title_matches.append(eid)
+            if title_matches:
+                to_close = title_matches
+            elif directory:
+                wt_matches: list[str] = []
+                for entry in open_entries:
+                    eid = str(entry.get("conversation_id") or entry.get("id") or "").strip()
+                    ewt = norm_dir(str(entry.get("worktree") or "").strip()) if entry.get("worktree") else ""
+                    if ewt == directory and eid and eid not in wt_matches:
+                        wt_matches.append(eid)
+                # Only infer from directory when there is a single unambiguous open task in that directory
+                if len(wt_matches) == 1:
+                    to_close = wt_matches
         for cid in to_close:
             rc_c, _ = tracker.cmd_close(
                 argparse.Namespace(
@@ -4898,12 +5011,21 @@ def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     is_max_round_block = bool(phase == "rework" and round_num >= max_rounds)
     close_tracker_status = "阻塞" if is_max_round_block else "已完成"
 
+    if not current_conv_id:
+        for rnd in chain.get("rounds") or []:
+            if isinstance(rnd, dict) and int(rnd.get("round") or 0) == round_num:
+                expected_jid = str(rnd.get("exec_job_id") or "") if phase == "submit" else str(rnd.get("review_job_id") or "")
+                if expected_jid:
+                    current_conv_id = _resolve_conv_id_from_job_id(root, expected_jid)
+                break
+
     # Step 2: Pre-emptive atomic tracker close so worktree_busy & open_cap release immediately
     closed_tracker_ids, current_conv_id = _close_open_tracker_for_worktree_or_conv(
         directory,
         current_conv_id,
         close_status=close_tracker_status,
         summary=summary or f"review {chain_id} R{round_num} {phase}",
+        match_title=current_match_title,
     )
 
     now = time.time()
