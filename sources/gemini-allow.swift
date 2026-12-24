@@ -570,11 +570,18 @@ func isSettingsWindowTitle(_ rawTitle: String) -> Bool {
 }
 
 func isRenameTextFieldCandidateAX(role: String, ident: String, desc: String, placeholder: String) -> Bool {
-    guard role == "AXTextField" || role == "AXTextArea" else { return false }
+    guard role == "AXTextField" else { return false }
     if ident == settingsSearchFieldId || ident == composerInputId { return false }
     let dLow = desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let pLow = placeholder.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    for blocked in ["search", "搜索", "ask gemini", "assign a task", "问问", "分配任务"] {
+    let blockedPhrases = [
+        "search", "搜索",
+        "ask gemini", "assign a task", "describe a task",
+        "what's next", "what’s next", "接下来",
+        "问问", "分配任务", "描述任务",
+        "reply", "回复", "follow-up", "follow up"
+    ]
+    for blocked in blockedPhrases {
         if dLow.contains(blocked) || pLow.contains(blocked) { return false }
     }
     return true
@@ -5636,11 +5643,14 @@ func nativeRenameConversationAX(
         return ["ok": false, "status": "failed", "code": "menu_not_found", "error": "context menu Rename/重命名 not found"]
     }
 
-    // 对齐 geminidock：同时兼容 AXApp 独立浮窗（1.159.4+）、AXSheet/AXDialog/AXPopover、FocusedUIElement 与侧栏行内 AXTextField
+    // 对齐 geminidock：仅在真实重命名模态弹窗（AXSheet/AXDialog/AXPopover）或侧边栏 AXOutline 行内 AXTextField 中查找（绝不读取全局 AXFocusedUIElement，杜绝误写对话输入框）
     var renameContainer: AXUIElement? = nil
     var renameField: AXUIElement? = nil
     var renameIsModal = false
     let sidebarRoot = findSidebarRootContainerAX(in: activeWin)
+    let sidebarOutline = axFindFirst(sidebarRoot, maxDepth: 12, maxNodes: 600, skipLargeMessageScroll: true, pred: { _, role, _ in
+        role == "AXOutline"
+    })
     func findRenameTarget() -> (container: AXUIElement, field: AXUIElement, isModal: Bool)? {
         if let sheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: true),
            let tf = axFindFirst(sheet, maxDepth: 12, maxNodes: 400, pred: { el, role, ident in
@@ -5653,31 +5663,16 @@ func nativeRenameConversationAX(
            }) {
             return (sheet, tf, true)
         }
-        if let focusedObj = attr(axApp, "AXFocusedUIElement"), CFGetTypeID(focusedObj) == AXUIElementGetTypeID() {
-            let focusedEl = (focusedObj as! AXUIElement)
-            let (fRole, fId, fErr) = copyRoleAndId(focusedEl)
-            if fErr == .success && isRenameTextFieldCandidateAX(
-                role: fRole,
-                ident: fId,
-                desc: str(focusedEl, "AXDescription"),
-                placeholder: str(focusedEl, "AXPlaceholderValue")
-            ) {
-                if let sheet = findDialogOrSheetFastAX(in: activeWin, axApp: axApp, allowPopover: true) {
-                    return (sheet, focusedEl, true)
-                }
-                return (sidebarRoot, focusedEl, false)
-            }
-        }
-        if let tf = axFindFirst(sidebarRoot, maxDepth: 16, maxNodes: 900, skipLargeMessageScroll: true, pred: { el, role, ident in
-            guard role == "AXTextField" else { return false }
-            return isRenameTextFieldCandidateAX(
-                role: role,
-                ident: ident,
-                desc: str(el, "AXDescription"),
-                placeholder: str(el, "AXPlaceholderValue")
-            )
-        }) {
-            return (sidebarRoot, tf, false)
+        if let outline = sidebarOutline,
+           let tf = axFindFirst(outline, maxDepth: 10, maxNodes: 500, skipLargeMessageScroll: true, pred: { el, role, ident in
+               isRenameTextFieldCandidateAX(
+                   role: role,
+                   ident: ident,
+                   desc: str(el, "AXDescription"),
+                   placeholder: str(el, "AXPlaceholderValue")
+               )
+           }) {
+            return (outline, tf, false)
         }
         return nil
     }
@@ -5729,6 +5724,12 @@ func nativeRenameConversationAX(
             return ["ok": false, "status": "failed", "code": "needs_focus", "error": "rename text field not found in background (no-focus-steal)"]
         }
         return ["ok": false, "status": "failed", "code": "ax_failed", "error": "rename text field (AXSheet/inline) not found"]
+    }
+
+    let tfRole = str(tf, "AXRole")
+    let isComposerHit = (tfRole != "AXTextField") || (findComposerTextAreaAX(in: activeWin).map { CFEqual($0, tf) } ?? false)
+    if isComposerHit {
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "refused_composer_target: rename field resolved to chat composer"]
     }
 
     _ = AXUIElementSetAttributeValue(tf, "AXFocused" as CFString, kCFBooleanTrue)
@@ -11499,6 +11500,16 @@ func runQuotaSelfTest() -> Bool {
             && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: false) == false,
         "H84 默认 --no-focus-steal 策略与 --allow-focus-steal / 环境变量覆盖及 focus elevation 硬门禁判定精确"
     )
+    check(
+        isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Rename this chat", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "What’s next?", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "What's next?", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "接下来做什么？", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Describe a task", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: composerInputId, desc: "Rename this chat", placeholder: ""),
+        "H85 重命名候选框严格拒绝 AXTextArea 与 What’s next 等对话输入框文案，绝不误写入聊天框"
+    )
 
     if failures.isEmpty {
         print("selftest-quota: \(checks) checks PASSED")
@@ -11781,6 +11792,16 @@ func runEventsSelfTest() -> Bool {
             && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: true) == true
             && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: false) == false,
         "H84 默认 --no-focus-steal 策略与 --allow-focus-steal / 环境变量覆盖及 focus elevation 硬门禁判定精确"
+    )
+    check(
+        isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Rename this chat", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "What’s next?", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "What's next?", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "接下来做什么？", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Describe a task", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: composerInputId, desc: "Rename this chat", placeholder: ""),
+        "H85 重命名候选框严格拒绝 AXTextArea 与 What’s next 等对话输入框文案，绝不误写入聊天框"
     )
 
     if failures.isEmpty {
@@ -12345,6 +12366,16 @@ func runHealthAndMountSelfTest() -> Bool {
             && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: false) == false,
         "H84 默认 --no-focus-steal 策略与 --allow-focus-steal / 环境变量覆盖及 focus elevation 硬门禁判定精确"
     )
+    check(
+        isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Rename this chat", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "What’s next?", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "What's next?", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "接下来做什么？", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Describe a task", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: composerInputId, desc: "Rename this chat", placeholder: ""),
+        "H85 重命名候选框严格拒绝 AXTextArea 与 What’s next 等对话输入框文案，绝不误写入聊天框"
+    )
 
     if failures.isEmpty {
         print("selftest-health: \(checks) checks PASSED")
@@ -12698,6 +12729,16 @@ func runModelSelectorSelfTest() -> Bool {
             && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: true) == true
             && shouldAllowFocusElevationAX(noFocusSteal: false, requestedActivate: false) == false,
         "H84 默认 --no-focus-steal 策略与 --allow-focus-steal / 环境变量覆盖及 focus elevation 硬门禁判定精确"
+    )
+    check(
+        isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Rename this chat", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "What’s next?", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "What's next?", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextArea", ident: "", desc: "", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "接下来做什么？", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Describe a task", placeholder: "")
+            && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: composerInputId, desc: "Rename this chat", placeholder: ""),
+        "H85 重命名候选框严格拒绝 AXTextArea 与 What’s next 等对话输入框文案，绝不误写入聊天框"
     )
 
     if failures.isEmpty {
