@@ -8999,6 +8999,20 @@ func classifyModelPopoverNodeAX(
     return ModelPopoverNodeClassificationAX(kind: .listRow, matchedModel: rowModel, isQuotaLimited: quotaLimited)
 }
 
+func classifyMissingModelOutcomeAX(
+    targetModel: GeminiModelKindAX,
+    hasTargetHit: Bool,
+    isQuotaLimited: Bool,
+    observedModels: Set<GeminiModelKindAX>
+) -> String {
+    if isQuotaLimited { return "model_quota_exhausted" }
+    if hasTargetHit { return "ok" }
+    if !observedModels.isEmpty && !observedModels.contains(targetModel) {
+        return "model_not_found"
+    }
+    return "ax_failed"
+}
+
 func findModelSelectorButtonAX(in window: AXUIElement) -> (button: AXUIElement, label: String, activeModel: GeminiModelKindAX?)? {
     guard let btn = axFindFirst(
         window,
@@ -9158,6 +9172,7 @@ func selectModelNativeAX(
         var switchActionHit: ModelPopupRowHitAX? = nil
         var listRowHit: ModelPopupRowHitAX? = nil
         var periodicTileHit: ModelPopupRowHitAX? = nil
+        var observedModels: Set<GeminiModelKindAX> = []
     }
 
     var activeModelTriggerBtn: AXUIElement? = initialBtnInfo.button
@@ -9263,6 +9278,9 @@ func selectModelNativeAX(
                         targetModel: targetModel
                     )
                     if cls.kind != .none {
+                        if let matchedM = cls.matchedModel {
+                            scan.observedModels.insert(matchedM)
+                        }
                         let targetEl: AXUIElement
                         if role == "AXButton" || role == "AXMenuItem" || role == "AXRadioButton" || role == "AXCheckBox" || axSupportsPressAction(el) {
                             targetEl = el
@@ -9288,6 +9306,23 @@ func selectModelNativeAX(
                         if role == "AXButton" || role == "AXMenuItem" || role == "AXRadioButton" {
                             return
                         }
+                    } else if !t.isEmpty || !d.isEmpty || !h.isEmpty || !rv.isEmpty || !sub.texts.isEmpty {
+                        for cand in [GeminiModelKindAX.neon, .carbon, .helium, .hydrogen, .auto] where cand != targetModel {
+                            let otherCls = classifyModelPopoverNodeAX(
+                                role: role,
+                                ident: ident,
+                                title: t,
+                                desc: d,
+                                help: h,
+                                rawValue: rv,
+                                enabled: effEnabled,
+                                childTexts: sub.texts,
+                                targetModel: cand
+                            )
+                            if otherCls.kind != .none && otherCls.kind != .listViewSwitch {
+                                scan.observedModels.insert(cand)
+                            }
+                        }
                     }
                 }
 
@@ -9308,6 +9343,7 @@ func selectModelNativeAX(
             || scan.listRowHit != nil
             || scan.periodicTileHit != nil
             || scan.listViewSwitchEl != nil
+            || !scan.observedModels.isEmpty
         if !hasHit {
             let deepContainers = collectDeepPopupContainersAX(
                 axApp: axApp,
@@ -9371,6 +9407,7 @@ func selectModelNativeAX(
                 || latestScan.listRowHit != nil
                 || latestScan.periodicTileHit != nil
                 || latestScan.listViewSwitchEl != nil
+                || !latestScan.observedModels.isEmpty
             )
         }
 
@@ -9440,9 +9477,9 @@ func selectModelNativeAX(
         var latestAfterListSwitch: ModelPopupScanAX? = nil
         _ = axWaitUntil(timeoutSec: 1.2, intervalMs: 60) {
             let refreshed = scanModelPopupContainers(for: requestedModel).scan
-            if refreshed.listRowHit != nil || refreshed.switchActionHit != nil || refreshed.alreadyActiveHit != nil || refreshed.periodicTileHit != nil {
+            if refreshed.listRowHit != nil || refreshed.switchActionHit != nil || refreshed.alreadyActiveHit != nil || refreshed.periodicTileHit != nil || !refreshed.observedModels.isEmpty {
                 latestAfterListSwitch = refreshed
-                return refreshed.listRowHit != nil || refreshed.switchActionHit != nil || refreshed.alreadyActiveHit != nil
+                return refreshed.listRowHit != nil || refreshed.switchActionHit != nil || refreshed.alreadyActiveHit != nil || !refreshed.observedModels.isEmpty
             }
             return false
         }
@@ -9459,37 +9496,38 @@ func selectModelNativeAX(
         return (true, "ok", requestedModel.rawValue, nil)
     }
 
-    let ignoreQuota = isIgnoreQuotaRuntimeEnabled()
-
-    func attemptSelectTarget(_ targetModel: GeminiModelKindAX, scan: ModelPopupScanAX) -> (ok: Bool, quotaExhausted: Bool, err: String?) {
+    func attemptSelectTarget(_ targetModel: GeminiModelKindAX, scan: ModelPopupScanAX) -> (ok: Bool, code: String, err: String?) {
         if scan.alreadyActiveHit != nil {
-            return (true, false, nil)
+            return (true, "ok", nil)
         }
 
         // 优先使用直接切换行（标准列表行 listRow 或周期表操作按钮 switchAction）
         if let directHit = scan.switchActionHit ?? scan.listRowHit {
-            if directHit.classification.isQuotaLimited && !ignoreQuota {
-                return (false, true, "model \(targetModel.rawValue) usage limit reached")
+            if directHit.classification.isQuotaLimited {
+                return (false, "model_quota_exhausted", "model \(targetModel.rawValue) usage limit reached")
             }
             _ = pressElementOrCenterAX(directHit.pressEl)
             let switched = axWaitUntil(timeoutSec: 2.0, intervalMs: 60) {
                 findModelSelectorButtonAX(in: window)?.activeModel == targetModel
             }
             if switched {
-                return (true, false, nil)
+                return (true, "ok", nil)
             }
             let postScan = scanModelPopupContainers(for: targetModel).scan
             if let postHit = postScan.switchActionHit ?? postScan.listRowHit,
-               postHit.classification.isQuotaLimited && !ignoreQuota {
-                return (false, true, "model \(targetModel.rawValue) usage limit reached")
+               postHit.classification.isQuotaLimited {
+                return (false, "model_quota_exhausted", "model \(targetModel.rawValue) usage limit reached")
             }
-            return (false, false, "toolbar model selector did not switch to '\(targetModel.rawValue)' after pressing '\(directHit.label)'")
+            if !isElementEnabled(directHit.pressEl) {
+                return (false, "model_not_found", "model '\(targetModel.rawValue)' option is disabled/unavailable in model selector")
+            }
+            return (false, "ax_failed", "toolbar model selector did not switch to '\(targetModel.rawValue)' after pressing '\(directHit.label)'")
         }
 
         // 周期表圆牌路径：先点圆牌 '%1$@, atomic number %2$d, Gemini model'，轮询等待切换或详情页出现 'Switch to %@' / 'Try the latest • %@' / 'Use %@'
         if let tileHit = scan.periodicTileHit {
-            if tileHit.classification.isQuotaLimited && !ignoreQuota {
-                return (false, true, "model \(targetModel.rawValue) usage limit reached")
+            if tileHit.classification.isQuotaLimited {
+                return (false, "model_quota_exhausted", "model \(targetModel.rawValue) usage limit reached")
             }
             _ = pressElementOrCenterAX(tileHit.pressEl)
             var switchedNow = false
@@ -9526,59 +9564,58 @@ func selectModelNativeAX(
                 _ = axWaitUntil(timeoutSec: 1.4, intervalMs: 70) { pollTileTransition() }
             }
             if switchedNow {
-                return (true, false, nil)
+                return (true, "ok", nil)
             }
             if let ds = detailScan {
                 if ds.alreadyActiveHit != nil {
-                    return (true, false, nil)
+                    return (true, "ok", nil)
                 }
                 if let actHit = ds.switchActionHit ?? ds.listRowHit {
-                    if actHit.classification.isQuotaLimited && !ignoreQuota {
-                        return (false, true, "model \(targetModel.rawValue) usage limit reached")
+                    if actHit.classification.isQuotaLimited {
+                        return (false, "model_quota_exhausted", "model \(targetModel.rawValue) usage limit reached")
                     }
                     _ = pressElementOrCenterAX(actHit.pressEl)
                     let switched = axWaitUntil(timeoutSec: 2.2, intervalMs: 60) {
                         findModelSelectorButtonAX(in: window)?.activeModel == targetModel
                     }
                     if switched {
-                        return (true, false, nil)
+                        return (true, "ok", nil)
                     }
-                    return (false, false, "toolbar model selector did not switch to '\(targetModel.rawValue)' after clicking '\(actHit.label)' from Periodic Table tile")
+                    return (false, "ax_failed", "toolbar model selector did not switch to '\(targetModel.rawValue)' after clicking '\(actHit.label)' from Periodic Table tile")
                 }
             }
-            return (false, false, "toolbar model selector did not switch to '\(targetModel.rawValue)' from Periodic Table tile (containers=\(containerCount), detail=\(detailScan != nil ? "1" : "0"))")
+            return (false, "ax_failed", "toolbar model selector did not switch to '\(targetModel.rawValue)' from Periodic Table tile (containers=\(containerCount), detail=\(detailScan != nil ? "1" : "0"))")
         }
 
-        return (false, false, "model '\(targetModel.rawValue)' option not found in model selector popover")
+        let outcomeCode = classifyMissingModelOutcomeAX(
+            targetModel: targetModel,
+            hasTargetHit: false,
+            isQuotaLimited: false,
+            observedModels: scan.observedModels
+        )
+        if outcomeCode == "model_not_found" {
+            let avail = scan.observedModels.map(\.rawValue).sorted().joined(separator: ",")
+            return (false, "model_not_found", "model '\(targetModel.rawValue)' not found in model selector (available: \(avail))")
+        }
+        return (false, "ax_failed", "model '\(targetModel.rawValue)' option not found in model selector popover")
     }
 
     let primaryOutcome = attemptSelectTarget(requestedModel, scan: activeScan)
-    if primaryOutcome.quotaExhausted {
+    if primaryOutcome.code == "model_quota_exhausted" {
         cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
-        return (false, "quota_exhausted", requestedModel.rawValue, "model \(requestedModel.rawValue) usage limit reached")
+        return (false, "model_quota_exhausted", requestedModel.rawValue, primaryOutcome.err ?? "model \(requestedModel.rawValue) usage limit reached")
     }
     if primaryOutcome.ok {
         cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
         return (true, "ok", requestedModel.rawValue, nil)
     }
 
-    // 若显式开启了 IGNORE_QUOTA 且目标模型因限额不可点，尝试兜底切换到 Hydrogen
-    if ignoreQuota && requestedModel != .hydrogen {
-        cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
-        if cycleModelViaMenuBarAX(in: window, axApp: axApp, targetModel: .hydrogen).ok {
-            return (true, "ok", GeminiModelKindAX.hydrogen.rawValue, nil)
-        }
-        let hydScan = scanModelPopupContainers(for: .hydrogen).scan
-        let hydOutcome = attemptSelectTarget(.hydrogen, scan: hydScan)
-        if hydOutcome.ok {
-            cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
-            return (true, "ok", GeminiModelKindAX.hydrogen.rawValue, nil)
-        }
-    }
-
     cancelAllMenus(in: [window, axApp], targetPID: app.processIdentifier)
     if let cur = findModelSelectorButtonAX(in: window), cur.activeModel == requestedModel {
         return (true, "ok", requestedModel.rawValue, nil)
+    }
+    if primaryOutcome.code == "model_not_found" {
+        return (false, "model_not_found", requestedModel.rawValue, primaryOutcome.err ?? "model '\(requestedModel.rawValue)' not found in model selector")
     }
     return (false, "ax_failed", findModelSelectorButtonAX(in: window)?.activeModel?.rawValue, primaryOutcome.err ?? "failed to switch model to '\(requestedModel.rawValue)'")
 }
@@ -9859,13 +9896,22 @@ func nativeDispatchTaskAX(
         )
         if !modelRes.ok {
             restoreParentIfNeeded()
-            if modelRes.code == "quota_exhausted" {
+            if modelRes.code == "model_quota_exhausted" || modelRes.code == "quota_exhausted" {
                 return [
                     "ok": false,
                     "status": "quota_exhausted",
-                    "code": "quota_exhausted",
+                    "code": "model_quota_exhausted",
                     "model": targetModel.rawValue,
                     "error": modelRes.error ?? "model \(targetModel.rawValue) usage limit reached",
+                ]
+            }
+            if modelRes.code == "model_not_found" {
+                return [
+                    "ok": false,
+                    "status": "model_unavailable",
+                    "code": "model_not_found",
+                    "model": targetModel.rawValue,
+                    "error": modelRes.error ?? "model '\(targetModel.rawValue)' not found in model selector",
                 ]
             }
             return [
@@ -12869,6 +12915,13 @@ func runModelSelectorSelfTest() -> Bool {
             && quotaGetMore.kind == .switchAction && quotaGetMore.isQuotaLimited
             && quotaZhTw.kind == .switchAction && quotaZhTw.isQuotaLimited,
         "M25 简繁 Periodic Table CTA 与限额/解锁提示识别"
+    )
+    check(
+        classifyMissingModelOutcomeAX(targetModel: .carbon, hasTargetHit: false, isQuotaLimited: true, observedModels: [.carbon, .neon]) == "model_quota_exhausted"
+            && classifyMissingModelOutcomeAX(targetModel: .neon, hasTargetHit: true, isQuotaLimited: false, observedModels: [.neon]) == "ok"
+            && classifyMissingModelOutcomeAX(targetModel: .helium, hasTargetHit: false, isQuotaLimited: false, observedModels: [.neon, .carbon]) == "model_not_found"
+            && classifyMissingModelOutcomeAX(targetModel: .helium, hasTargetHit: false, isQuotaLimited: false, observedModels: []) == "ax_failed",
+        "M26 显式模型限额(model_quota_exhausted)、缺失(model_not_found)与空弹窗(ax_failed)严格区分且不静默降级"
     )
 
     check(

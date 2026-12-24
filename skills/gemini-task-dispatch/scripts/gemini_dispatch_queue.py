@@ -162,6 +162,9 @@ PLACEHOLDER_HINTS = {
 }
 DEFAULT_MAX_OPEN = 7
 QUEUE_CONFIG_FILENAME = "queue-config.json"
+MODEL_BLOCKS_FILENAME = "model-blocks.json"
+DEFAULT_MODEL_QUOTA_COOLDOWN_SEC = 240.0 * 60.0
+DEFAULT_MODEL_NOT_FOUND_COOLDOWN_SEC = 360.0 * 60.0
 DEFAULT_MIN_IDLE_SEC = float(os.environ.get("GEMINI_QUEUE_MIN_IDLE_SEC", "3.0"))
 DEFAULT_MAX_JOBS_PER_RUN = 5
 DEFAULT_MAX_ATTEMPTS = 3
@@ -2873,6 +2876,7 @@ def evaluate_global_gates(opts: Options) -> dict[str, Any]:
     if runtime_max_open is not None:
         details["runtime_max_open"] = runtime_max_open
     details["open_dirs"] = sorted(open_dirs)
+    details["blocked_models"] = load_active_model_blocks()
     if open_count >= eff_max_open:
         cap = f"open_cap({open_count}/{eff_max_open})"
         blocked.append(cap)
@@ -2914,6 +2918,8 @@ def eligible_jobs(
         if job_kind(j) == "dispatch" and j.get("dir")
     }
     busy = running_dirs | open_dirs
+    active_model_blocks = load_active_model_blocks(now=now)
+    ignore_rc = bool(getattr(opts, "ignore_runtime_config", False))
     ready: list[dict[str, Any]] = []
     skipped: dict[str, str] = {}
     pending = sorted(
@@ -2937,6 +2943,12 @@ def eligible_jobs(
         if kind == "dispatch":
             if not allow_dispatch:
                 skipped[jid] = "dispatch_gated"
+                continue
+            eff_m = _effective_job_model(job, ignore_runtime_config=ignore_rc)
+            bkey = eff_m or "__default__"
+            if bkey in active_model_blocks:
+                breason = str(active_model_blocks[bkey].get("reason") or "unavailable")
+                skipped[jid] = f"model_blocked:{bkey}:{breason}"
                 continue
             target_dir = norm_dir(str(job.get("dir") or ""))
             if (opts.executor is None or job.get("wait_for_dir")) and target_dir and not Path(target_dir).is_dir():
@@ -4015,6 +4027,10 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
     if auto_cleanup_info is not None:
         resp["auto_cleanup"] = auto_cleanup_info
+    active_blocks = load_active_model_blocks()
+    add_bkey = eff_model or "__default__"
+    if add_bkey in active_blocks:
+        resp["model_currently_blocked"] = active_blocks[add_bkey]
     if review_chain_id:
         resp["review_chain_id"] = review_chain_id
         resp["review_model"] = eff_review_model
@@ -6175,7 +6191,7 @@ def _ensure_requested_model_cua(
             cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=4.0)
             return False, els, f"{target}_item_not_found"
 
-        if picked_quota and not _is_ignore_quota_enabled():
+        if picked_quota:
             cua_call("press_key", {"target": {"kind": "window", "pid": pid, "window_id": win_id}, "key": "escape", "session": session}, timeout_s=4.0)
             return False, els, f"quota_exhausted:model {target} usage limit reached"
 
@@ -8919,10 +8935,20 @@ def cua_direct_executor(
                 return 0, json.dumps(
                     {
                         "status": "quota_exhausted",
-                        "code": "quota_exhausted",
+                        "code": "model_quota_exhausted",
                         "model": req_cua_model,
                         "reset_hint": hint_m,
                         "detail": hint_m,
+                    },
+                    ensure_ascii=False,
+                )
+            if detail_msw.endswith("_item_not_found") or "not found" in detail_msw.lower():
+                return 1, json.dumps(
+                    {
+                        "status": "model_unavailable",
+                        "code": "model_not_found",
+                        "model": req_cua_model,
+                        "detail": f"model '{req_cua_model}' not found in model selector ({detail_msw})",
                     },
                     ensure_ascii=False,
                 )
@@ -9323,22 +9349,31 @@ def native_ax_dispatch_executor(
             out_payload["model"] = eff_model_out
         return 0, json.dumps(out_payload, ensure_ascii=False)
     nat_err = str(data.get("detail") or data.get("error") or err or "").strip()
-    if status == "quota_exhausted" or data.get("code") == "quota_exhausted":
+    nat_code = str(data.get("code") or "ax_failed")
+    if status == "quota_exhausted" or nat_code in ("quota_exhausted", "model_quota_exhausted"):
         q_payload: dict[str, Any] = {
             "status": "quota_exhausted",
-            "code": "quota_exhausted",
+            "code": nat_code if nat_code in ("quota_exhausted", "model_quota_exhausted") else "quota_exhausted",
             "reset_hint": nat_err or "quota exhausted",
             "detail": nat_err or "quota exhausted",
         }
         if eff_model_out:
             q_payload["model"] = eff_model_out
         return 1, json.dumps(q_payload, ensure_ascii=False)
-    if status == "deferred_user_draft" or data.get("code") == "deferred_user_draft":
+    if status == "model_unavailable" or nat_code == "model_not_found":
+        mu_payload: dict[str, Any] = {
+            "status": "model_unavailable",
+            "code": "model_not_found",
+            "detail": nat_err or f"model '{eff_model_out or 'requested'}' not found in model selector",
+        }
+        if eff_model_out:
+            mu_payload["model"] = eff_model_out
+        return 1, json.dumps(mu_payload, ensure_ascii=False)
+    if status == "deferred_user_draft" or nat_code == "deferred_user_draft":
         return 1, json.dumps(
             {"status": "deferred_user_draft", "code": "deferred_user_draft", "detail": nat_err or "unsent user draft"},
             ensure_ascii=False,
         )
-    nat_code = str(data.get("code") or "ax_failed")
     nat_phase = str(data.get("phase") or "").strip()
     fail_payload: dict[str, Any] = {
         "status": "failed",
@@ -9639,7 +9674,7 @@ def parse_executor_output(stdout: str) -> Optional[dict[str, Any]]:
     top = _first_json_object(text)
     if top is None:
         return None
-    valid = ("dispatched", "renamed", "deleted", "yielded", "quota_exhausted", "deferred_user_draft", "deferred_needs_focus", "failed")
+    valid = ("dispatched", "renamed", "deleted", "yielded", "quota_exhausted", "model_unavailable", "deferred_user_draft", "deferred_needs_focus", "failed")
     if "status" in top and top.get("status") in valid:
         return top
     structured = top.get("structured_output")
@@ -9733,6 +9768,134 @@ def register_in_tracker(job: dict[str, Any], conversation_id: str, title: str) -
         )
 
 
+def model_blocks_path() -> Path:
+    return state_dir_path() / MODEL_BLOCKS_FILENAME
+
+
+def _effective_job_model(job: dict[str, Any], *, ignore_runtime_config: bool = False) -> str:
+    eff_m, _ = resolve_effective_task_model(
+        str(job.get("model") or ""),
+        ignore_runtime_config=ignore_runtime_config,
+    )
+    return eff_m
+
+
+def _normalize_block_model_key(raw_model: str) -> str:
+    s = str(raw_model or "").strip()
+    if not s or s == "__default__":
+        return "__default__"
+    try:
+        norm_m = normalize_gemini_model(s)
+    except ValueError:
+        return s.lower()
+    return norm_m or "__default__"
+
+
+def load_active_model_blocks(*, now: Optional[float] = None) -> dict[str, dict[str, Any]]:
+    """Return active per-model blocks keyed by model name ('carbon', 'neon', ..., or '__default__')."""
+    cur_now = time.time() if now is None else float(now)
+    raw = read_json(model_blocks_path())
+    models = raw.get("models") if isinstance(raw, dict) else None
+    if not isinstance(models, dict):
+        return {}
+    qdata = read_json(state_dir_path() / "gemini-quota-state.json") or {}
+    cleared_at = 0.0
+    if not bool(qdata.get("exhausted")):
+        with contextlib.suppress(TypeError, ValueError):
+            cleared_at = float(qdata.get("cleared_at") or 0.0)
+    active: dict[str, dict[str, Any]] = {}
+    for k, entry in models.items():
+        if not isinstance(entry, dict):
+            continue
+        reason = str(entry.get("reason") or "").strip()
+        if not reason:
+            continue
+        with contextlib.suppress(TypeError, ValueError):
+            blocked_at = float(entry.get("blocked_at") or 0.0)
+            if reason == "quota_exhausted" and cleared_at > blocked_at:
+                continue
+        cd_until = 0.0
+        with contextlib.suppress(TypeError, ValueError):
+            cd_until = float(entry.get("cooldown_until") or 0.0)
+        if cd_until > 0 and cd_until <= cur_now:
+            continue
+        active[str(k)] = dict(entry)
+    return active
+
+
+def mark_model_blocked(
+    model: str,
+    *,
+    reason: str,
+    detail: str = "",
+    job_id: str = "",
+    cooldown_sec: Optional[float] = None,
+) -> dict[str, Any]:
+    key = _normalize_block_model_key(model)
+    now_ts = time.time()
+    eff_cd = float(
+        cooldown_sec
+        if cooldown_sec is not None
+        else (DEFAULT_MODEL_NOT_FOUND_COOLDOWN_SEC if reason == "model_not_found" else DEFAULT_MODEL_QUOTA_COOLDOWN_SEC)
+    )
+    entry: dict[str, Any] = {
+        "model": key,
+        "reason": reason,
+        "detail": str(detail or "")[:240],
+        "blocked_at": now_ts,
+        "cooldown_until": (now_ts + eff_cd) if eff_cd > 0 else 0.0,
+        "source_job_id": str(job_id or ""),
+    }
+    mb_path = model_blocks_path()
+    root = queue_root()
+    with queue_lock(root):
+        raw = read_json(mb_path)
+        data = dict(raw) if isinstance(raw, dict) else {}
+        models = dict(data.get("models") or {}) if isinstance(data.get("models"), dict) else {}
+        models[key] = entry
+        data["models"] = models
+        data["updated_at"] = now_ts
+        mb_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json_atomic(mb_path, data)
+    log(f"QUEUE model-block model={key} reason={reason} cooldown={int(eff_cd)}s job={job_id} detail={str(detail or '')[:160]!r}")
+    return entry
+
+
+def clear_model_blocks(
+    model: str = "",
+    *,
+    reasons: Optional[set[str]] = None,
+    reason: str = "manual",
+) -> list[str]:
+    mb_path = model_blocks_path()
+    target_key = _normalize_block_model_key(model) if str(model or "").strip() else ""
+    cleared: list[str] = []
+    if mb_path.exists():
+        root = queue_root()
+        with queue_lock(root):
+            raw = read_json(mb_path)
+            models = dict(raw.get("models") or {}) if isinstance(raw, dict) and isinstance(raw.get("models"), dict) else {}
+            for k in list(models.keys()):
+                if target_key and k != target_key:
+                    continue
+                entry = models.get(k)
+                entry_reason = str(entry.get("reason") or "") if isinstance(entry, dict) else ""
+                if reasons is not None and entry_reason not in reasons:
+                    continue
+                models.pop(k, None)
+                cleared.append(str(k))
+            if cleared:
+                if models:
+                    write_json_atomic(mb_path, {"models": models, "updated_at": time.time()})
+                else:
+                    with contextlib.suppress(OSError):
+                        mb_path.unlink()
+    if cleared:
+        wake_pending_dir(queue_root())
+        log(f"QUEUE model-unblock cleared={sorted(cleared)} reason={reason}")
+    return sorted(cleared)
+
+
 def mark_quota(reason: str, reset_hint: str) -> None:
     marked = False
     if tracker is not None:
@@ -9757,7 +9920,7 @@ def mark_quota(reason: str, reset_hint: str) -> None:
     log(f"QUEUE quota-mark reason={reason} reset_hint={reset_hint!r}")
 
 
-def clear_quota(reason: str = "manual resume-limit") -> None:
+def clear_quota(reason: str = "manual resume-limit") -> list[str]:
     if tracker is not None:
         with contextlib.suppress(Exception), _with_tracker_state_dir():
             if hasattr(tracker, "clear_quota_state"):
@@ -9768,12 +9931,39 @@ def clear_quota(reason: str = "manual resume-limit") -> None:
             qfile,
             {"exhausted": False, "source": "dispatch_queue", "reason": reason, "cleared_at": time.time(), "cooldown_until": 0.0},
         )
+    cleared_models = clear_model_blocks(reasons={"quota_exhausted"}, reason=reason)
     log(f"QUEUE quota-clear reason={reason}")
+    return cleared_models
 
 
-def cmd_resume_limit(_: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    clear_quota("cli resume-limit")
-    return 0, {"ok": True, "action": "resume-limit", "quota": probe_quota_available()}
+def cmd_resume_limit(args: Optional[argparse.Namespace] = None) -> tuple[int, dict[str, Any]]:
+    cleared_models = clear_quota("cli resume-limit")
+    if getattr(args, "all_models", False):
+        cleared_models = sorted(set(cleared_models) | set(clear_model_blocks(reason="cli resume-limit --all-models")))
+    return 0, {
+        "ok": True,
+        "action": "resume-limit",
+        "quota": probe_quota_available(),
+        "cleared_model_blocks": cleared_models,
+        "blocked_models": load_active_model_blocks(),
+    }
+
+
+def cmd_unblock_model(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    raw_model = "" if bool(getattr(args, "all", False)) else str(getattr(args, "model", "") or "").strip()
+    if raw_model and raw_model != "__default__":
+        try:
+            raw_model = normalize_gemini_model(raw_model)
+        except ValueError as exc:
+            return 2, {"ok": False, "action": "unblock-model", "error": str(exc)}
+    cleared = clear_model_blocks(model=raw_model, reason="cli unblock-model")
+    return 0, {
+        "ok": True,
+        "action": "unblock-model",
+        "target": raw_model or "all",
+        "cleared": cleared,
+        "blocked_models": load_active_model_blocks(),
+    }
 
 
 _LEADING_STATUS_RE = re.compile(r"^\[(?:待开始|进行中|已完成|已完结|阻塞|已废弃)\]")
@@ -11958,13 +12148,13 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
                 ran_native = True
             elif (
                 rc != 0
-                and nat_res.get("status") != "quota_exhausted"
+                and nat_res.get("status") not in ("quota_exhausted", "model_unavailable")
                 and should_fallback_native_ax_to_cua(opts.backend, str(nat_res.get("code") or ""))
             ):
                 log(f"QUEUE dispatch-fallback {jid} native-ax -> cua ({_format_native_ax_fallback_diag(nat_res, out)})")
             else:
                 ran_native = True
-                if nat_res.get("status") not in ("dispatched", "quota_exhausted"):
+                if nat_res.get("status") not in ("dispatched", "quota_exhausted", "model_unavailable"):
                     pre_err = extract_executor_error(out)
                     pre_detail = str(nat_res.get("detail") or (f"rc={rc}: {pre_err}" if pre_err else f"rc={rc}"))[:300]
                     if not QUOTA_BANNER_RE.search(pre_detail):
@@ -11997,7 +12187,7 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
                         _trace_step("executor_exception", error=str(exc))
                     # Capture UI screenshot BEFORE workspace finally closes/restores window if dispatch failed
                     pre_res = parse_executor_output(out)
-                    if (pre_res or {}).get("status") not in ("dispatched", "quota_exhausted"):
+                    if (pre_res or {}).get("status") not in ("dispatched", "quota_exhausted", "model_unavailable"):
                         pre_err = extract_executor_error(out)
                         pre_detail = str((pre_res or {}).get("detail") or (f"rc={rc}: {pre_err}" if pre_err else f"rc={rc}"))[:1200]
                         if not QUOTA_BANNER_RE.search(pre_detail):
@@ -12122,25 +12312,67 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
             log(f"QUEUE verify-rename-add {verify_id} for={jid} conv={conv} not_before=+{int(verify_delay)}s")
         return {"id": jid, "outcome": "dispatched", "conversation_id": conv}
 
-    if status == "quota_exhausted" and phase not in POST_SEND_PHASES:
-        hint = str((result or {}).get("reset_hint") or "")
+    res_code = str((result or {}).get("code") or "").strip()
+    raw_res_model = str((result or {}).get("model") or "").strip()
+    res_model = ""
+    if raw_res_model:
+        try:
+            res_model = normalize_gemini_model(raw_res_model)
+        except ValueError:
+            res_model = raw_res_model.lower()
+    job_eff_model = _effective_job_model(job, ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False)))
+    err_msg = extract_executor_error(out)
+    detail = str((result or {}).get("detail") or (f"rc={rc}: {err_msg}" if err_msg else f"rc={rc}, unparseable output"))[:300]
+    detail_low = detail.lower()
+
+    if phase not in POST_SEND_PHASES and (
+        status == "model_unavailable"
+        or res_code == "model_not_found"
+        or "not found in model selector" in detail_low
+        or detail_low.endswith("_item_not_found")
+    ):
+        blocked_m = res_model or job_eff_model or "__default__"
+        mark_model_blocked(blocked_m, reason="model_not_found", detail=detail, job_id=jid)
+        add_history(job, "model_blocked", f"model_not_found:{blocked_m}: {detail}")
+        move_job(root, job, "running", "pending")
+        cleanup_sidecars(root, jid)
+        return {"id": jid, "outcome": "model_blocked", "model": blocked_m, "reason": "model_not_found", "detail": detail}
+
+    is_quota_signal = (
+        status == "quota_exhausted"
+        or res_code == "model_quota_exhausted"
+        or bool(QUOTA_BANNER_RE.search(detail))
+        or bool(QUOTA_BANNER_RE.search(out or ""))
+    )
+    if phase not in POST_SEND_PHASES and is_quota_signal:
+        hint = str((result or {}).get("reset_hint") or detail or "")
+        combined_low = f"{hint} {detail} {out or ''}".lower()
+        is_global_banner = any(
+            tok in combined_low
+            for tok in ("folders button disabled", "gemini task quota limit banner", "task quota")
+        )
+        is_per_model = (not is_global_banner) and (
+            res_code == "model_quota_exhausted"
+            or bool(res_model)
+            or (bool(job_eff_model) and f"model {job_eff_model}" in combined_low)
+        )
+        if is_per_model:
+            blocked_m = res_model or job_eff_model
+            mark_model_blocked(blocked_m, reason="quota_exhausted", detail=hint, job_id=jid)
+            add_history(job, "model_blocked", f"quota_exhausted:{blocked_m}: {hint}")
+            move_job(root, job, "running", "pending")
+            cleanup_sidecars(root, jid)
+            return {"id": jid, "outcome": "model_blocked", "model": blocked_m, "reason": "quota_exhausted", "reset_hint": hint}
         with contextlib.suppress(Exception):
             mark_quota("dispatch_queue: Gemini Task quota exhausted", hint)
+        if resolve_effective_ignore_quota(ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False)))[0]:
+            mark_model_blocked(job_eff_model or "__default__", reason="quota_exhausted", detail=hint, job_id=jid)
         add_history(job, "quota_exhausted", hint)
         move_job(root, job, "running", "pending")
         cleanup_sidecars(root, jid)
         return {"id": jid, "outcome": "quota", "reset_hint": hint}
 
     # failed / unknown output / timeout
-    err_msg = extract_executor_error(out)
-    detail = str((result or {}).get("detail") or (f"rc={rc}: {err_msg}" if err_msg else f"rc={rc}, unparseable output"))[:300]
-    if phase not in POST_SEND_PHASES and (QUOTA_BANNER_RE.search(detail) or QUOTA_BANNER_RE.search(out or "")):
-        with contextlib.suppress(Exception):
-            mark_quota("dispatch_queue: quota limit detected in executor output", detail)
-        add_history(job, "quota_exhausted", detail)
-        move_job(root, job, "running", "pending")
-        cleanup_sidecars(root, jid)
-        return {"id": jid, "outcome": "quota", "reset_hint": detail}
     if phase in POST_SEND_PHASES:
         job["failure"] = f"executor failed after send (phase={phase}): {detail}"
         add_history(job, "needs_review", job["failure"])
@@ -12203,6 +12435,8 @@ def drain(opts: Options) -> dict[str, Any]:
                 if not ready:
                     if dispatch_blocked:
                         summary["blocked_by"] = dispatch_blocked
+                    elif any(str(v).startswith("model_blocked:") for v in skipped.values()):
+                        summary["blocked_by"] = sorted({str(v) for v in skipped.values() if str(v).startswith("model_blocked:")})
                     break
                 if opts.min_idle > 0 and probe_idle_seconds() < opts.min_idle:
                     ready = [j for j in ready if j.get("urgent") or job_kind(j) in ("rename", "delete")]
@@ -12735,7 +12969,11 @@ def build_parser() -> argparse.ArgumentParser:
     il.add_argument("--model", default=DEFAULT_AGY_MODEL)
     il.add_argument("--backend", default=DEFAULT_BACKEND, choices=["auto", "native-ax", "cua", "agy"])
     sub.add_parser("uninstall-launchd", help="Remove the LaunchAgent.")
-    sub.add_parser("resume-limit", help="Manually clear quota limit pause state and allow queue drain to resume.")
+    rl_p = sub.add_parser("resume-limit", help="Manually clear quota limit pause state and allow queue drain to resume.")
+    rl_p.add_argument("--all-models", action="store_true", help="Also clear model_not_found blocks in addition to quota_exhausted.")
+    um_p = sub.add_parser("unblock-model", help="Clear per-model quota/unavailable blocks and wake pending/.")
+    um_p.add_argument("model", nargs="?", default="", help="Model name to unblock (neon, carbon, helium, hydrogen, auto, __default__; omit or --all for all).")
+    um_p.add_argument("--all", action="store_true", help="Clear all blocked models.")
     rm = sub.add_parser("resolve-mount", help="Check whether --dir is covered by Gemini.app authorized folders.")
     rm.add_argument("--dir", required=True, help="Directory path to check.")
     rsb = sub.add_parser("reconcile-sidebar", help="Reconcile unnamed/drifted or stale-closed [进行中] sidebar rows with tracker.")
@@ -12798,6 +13036,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[int, dict[str, Any]]]] 
     "install-launchd": cmd_install_launchd,
     "uninstall-launchd": cmd_uninstall_launchd,
     "resume-limit": cmd_resume_limit,
+    "unblock-model": cmd_unblock_model,
     "resolve-mount": cmd_resolve_mount,
     "reconcile-sidebar": cmd_reconcile_sidebar,
 }

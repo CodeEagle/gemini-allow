@@ -324,6 +324,145 @@ class QueueTests(unittest.TestCase):
             self.assertNotIn("--allow-focus-steal", calls[0])
             self.assertFalse(q.should_fallback_native_ax_to_cua("auto", "ax_failed"))
 
+    def test_model_quota_blocks_same_model_but_allows_other_models_even_with_ignore_quota(self) -> None:
+        parser = q.build_parser()
+        q.cmd_config(parser.parse_args(["config", "--ignore-quota", "on"]))
+        w1 = self.base / "wt_c1"
+        w2 = self.base / "wt_c2"
+        w3 = self.base / "wt_n1"
+        for wp in (w1, w2, w3):
+            wp.mkdir(parents=True, exist_ok=True)
+        _, r_c1 = q.cmd_add(add_args(title="[进行中][Demo]Carbon1", dir=str(w1), prompt="c1", model="carbon"))
+        _, r_c2 = q.cmd_add(add_args(title="[进行中][Demo]Carbon2", dir=str(w2), prompt="c2", model="carbon"))
+        _, r_n1 = q.cmd_add(add_args(title="[进行中][Demo]Neon1", dir=str(w3), prompt="n1", model="neon"))
+
+        calls: list[str] = []
+
+        def fake_allow(args: list[str], timeout_s: float = 25.0):
+            model_arg = args[args.index("--model") + 1] if "--model" in args else ""
+            calls.append(model_arg)
+            if model_arg == "carbon":
+                return 1, {
+                    "ok": False,
+                    "status": "quota_exhausted",
+                    "code": "model_quota_exhausted",
+                    "model": "carbon",
+                    "error": "model carbon usage limit reached",
+                }, "model carbon usage limit reached"
+            return 0, {
+                "ok": True,
+                "status": "dispatched",
+                "conversation_id": "c_neon_ok",
+                "title": "[进行中][Demo]Neon1",
+                "model": "neon",
+                "renamed": True,
+            }, ""
+
+        with (
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow),
+        ):
+            summary = q.drain(q.Options(max_jobs=10, use_guard=False, use_agent_display=False, backend="native-ax"))
+
+        self.assertEqual(calls, ["carbon", "neon"])
+        self.assertEqual(summary["skipped"].get(r_c2["id"]), "model_blocked:carbon:quota_exhausted")
+        self.assertTrue(q.job_file(self.root, "pending", r_c1["id"]).exists())
+        self.assertTrue(q.job_file(self.root, "pending", r_c2["id"]).exists())
+        self.assertTrue(q.job_file(self.root, "done", r_n1["id"]).exists())
+        c1_job = q.read_json(q.job_file(self.root, "pending", r_c1["id"]))
+        assert c1_job is not None
+        self.assertEqual(c1_job["attempts"], 0)
+        self.assertEqual(list(q.load_active_model_blocks().keys()), ["carbon"])
+
+        rc_rl, res_rl = q.cmd_resume_limit(parser.parse_args(["resume-limit"]))
+        self.assertEqual(rc_rl, 0)
+        self.assertIn("carbon", res_rl["cleared_model_blocks"])
+        self.assertEqual(q.load_active_model_blocks(), {})
+
+    def test_model_not_found_stops_job_and_all_same_model_jobs_without_retries(self) -> None:
+        parser = q.build_parser()
+        w1 = self.base / "wt_h1"
+        w2 = self.base / "wt_h2"
+        w3 = self.base / "wt_n2"
+        for wp in (w1, w2, w3):
+            wp.mkdir(parents=True, exist_ok=True)
+        _, r_h1 = q.cmd_add(add_args(title="[进行中][Demo]Helium1", dir=str(w1), prompt="h1", model="helium"))
+        _, r_h2 = q.cmd_add(add_args(title="[进行中][Demo]Helium2", dir=str(w2), prompt="h2", model="helium"))
+        _, r_n2 = q.cmd_add(add_args(title="[进行中][Demo]Neon2", dir=str(w3), prompt="n2", model="neon"))
+
+        calls: list[str] = []
+
+        def fake_allow(args: list[str], timeout_s: float = 25.0):
+            model_arg = args[args.index("--model") + 1] if "--model" in args else ""
+            calls.append(model_arg)
+            if model_arg == "helium":
+                return 1, {
+                    "ok": False,
+                    "status": "model_unavailable",
+                    "code": "model_not_found",
+                    "model": "helium",
+                    "error": "model 'helium' not found in model selector (available: carbon,neon)",
+                }, "model 'helium' not found"
+            return 0, {
+                "ok": True,
+                "status": "dispatched",
+                "conversation_id": "c_neon_ok2",
+                "title": "[进行中][Demo]Neon2",
+                "model": "neon",
+                "renamed": True,
+            }, ""
+
+        with (
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow),
+        ):
+            s1 = q.drain(q.Options(max_jobs=10, use_guard=False, use_agent_display=False, backend="native-ax"))
+            s2 = q.drain(q.Options(max_jobs=10, use_guard=False, use_agent_display=False, backend="native-ax"))
+
+        self.assertEqual(calls, ["helium", "neon"])
+        self.assertEqual(s1["skipped"].get(r_h2["id"]), "model_blocked:helium:model_not_found")
+        self.assertEqual(s2["blocked_by"], ["model_blocked:helium:model_not_found"])
+        self.assertTrue(q.job_file(self.root, "pending", r_h1["id"]).exists())
+        self.assertTrue(q.job_file(self.root, "pending", r_h2["id"]).exists())
+        self.assertFalse(q.job_file(self.root, "failed", r_h1["id"]).exists())
+        self.assertTrue(q.job_file(self.root, "done", r_n2["id"]).exists())
+        h1_job = q.read_json(q.job_file(self.root, "pending", r_h1["id"]))
+        assert h1_job is not None
+        self.assertEqual(h1_job["attempts"], 0)
+
+        rc_ub, res_ub = q.cmd_unblock_model(parser.parse_args(["unblock-model", "helium"]))
+        self.assertEqual(rc_ub, 0)
+        self.assertEqual(res_ub["cleared"], ["helium"])
+        self.assertEqual(q.load_active_model_blocks(), {})
+
+    def test_global_quota_with_ignore_quota_blocks_hard_banner_loop(self) -> None:
+        parser = q.build_parser()
+        q.cmd_config(parser.parse_args(["config", "--ignore-quota", "on"]))
+        _, r_def = q.cmd_add(add_args(title="[进行中][Demo]GlobalBanner", dir=str(self.workdir), prompt="g1"))
+        def_job = q.read_json(q.job_file(self.root, "pending", r_def["id"]))
+        assert def_job is not None
+
+        def fake_banner(args: list[str], timeout_s: float = 25.0):
+            return 1, {
+                "ok": False,
+                "status": "quota_exhausted",
+                "code": "quota_exhausted",
+                "error": "Folders button disabled in Task mode",
+            }, "Folders button disabled in Task mode"
+
+        with (
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_banner),
+            mock.patch.object(q, "mark_quota") as m_quota,
+        ):
+            out = q.run_job(self.root, def_job, q.Options(use_guard=False, use_agent_display=False, backend="native-ax"))
+
+        self.assertEqual(out["outcome"], "quota")
+        m_quota.assert_called_once()
+        blocks = q.load_active_model_blocks()
+        self.assertIn("__default__", blocks)
+        self.assertEqual(blocks["__default__"]["reason"], "quota_exhausted")
+
     def test_idle_gate_and_urgent_bypass(self):
         self.add()
         with mock.patch.object(q, "probe_idle_seconds", return_value=1.0):
@@ -5846,7 +5985,7 @@ class ModelAndReviewChainTests(unittest.TestCase):
             return 1, {
                 "ok": False,
                 "status": "quota_exhausted",
-                "code": "quota_exhausted",
+                "code": "model_quota_exhausted",
                 "model": "carbon",
                 "error": "model carbon usage limit reached",
             }, "model carbon usage limit reached"
@@ -5856,11 +5995,16 @@ class ModelAndReviewChainTests(unittest.TestCase):
              mock.patch.object(q, "mark_quota") as mk_quota:
             out_q = q.run_job(self.root, job_carbon, q.Options(use_guard=False, use_agent_display=False, backend="native-ax"))
 
-        self.assertEqual(out_q["outcome"], "quota")
+        self.assertEqual(out_q["outcome"], "model_blocked")
+        self.assertEqual(out_q["model"], "carbon")
+        self.assertEqual(out_q["reason"], "quota_exhausted")
         self.assertEqual(seen_allow_args[-1][seen_allow_args[-1].index("--model") + 1], "carbon")
-        mk_quota.assert_called_once()
-        # Job stays safely in pending/ (never lost on quota exhaustion)
-        self.assertTrue(q.job_file(self.root, "pending", res_c["id"]).exists())
+        mk_quota.assert_not_called()
+        self.assertIn("carbon", q.load_active_model_blocks())
+        # Job stays safely in pending/ (never lost or retried on per-model quota exhaustion)
+        pending_c = q.read_json(q.job_file(self.root, "pending", res_c["id"]))
+        assert pending_c is not None
+        self.assertEqual(pending_c["attempts"], 0)
 
     def test_cua_requested_model_selection_and_quota_exhausted(self) -> None:
         # 1) Zero-click fast path when toolbar button already shows 'Neon, Choose model'
