@@ -201,6 +201,7 @@ AUTO_CLEANUP_PROJECT_COOLDOWN_SEC = 180.0
 SIDEBAR_RECONCILE_INTERVAL_SEC = 600.0
 FOCUS_ELEVATION_MIN_IDLE_SEC = float(os.environ.get("GEMINI_QUEUE_FOCUS_IDLE_SEC", "15.0"))
 UMBRELLA_GUARD_MAX_HOLD_SEC = float(os.environ.get("GEMINI_QUEUE_GUARD_YIELD_SEC", "15.0"))
+UMBRELLA_GUARD_YIELD_COOLDOWN_SEC = float(os.environ.get("GEMINI_QUEUE_GUARD_YIELD_COOLDOWN_SEC", "8.0"))
 # Global scheduling priority: P1 dispatch (0) > P2 rename (1) > P3 delete (2, lowest)
 JOB_KIND_PRIORITY_TIER: dict[str, int] = {"dispatch": 0, "rename": 1, "delete": 2}
 RECONNECT_PREEMPT_RE = re.compile(
@@ -9268,6 +9269,7 @@ def _run_gemini_allow_with_focus_policy(
     timeout_s: float,
 ) -> tuple[int, dict[str, Any], str, bool]:
     """Run gemini-allow with --no-focus-steal first; retry with --allow-focus-steal only when urgent or user is idle."""
+    idle_before = probe_idle_seconds()
     rc, data, err = _run_gemini_allow_json(list(base_args) + ["--no-focus-steal"], timeout_s=timeout_s)
     code = str(data.get("code") or "")
     if code == "needs_focus":
@@ -9283,9 +9285,10 @@ def _run_gemini_allow_with_focus_policy(
                 err,
                 True,
             )
-        idle_s = probe_idle_seconds()
-        if bool(job.get("urgent")) or idle_s >= FOCUS_ELEVATION_MIN_IDLE_SEC:
-            log(f"QUEUE focus-elevate {job.get('id', '?')} idle={idle_s:.1f}s urgent={bool(job.get('urgent'))}")
+        idle_after = probe_idle_seconds()
+        eff_idle = max(idle_before, idle_after)
+        if bool(job.get("urgent")) or eff_idle >= FOCUS_ELEVATION_MIN_IDLE_SEC:
+            log(f"QUEUE focus-elevate {job.get('id', '?')} idle={eff_idle:.1f}s urgent={bool(job.get('urgent'))}")
             rc, data, err = _run_gemini_allow_json(list(base_args) + ["--allow-focus-steal"], timeout_s=timeout_s)
         else:
             return (
@@ -9294,7 +9297,7 @@ def _run_gemini_allow_with_focus_policy(
                     "ok": False,
                     "status": "deferred_needs_focus",
                     "code": "needs_focus",
-                    "detail": f"deferred to avoid stealing focus (idle={idle_s:.1f}s < {FOCUS_ELEVATION_MIN_IDLE_SEC:.0f}s)",
+                    "detail": f"deferred to avoid stealing focus (idle={eff_idle:.1f}s < {FOCUS_ELEVATION_MIN_IDLE_SEC:.0f}s)",
                 },
                 err,
                 True,
@@ -9786,6 +9789,10 @@ def register_in_tracker(job: dict[str, Any], conversation_id: str, title: str) -
 
 def model_blocks_path() -> Path:
     return state_dir_path() / MODEL_BLOCKS_FILENAME
+
+
+def guard_yield_until_path() -> Path:
+    return state_dir_path() / "guard-yield.until"
 
 
 def _effective_job_model(job: dict[str, Any], *, ignore_runtime_config: bool = False) -> str:
@@ -12423,6 +12430,17 @@ def drain(opts: Options) -> dict[str, Any]:
             summary["skipped"] = "worker_busy"
             return summary
         summary["recovered"] = recover_orphans(root)
+        if opts.executor is None and opts.use_guard and not opts.dry_run and UMBRELLA_GUARD_YIELD_COOLDOWN_SEC > 0:
+            gy_path = guard_yield_until_path()
+            now_gy = time.time()
+            with contextlib.suppress(OSError, ValueError):
+                if gy_path.is_file():
+                    until_ts = float(gy_path.read_text(encoding="utf-8").strip() or "0")
+                    if until_ts > now_gy:
+                        rem_s = max(0.1, until_ts - now_gy)
+                        summary["blocked_by"] = [f"guard_yield_cooldown({rem_s:.1f}s)"]
+                        summary["yielded_for_gemini_allow"] = True
+                        return summary
         umbrella_guard_id: Optional[str] = None
         umbrella_guard_acquired_at: float = 0.0
         umbrella_guard_db_mtime: float = 0.0
@@ -12517,6 +12535,14 @@ def drain(opts: Options) -> dict[str, Any]:
                         yield_reason = f"outcome:{outcome.get('outcome')}"
                     if yield_reason:
                         _release_umbrella_guard()
+                        if UMBRELLA_GUARD_YIELD_COOLDOWN_SEC > 0:
+                            gy_path = guard_yield_until_path()
+                            with contextlib.suppress(OSError):
+                                gy_path.parent.mkdir(parents=True, exist_ok=True)
+                                gy_path.write_text(
+                                    f"{time.time() + UMBRELLA_GUARD_YIELD_COOLDOWN_SEC:.3f}\n",
+                                    encoding="utf-8",
+                                )
                         summary["yielded_for_gemini_allow"] = True
                         log(f"QUEUE guard-yield reason={yield_reason} held={held_s:.1f}s")
                         break

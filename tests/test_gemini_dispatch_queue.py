@@ -531,13 +531,47 @@ class QueueTests(unittest.TestCase):
             mock.patch.object(q, "_latest_chatstore_mtime", side_effect=lambda: next(mtimes, 105.0)),
         ):
             summary = q.drain(q.Options(max_jobs=5, use_guard=True, use_agent_display=False, backend="native-ax"))
+            self.assertEqual(len(summary["processed"]), 1)
+            self.assertTrue(summary.get("yielded_for_gemini_allow"))
+            self.assertIn("end", guard_calls)
+            self.assertFalse(stop_file.exists())
+            self.assertTrue(q.job_file(self.root, "done", r1["id"]).exists())
+            self.assertTrue(q.job_file(self.root, "pending", r2["id"]).exists())
 
-        self.assertEqual(len(summary["processed"]), 1)
-        self.assertTrue(summary.get("yielded_for_gemini_allow"))
-        self.assertIn("end", guard_calls)
-        self.assertFalse(stop_file.exists())
-        self.assertTrue(q.job_file(self.root, "done", r1["id"]).exists())
-        self.assertTrue(q.job_file(self.root, "pending", r2["id"]).exists())
+            calls_before_cooldown = len(guard_calls)
+            summary2 = q.drain(q.Options(max_jobs=5, use_guard=True, use_agent_display=False, backend="native-ax"))
+            self.assertEqual(summary2["processed"], [])
+            self.assertTrue(summary2.get("yielded_for_gemini_allow"))
+            self.assertTrue((summary2.get("blocked_by") or [""])[0].startswith("guard_yield_cooldown("))
+            self.assertEqual(len(guard_calls), calls_before_cooldown)
+
+    def test_focus_policy_uses_pre_call_idle_when_cgevent_resets_hid_idle(self) -> None:
+        idles = iter([120.0, 3.5])
+        calls: list[list[str]] = []
+
+        def fake_ax(args: list[str], timeout_s: float = 25.0):
+            calls.append(list(args))
+            if "--no-focus-steal" in args:
+                return 1, {"ok": False, "code": "needs_focus", "error": "context menu Rename/重命名 requires focus"}, ""
+            return 0, {"ok": True, "status": "renamed", "conversation_id": "c_idle_test", "title": "[已完成][Demo]test"}, ""
+
+        with (
+            mock.patch.object(q, "probe_screen_locked", return_value=False),
+            mock.patch.object(q, "probe_idle_seconds", side_effect=lambda: next(idles, 3.5)),
+            mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_ax),
+        ):
+            rc, data, _, deferred_focus = q._run_gemini_allow_with_focus_policy(
+                ["--ax-rename", "--conv-id", "c_idle_test", "--title", "[已完成][Demo]test"],
+                {"id": "q_idle_test", "urgent": False},
+                timeout_s=10.0,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(deferred_focus)
+        self.assertTrue(data.get("ok"))
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--no-focus-steal", calls[0])
+        self.assertIn("--allow-focus-steal", calls[1])
 
     def test_idle_gate_and_urgent_bypass(self):
         self.add()

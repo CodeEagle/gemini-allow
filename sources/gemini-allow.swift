@@ -14746,8 +14746,9 @@ while true {
                             pendingRemoteReconnectSince.removeValue(forKey: cid)
                             continue
                         }
+                        let rowInProgress = isSidebarInProgress(name)
                         let hasShortTurnEvent = pendingRemoteReconnectConvIds.contains(cid)
-                        let hasAssistWakeupEvent = assistantReconnectEnabled && !isTerminalChat && isAssistantReconnectAllowedTitle(name) && pendingAssistantReconnectConvIds.contains(cid)
+                        let hasAssistWakeupEvent = assistantReconnectEnabled && !isTerminalChat && !rowInProgress && isAssistantReconnectAllowedTitle(name) && pendingAssistantReconnectConvIds.contains(cid)
                         let hasBadge = continueWatchBadges.contains(where: { name.contains($0) })
                         let watermarkEligible = metaObserver.shouldInspectForReconnect(
                             sidebarId: cid,
@@ -14764,7 +14765,7 @@ while true {
                             prio = 0
                         } else if hasAssistWakeupEvent && !recentStreamDefer {
                             prio = 0
-                        } else if !isTerminalChat && watermarkEligible && !recentStreamDefer && (hasBadge || metaObserver.reconnectWatermarkToken(for: cid) != nil) {
+                        } else if !isTerminalChat && !rowInProgress && watermarkEligible && !recentStreamDefer && (hasBadge || metaObserver.reconnectWatermarkToken(for: cid) != nil) {
                             prio = hasBadge ? 0 : 1
                         } else {
                             prio = nil
@@ -14817,10 +14818,17 @@ while true {
                             lastBurstUntil = Date().addingTimeInterval(10.0)
                         }
                         var stillStreamingRec = false
+                        var streamingUserTriggeredReconnect = false
                         var didRestartApp = false
                         var hadTransientSendFail = false
                         if !recHitAllow, let wr = recRescan, let ww = recWin {
                             stillStreamingRec = wr.isStreaming
+                            if wr.isStreaming {
+                                streamingUserTriggeredReconnect = matchRemoteReconnectTrigger(
+                                    latestUserText: wr.latestUserText,
+                                    latestUserIdent: wr.latestUserIdent
+                                ) != nil
+                            }
                             let wt = str(ww, "AXTitle").replacingOccurrences(of: "\n", with: " ")
                             let matchedTarget = isSwitchTargetMatched(
                                 targetCid: target.cid,
@@ -14865,8 +14873,16 @@ while true {
                             break
                         }
                         if stillStreamingRec {
-                            // 云端仍在流式输出回复：保留 pending 事件与未巡检水位线，2.5s 后待空闲再正式回传「连接上了」
+                            // 正在流式输出的会话绝不滞留助手重连待办，避免高频乒乓巡检
+                            pendingAssistantReconnectConvIds.remove(target.cid)
+                            pendingAssistantReconnectSince.removeValue(forKey: target.cid)
                             lastRemoteReconnectInspect[target.cid] = Date()
+                            if !streamingUserTriggeredReconnect {
+                                pendingRemoteReconnectConvIds.remove(target.cid)
+                                pendingRemoteReconnectSince.removeValue(forKey: target.cid)
+                                remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
+                                inspectedReconnectWatermark[target.cid] = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
+                            }
                         } else if loadedRec {
                             pendingRemoteReconnectConvIds.remove(target.cid)
                             pendingRemoteReconnectSince.removeValue(forKey: target.cid)
