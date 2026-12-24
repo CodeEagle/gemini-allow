@@ -1714,10 +1714,12 @@ final class ChatStoreMetaObserver {
     var bootLastUpdatedBySidebarId: [String: Double] = [:]
     var latestLastUpdatedBySidebarId: [String: Double] = [:]
     var latestCreatedTimeBySidebarId: [String: Double] = [:]
+    var latestByteSizeBySidebarId: [String: Int] = [:]
     var reindexEpochBySidebarId: [String: Int] = [:]
     var watermarksBySidebarId: [String: ConversationWatermark] = [:]
     var remoteActivityConvIds: Set<String> = []
     var remoteUserShortTurnConvIds: Set<String> = []
+    var completedAssistantTurnConvIds: Set<String> = []
 
     init(cacheBase: String = home + "/Library/Caches/com.google.GeminiMacOS/Gemini", refreshIntervalSec: TimeInterval = 2.0) {
         self.geminiCacheBase = cacheBase
@@ -1734,6 +1736,16 @@ final class ChatStoreMetaObserver {
         let ids = remoteUserShortTurnConvIds
         remoteUserShortTurnConvIds.removeAll()
         return ids
+    }
+
+    func takeCompletedAssistantTurnConvIds() -> Set<String> {
+        let ids = completedAssistantTurnConvIds
+        completedAssistantTurnConvIds.removeAll()
+        return ids
+    }
+
+    func discoverWatchedStorePaths() -> [String] {
+        return discoverStorePaths()
     }
 
     func watermarkToken(for sidebarId: String) -> String? {
@@ -1920,6 +1932,7 @@ final class ChatStoreMetaObserver {
                             bootLastUpdatedBySidebarId[sid] = max(bootLastUpdatedBySidebarId[sid] ?? 0, chat.lastUpdated)
                             latestLastUpdatedBySidebarId[sid] = max(latestLastUpdatedBySidebarId[sid] ?? 0, chat.lastUpdated)
                             latestCreatedTimeBySidebarId[sid] = max(latestCreatedTimeBySidebarId[sid] ?? 0, latest.t)
+                            latestByteSizeBySidebarId[sid] = latest.bytes
                             if reindexEpochBySidebarId[sid] == nil {
                                 reindexEpochBySidebarId[sid] = 0
                             }
@@ -1927,6 +1940,7 @@ final class ChatStoreMetaObserver {
                             let prevMaxIdx = latestMsgIdxBySidebarId[sid]
                             let prevUpd = latestLastUpdatedBySidebarId[sid] ?? bootLastUpdatedBySidebarId[sid] ?? 0
                             let prevCreated = latestCreatedTimeBySidebarId[sid] ?? 0
+                            let prevBytes = latestByteSizeBySidebarId[sid] ?? 0
 
                             if prevMaxIdx == nil,
                                chat.lastUpdated > 100_000_000,
@@ -1939,10 +1953,12 @@ final class ChatStoreMetaObserver {
                                 bootLastUpdatedBySidebarId[sid] = chat.lastUpdated
                                 latestLastUpdatedBySidebarId[sid] = chat.lastUpdated
                                 latestCreatedTimeBySidebarId[sid] = latest.t
+                                latestByteSizeBySidebarId[sid] = latest.bytes
                                 reindexEpochBySidebarId[sid] = 0
                             } else if let prev = prevMaxIdx, maxIdx < prev {
                                 // Case B: Gemini 缓存重排导致 ZMESSAGEINDEX 回退
                                 reindexEpochBySidebarId[sid] = (reindexEpochBySidebarId[sid] ?? 0) + 1
+                                latestByteSizeBySidebarId[sid] = latest.bytes
                                 if chat.lastUpdated > prevUpd + 0.5 {
                                     latestMsgIdxBySidebarId[sid] = maxIdx
                                     latestLastUpdatedBySidebarId[sid] = chat.lastUpdated
@@ -1950,6 +1966,9 @@ final class ChatStoreMetaObserver {
                                     lastSeenRemoteSyncMsgIdx[sid] = maxIdx - 1
                                     remoteActivityConvIds.insert(sid)
                                     advancedAny = true
+                                    if latest.isUser == 0 && latest.bytes >= 240 {
+                                        completedAssistantTurnConvIds.insert(sid)
+                                    }
                                     reindexLogged = (prev, maxIdx, chat.lastUpdated - prevUpd)
                                     if let sRow = latestShortUser,
                                        sRow.t > prevCreated + 0.5 || abs(latest.t - sRow.t) <= 60.0 {
@@ -1972,15 +1991,21 @@ final class ChatStoreMetaObserver {
                                 }
                             } else if let prev = prevMaxIdx,
                                       maxIdx == prev,
-                                      chat.lastUpdated > prevUpd + 0.5,
-                                      latest.t > prevCreated + 0.5 {
-                                // Case C: 相同 maxIdx 下原地覆写更晚消息
-                                reindexEpochBySidebarId[sid] = (reindexEpochBySidebarId[sid] ?? 0) + 1
-                                latestLastUpdatedBySidebarId[sid] = chat.lastUpdated
-                                latestCreatedTimeBySidebarId[sid] = latest.t
+                                      ((chat.lastUpdated > prevUpd + 0.5 && latest.t > prevCreated + 0.5)
+                                          || (latest.isUser == 0 && latest.bytes > prevBytes + 64)) {
+                                // Case C: 相同 maxIdx 下原地覆写或助手流式文本增量落盘
+                                if latest.isUser == 1 && latest.t > prevCreated + 0.5 {
+                                    reindexEpochBySidebarId[sid] = (reindexEpochBySidebarId[sid] ?? 0) + 1
+                                }
+                                latestLastUpdatedBySidebarId[sid] = max(prevUpd, chat.lastUpdated)
+                                latestCreatedTimeBySidebarId[sid] = max(prevCreated, latest.t)
+                                latestByteSizeBySidebarId[sid] = latest.bytes
                                 lastSeenRemoteSyncMsgIdx[sid] = maxIdx - 1
                                 remoteActivityConvIds.insert(sid)
                                 advancedAny = true
+                                if latest.isUser == 0 && latest.bytes >= 240 {
+                                    completedAssistantTurnConvIds.insert(sid)
+                                }
                                 if let sRow = latestShortUser, sRow.t > prevCreated + 0.5 {
                                     bootMaxMsgIdxBySidebarId[sid] = min(bootMaxMsgIdxBySidebarId[sid] ?? Int.max, sRow.idx - 1)
                                     lastTriggeredShortUserIdxBySidebarId[sid] = sRow.idx
@@ -1997,9 +2022,13 @@ final class ChatStoreMetaObserver {
                                     latestMsgIdxBySidebarId[sid] = maxIdx
                                     remoteActivityConvIds.insert(sid)
                                     advancedAny = true
+                                    if latest.isUser == 0 && latest.bytes >= 240 {
+                                        completedAssistantTurnConvIds.insert(sid)
+                                    }
                                 }
                                 latestLastUpdatedBySidebarId[sid] = max(prevUpd, chat.lastUpdated)
                                 latestCreatedTimeBySidebarId[sid] = max(prevCreated, latest.t)
+                                latestByteSizeBySidebarId[sid] = latest.bytes
                                 let prevShort = lastTriggeredShortUserIdxBySidebarId[sid] ?? bootMax
                                 if let sRow = latestShortUser, sRow.idx > prevShort && sRow.idx > bootMax {
                                     lastTriggeredShortUserIdxBySidebarId[sid] = sRow.idx
@@ -2088,10 +2117,162 @@ final class ChatStoreMetaObserver {
         bootLastUpdatedBySidebarId = bootLastUpdatedBySidebarId.filter { keepSet.contains($0.key) }
         latestLastUpdatedBySidebarId = latestLastUpdatedBySidebarId.filter { keepSet.contains($0.key) }
         latestCreatedTimeBySidebarId = latestCreatedTimeBySidebarId.filter { keepSet.contains($0.key) }
+        latestByteSizeBySidebarId = latestByteSizeBySidebarId.filter { keepSet.contains($0.key) }
         reindexEpochBySidebarId = reindexEpochBySidebarId.filter { keepSet.contains($0.key) }
         lastSeenRemoteSyncMsgIdx = lastSeenRemoteSyncMsgIdx.filter { keepSet.contains($0.key) }
         lastTriggeredShortUserIdxBySidebarId = lastTriggeredShortUserIdxBySidebarId.filter { keepSet.contains($0.key) }
         titleKeyToSidebarId = titleKeyToSidebarId.filter { keepSet.contains($0.value) }
+    }
+}
+
+final class FileEventWakeupMonitor {
+    private enum WatchKind {
+        case db
+        case diag
+    }
+
+    private struct WatchedEntry {
+        let source: DispatchSourceFileSystemObject
+        let kind: WatchKind
+    }
+
+    private let queue = DispatchQueue(label: "local.gemini-allow.fswatch")
+    private let lock = NSLock()
+    private let semaphore = DispatchSemaphore(value: 0)
+    private var entries: [String: WatchedEntry] = [:]
+    private var dbDirty = false
+    private var diagDirty = false
+    private var needsReattach = true
+    private var signaled = false
+    private var lastReconcileAt: Date = .distantPast
+    private(set) var totalEvents: Int = 0
+
+    func reconcile(dbFiles: [String], diagFiles: [String]) {
+        var targets: [String: WatchKind] = [:]
+        for p in dbFiles where !p.isEmpty {
+            targets[p] = .db
+            targets[p + "-wal"] = .db
+            let parent = (p as NSString).deletingLastPathComponent
+            if !parent.isEmpty { targets[parent] = .db }
+        }
+        for p in diagFiles where !p.isEmpty {
+            targets[p] = .diag
+            let parent = (p as NSString).deletingLastPathComponent
+            if !parent.isEmpty && targets[parent] == nil {
+                targets[parent] = .diag
+            }
+        }
+
+        lock.lock()
+        let existingPaths = Set(entries.keys)
+        for oldPath in existingPaths where targets[oldPath] == nil {
+            if let old = entries.removeValue(forKey: oldPath) {
+                old.source.cancel()
+            }
+        }
+        for (path, kind) in targets where entries[path] == nil {
+            let fd = Darwin.open(path, O_EVTONLY)
+            guard fd >= 0 else { continue }
+            let mask: DispatchSource.FileSystemEvent = [.write, .extend, .rename, .delete, .attrib, .revoke]
+            let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: queue)
+            src.setCancelHandler {
+                Darwin.close(fd)
+            }
+            src.setEventHandler { [weak self, weak src] in
+                guard let self = self else { return }
+                let ev = src?.data ?? []
+                self.lock.lock()
+                self.totalEvents += 1
+                switch kind {
+                case .db: self.dbDirty = true
+                case .diag: self.diagDirty = true
+                }
+                if !ev.intersection([.delete, .rename, .revoke]).isEmpty {
+                    self.needsReattach = true
+                    if let removed = self.entries.removeValue(forKey: path) {
+                        removed.source.cancel()
+                    }
+                }
+                let shouldSignal = !self.signaled
+                if shouldSignal {
+                    self.signaled = true
+                }
+                self.lock.unlock()
+                if shouldSignal {
+                    self.semaphore.signal()
+                }
+            }
+            entries[path] = WatchedEntry(source: src, kind: kind)
+            src.resume()
+        }
+        lastReconcileAt = Date()
+        needsReattach = false
+        lock.unlock()
+    }
+
+    func waitForEvents(
+        timeoutSec: Double,
+        coalesceSec: Double = 0.08,
+        dbFilesProvider: () -> [String],
+        diagFilesProvider: () -> [String]
+    ) -> (wokenByEvent: Bool, dbDirty: Bool, diagDirty: Bool) {
+        let now = Date()
+        lock.lock()
+        let shouldReconcile = needsReattach || entries.isEmpty || now.timeIntervalSince(lastReconcileAt) >= 30.0
+        let alreadyDirty = dbDirty || diagDirty
+        lock.unlock()
+
+        if shouldReconcile {
+            reconcile(dbFiles: dbFilesProvider(), diagFiles: diagFilesProvider())
+        }
+
+        if alreadyDirty {
+            if coalesceSec > 0 {
+                Thread.sleep(forTimeInterval: coalesceSec)
+            }
+            lock.lock()
+            let db = dbDirty
+            let diag = diagDirty
+            dbDirty = false
+            diagDirty = false
+            signaled = false
+            lock.unlock()
+            return (true, db, diag)
+        }
+
+        let waitDur = max(0.05, timeoutSec)
+        let waitRes = semaphore.wait(timeout: .now() + waitDur)
+        if waitRes == .success, coalesceSec > 0 {
+            Thread.sleep(forTimeInterval: coalesceSec)
+        }
+
+        lock.lock()
+        let db = dbDirty
+        let diag = diagDirty
+        let needRe = needsReattach
+        dbDirty = false
+        diagDirty = false
+        signaled = false
+        lock.unlock()
+
+        if needRe {
+            reconcile(dbFiles: dbFilesProvider(), diagFiles: diagFilesProvider())
+        }
+        return (waitRes == .success || db || diag, db, diag)
+    }
+
+    func stop() {
+        lock.lock()
+        let all = Array(entries.values)
+        entries.removeAll()
+        dbDirty = false
+        diagDirty = false
+        signaled = false
+        needsReattach = true
+        lock.unlock()
+        for item in all {
+            item.source.cancel()
+        }
     }
 }
 
@@ -2252,8 +2433,12 @@ final class DiagnosticLogTailer {
         return ns.substring(with: capRange)
     }
 
-    func poll(metaObserver: ChatStoreMetaObserver, now: Date = Date()) -> Set<String> {
-        guard now.timeIntervalSince(lastPollTime) >= pollIntervalSec else { return [] }
+    func watchedLogPaths() -> (dir: String, latestLog: String?) {
+        return (logsDir, latestDiagnosticLogPath())
+    }
+
+    func poll(metaObserver: ChatStoreMetaObserver, now: Date = Date(), force: Bool = false) -> Set<String> {
+        guard force || now.timeIntervalSince(lastPollTime) >= pollIntervalSec else { return [] }
         lastPollTime = now
 
         guard let latestPath = latestDiagnosticLogPath() else { return [] }
@@ -2389,8 +2574,8 @@ private let structRule1Patterns: [NSRegularExpression] = [
     #"(?:请|直接).{0,14}(?:在|切回|回到|于).{0,10}(?:桌面端|电脑端|Mac\s*端).{0,18}(?:继续|重连|回连|重新连接|恢复连接)"#
 ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive, .dotMatchesLineSeparators]) }
 
-private let structLocalSubjectPattern = #"(?:本机|本地|桌面端|Mac|工作区|工作目录|本地目录|本地文件夹|文件夹连接|Connected\s+Folder|仓库目录|文件系统|终端通道|终端工具|执行通道|执行环境|连接管道|工具连接|工具通道|客户端连接|本地桥接|执行桥接|本地设备|本地工具|云端\s*Linux\s*环境)"#
-private let structDisconnectedStatePattern = #"(?:未挂载|未连接|未绑定|未就绪|未接通|没有挂载|没有连接|已断开|仍断开|处于断开|刚断开|刚刚断开|休眠断开|断连|已离线|处于离线|通道离线|连接离线|设备离线|客户端离线|桥接离线|不可用|不可达|不可访问|无法访问|无法读写|无法直接访问|无法执行本地|已关闭|已失效|已到期|已过期|已中断|纯云端|仅云端|云端模式|云端环境|路由到了云端|脱离本机)"#
+private let structLocalSubjectPattern = #"(?:本机|本地|桌面端|Mac|工作区|工作目录|本地目录|本地文件夹|文件夹连接|Connected\s+Folder|local\s+(?:tools?|workspace|files?|terminal|shell|env(?:ironment)?|bridge|client|device)|仓库目录|文件系统|终端通道|终端工具|执行通道|执行环境|连接管道|工具连接|工具通道|客户端连接|本地桥接|执行桥接|本地设备|本地工具|云端\s*Linux\s*环境)"#
+private let structDisconnectedStatePattern = #"(?:未挂载|未连接|未绑定|未就绪|未接通|未在线|不在本机|没有挂载|没有连接|没有本地.{0,8}权限|已断开|仍断开|处于断开|刚断开|刚刚断开|休眠断开|断连|已离线|处于离线|通道离线|连接离线|设备离线|客户端离线|桥接离线|已脱落|脱落|已掉线|掉线|不可用|不可达|不可访问|无法访问|无法读写|无法直接访问|无法调用本地|无法执行本地|已关闭|已失效|已到期|已过期|已中断|纯云端|仅云端|云端模式|云端环境|路由到了云端|脱离本机|offline|disconnected|not\s+connected)"#
 
 private let structDisconnectPairRegex1 = try? NSRegularExpression(
     pattern: "\(structLocalSubjectPattern).{0,32}\(structDisconnectedStatePattern)",
@@ -2401,7 +2586,7 @@ private let structDisconnectPairRegex2 = try? NSRegularExpression(
     options: [.caseInsensitive, .dotMatchesLineSeparators]
 )
 private let structReconnectActionRegex = try? NSRegularExpression(
-    pattern: #"(?:重连|回连|恢复|继续|重新上线|上线|重新连接|重新挂|重新绑定|重新附着|桌面端|电脑端|下一轮|下一步|触发|执行|告知我|告诉我|回复)"#,
+    pattern: #"(?:重连|回连|恢复|继续|重新上线|上线|重新连接|重新挂|重新绑定|重新附着|桌面端|电脑端|下一轮|下一步|触发|执行|告知我|告诉我|回复|reconnect\b)"#,
     options: [.caseInsensitive]
 )
 private let structStepLimitRegex = try? NSRegularExpression(
@@ -2486,7 +2671,9 @@ func matchStructuralError(_ txt: String, isRemoteSynced: Bool) -> (reason: Strin
 
 private let assistantReconnectCtaPatterns: [NSRegularExpression] = [
     #"(?:请|直接|只需|只要|可以|可|麻烦|需要|先|回桌面端|在(?:手机|桌面端|电脑端|本机|Mac\s*端)).{0,24}(?:回复|发送|输入|回一句|发一句|发一个|打一句|说一句|敲).{0,16}(?:「|“|"|'|『|【|\*|`| ){0,3}(?:重新上线|重连上线|重新连接上线|客户端重新连接|客户端重连|客户端上线|重新连接客户端|恢复本机连接|恢复本地连接|连上本机|连接本机|本机上线|桌面端上线|reconnect\s*client)"#,
-    #"(?:回复|发送|输入|回一句|发一句|发一个)\s*[「“"'『【*`]{1,2}\s*(?:重新上线|重连上线|重新连接上线|客户端重新连接|客户端重连|客户端上线|重新连接|恢复本机连接|恢复本地连接|连上本机|reconnect\s*client)\s*[」”"'』】*`]{1,2}"#
+    #"(?:回复|发送|输入|回一句|发一句|发一个)\s*[「“"'『【*`]{1,2}\s*(?:重新上线|重连上线|重新连接上线|客户端重新连接|客户端重连|客户端上线|重新连接|恢复本机连接|恢复本地连接|连上本机|reconnect\s*client)\s*[」”"'』】*`]{1,2}"#,
+    #"(?:请|直接|只需|只要|可以|可|麻烦|需要|先).{0,24}(?:在|切回|回到|于)?(?:桌面端|电脑端|本机|Mac\s*端|本地\s*Gemini).{0,20}(?:发送|回复|发一句|发一条|回一句|输入).{0,16}(?:任意消息|一条消息|消息|内容|继续|重新上线)"#,
+    #"(?:send|reply|type).{0,24}(?:from your Mac|on desktop|in the desktop app|to\s+reconnect|reconnect\s*client)"#
 ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive, .dotMatchesLineSeparators]) }
 
 func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason: String?, blockedByQuota: Bool) {
@@ -2500,9 +2687,6 @@ func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason:
         return (nil, true)
     }
     if remoteReconnectMetaDiscussionHints.contains(where: { tail900.localizedCaseInsensitiveContains($0) }) {
-        return (nil, false)
-    }
-    if firstRegexMatch(structHumanDecisionRegex, in: tail240) != nil {
         return (nil, false)
     }
 
@@ -2519,6 +2703,10 @@ func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason:
             let clean = m.matched.replacingOccurrences(of: "\n", with: " ")
             return ("assistant:cta-reconnect | \(clean.prefix(48))", false)
         }
+    }
+
+    if firstRegexMatch(structHumanDecisionRegex, in: tail240) != nil {
+        return (nil, false)
     }
 
     func hasDisconnectPair(_ slice: String) -> String? {
@@ -2937,12 +3125,18 @@ func scanWindow(
                     }
                     checkButton(btnEl, ident: btnId, inMessageRow: true, checkAllow: false)
                 }
-                if textRowsChecked < 3 && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError && (!rowTexts.isEmpty || hasSubstantiveBtnText) {
+                if textRowsChecked < 6 && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError && (!rowTexts.isEmpty || hasSubstantiveBtnText) {
                     textRowsChecked += 1
                     result.textRowsChecked += 1
-                    for txt in rowTexts {
-                        matchTextForError(txt)
-                        if result.hasDenyError || (result.errorReason != nil && (!assistantReconnectEnabled || result.assistantReconnectReason != nil)) { break }
+                    if rowTexts.count > 1 {
+                        let joined = rowTexts.reversed().joined(separator: " ")
+                        matchTextForError(joined)
+                    }
+                    if !result.hasDenyError && (result.errorReason == nil || (assistantReconnectEnabled && result.assistantReconnectReason == nil)) {
+                        for txt in rowTexts {
+                            matchTextForError(txt)
+                            if result.hasDenyError || (result.errorReason != nil && (!assistantReconnectEnabled || result.assistantReconnectReason != nil)) { break }
+                        }
                     }
                 }
             }
@@ -10289,7 +10483,8 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
     let now = Date()
     var priorCount = 0
     if let att = assistantReconnectAttempts[sessionKey] {
-        let hadInterveningTurns = (knownMsgIdx >= 0 && att.lastMsgIdx >= 0 && knownMsgIdx > att.lastMsgIdx + 2)
+        let hadInterveningTurns = (knownMsgIdx >= 0 && att.lastMsgIdx >= 0 && (knownMsgIdx > att.lastMsgIdx + 2 || knownMsgIdx < att.lastMsgIdx))
+            || now.timeIntervalSince(att.lastTime) >= 600.0
         priorCount = hadInterveningTurns ? 0 : att.count
         if assistantReconnectMaxConsecutive > 0 && priorCount >= assistantReconnectMaxConsecutive {
             return .suppressed("maxConsecutive")
@@ -11302,6 +11497,72 @@ func runEventsSelfTest() -> Bool {
         "E36 assistantReconnect 通配作用域自动屏蔽 [已完成]/[已废弃] 等终态会话"
     )
 
+    // 12. E37 & E38: In-place assistant growth & short Allow-ack noise filter
+    _ = obs.takeRemoteActivityConvIds()
+    _ = obs.takeCompletedAssistantTurnConvIds()
+    execSql("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('uuid-grow-1', 'c_growtest000001', 600.0);")
+    execSql("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('uuid-grow-1', 1, 1, 598.0, 2000);")
+    execSql("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('uuid-grow-1', 2, 0, 600.0, 284);")
+    _ = obs.refreshIfNeeded(now: realNow.addingTimeInterval(5))
+    let growSid = "sidebar.conversation.c_growtest000001"
+    _ = obs.takeRemoteActivityConvIds()
+    _ = obs.takeCompletedAssistantTurnConvIds()
+    execSql("UPDATE ZCHATMESSAGESTOREDMODEL SET ZBYTESIZE = 5416 WHERE ZCHATUUID = 'uuid-grow-1' AND ZMESSAGEINDEX = 2;")
+    _ = obs.refreshIfNeeded(now: realNow.addingTimeInterval(10))
+    let growAct = obs.takeRemoteActivityConvIds()
+    let growDone = obs.takeCompletedAssistantTurnConvIds()
+    check(
+        growAct.contains(growSid)
+            && growDone.contains(growSid)
+            && (obs.reindexEpochBySidebarId[growSid] ?? 0) == 0,
+        "E37 同索引助手流式文本增量落盘(284->5416)应唤醒完成回调且不误增 reindexEpoch"
+    )
+    execSql("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('uuid-ack-1', 'c_allowack000001', 610.0);")
+    execSql("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('uuid-ack-1', 1, 1, 609.0, 193);")
+    execSql("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('uuid-ack-1', 2, 0, 610.0, 226);")
+    _ = obs.refreshIfNeeded(now: realNow.addingTimeInterval(15))
+    let ackDone = obs.takeCompletedAssistantTurnConvIds()
+    check(!ackDone.contains("sidebar.conversation.c_allowack000001"), "E38 小字节 Allow 确认回执(226B<240B)不应触发 completedAssistantTurn")
+
+    // 13. E39 & E40: Real-time kqueue WAL & diagnostic log wakeup (<0.8s against 3.0s timeout)
+    let fsDir = NSTemporaryDirectory() + "gemini_allow_fswatch_\(getpid())"
+    try? fm.createDirectory(atPath: fsDir, withIntermediateDirectories: true)
+    let testStore = fsDir + "/ChatInfo2.store"
+    let testWal = testStore + "-wal"
+    let testDiag = fsDir + "/diagnostic_01.log"
+    fm.createFile(atPath: testStore, contents: Data())
+    fm.createFile(atPath: testWal, contents: Data())
+    fm.createFile(atPath: testDiag, contents: Data())
+    let fsMon = FileEventWakeupMonitor()
+    defer {
+        fsMon.stop()
+        try? fm.removeItem(atPath: fsDir)
+    }
+    _ = fsMon.waitForEvents(timeoutSec: 0.05, coalesceSec: 0.0, dbFilesProvider: { [testStore] }, diagFilesProvider: { [fsDir, testDiag] })
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+        if let fh = FileHandle(forWritingAtPath: testWal) {
+            fh.seekToEndOfFile()
+            fh.write(Data("wal-write\n".utf8))
+            fh.closeFile()
+        }
+    }
+    let tWalStart = Date()
+    let walWake = fsMon.waitForEvents(timeoutSec: 3.0, coalesceSec: 0.04, dbFilesProvider: { [testStore] }, diagFilesProvider: { [fsDir, testDiag] })
+    let walElapsed = Date().timeIntervalSince(tWalStart)
+    check(walWake.wokenByEvent && walWake.dbDirty && walElapsed < 0.8, String(format: "E39 kqueue WAL 写入实时唤醒 (%.3fs)", walElapsed))
+
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+        if let fh = FileHandle(forWritingAtPath: testDiag) {
+            fh.seekToEndOfFile()
+            fh.write(Data("diag-append\n".utf8))
+            fh.closeFile()
+        }
+    }
+    let tDiagStart = Date()
+    let diagWake = fsMon.waitForEvents(timeoutSec: 3.0, coalesceSec: 0.04, dbFilesProvider: { [testStore] }, diagFilesProvider: { [fsDir, testDiag] })
+    let diagElapsed = Date().timeIntervalSince(tDiagStart)
+    check(diagWake.wokenByEvent && diagWake.diagDirty && diagElapsed < 0.8, String(format: "E40 kqueue diagnostic 日志写入实时唤醒 (%.3fs)", diagElapsed))
+
     sqlite3_close(handle)
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
@@ -11803,6 +12064,21 @@ func runHealthAndMountSelfTest() -> Bool {
             && isAssistantReconnectAllowedTitle("[进行中][PocketFun]Wave26", prefixes: ["*"])
             && !isAssistantReconnectAllowedTitle("[进行中][PocketFun]Wave26", prefixes: ["[管理]"]),
         "H78 assistantReconnectText 严格排除自触发回声且作用域支持 * / 前缀过滤"
+    )
+
+    let ctaWithDecision = matchAssistantReconnectCue("本地工具已离线，请回复「重新上线」。恢复后是否需要我继续推送？", isRemoteSynced: false)
+    let desktopMsgCue = matchAssistantReconnectCue("连接断开，请在桌面端发一条消息以恢复连接。", isRemoteSynced: false)
+    let enDisconnectCue = matchAssistantReconnectCue("local tools offline, please reply to reconnect.", isRemoteSynced: false)
+    let pureHumanDecision = matchAssistantReconnectCue("当前处于断连状态，请你确认选方案1还是方案2", isRemoteSynced: false)
+    check(
+        ctaWithDecision.reason != nil && !ctaWithDecision.blockedByQuota
+            && desktopMsgCue.reason != nil && !desktopMsgCue.blockedByQuota
+            && enDisconnectCue.reason != nil && !enDisconnectCue.blockedByQuota,
+        "H79 显式重连 CTA 与桌面端/英文断连提示不受尾随决策问句屏蔽"
+    )
+    check(
+        pureHumanDecision.reason == nil && !pureHumanDecision.blockedByQuota,
+        "H80 纯人工方案选择断连提示仍保持拒绝自动发送"
     )
 
     if failures.isEmpty {
@@ -13324,7 +13600,7 @@ func rescanAfterSwitch(
 var lastSweepTime: Date = .distantPast
 let minSweepGapSec: TimeInterval = 2.0
 
-log("START targets=\(targetBundleIds.joined(separator: ",")) workerWin=\(dedicatedWorkerWindowEnabled ? 1 : 0) allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms autoContinue=\(autoContinueEnabled ? 1 : 0)(text=\(autoContinueText),prefix=\(autoContinueTitlePrefixRaw.isEmpty ? "*" : autoContinueTitlePrefixRaw),cd=\(autoContinueCooldownSec)s,max=\(autoContinueMaxRetries),sweepTop=\(autoContinueSweepTopN)/\(autoContinueSweepCooldownSec)s,diag=\(autoContinueDiagWatchEnabled ? 1 : 0),struct=\(autoContinueStructuralEnabled ? 1 : 0)) limitResume=\(limitResumeEnabled ? 1 : 0)(prefix=\(limitResumeTitlePrefixRaw.isEmpty ? "-" : limitResumeTitlePrefixRaw),max=\(limitResumeMaxPerSession),gap=\(limitResumeGapSec)s,win=\(limitResumeWindowMin)m,probe=\(limitResumeProbeSec)s) autoTag=\(autoTagContinueEnabled ? 1 : 0)(prefix=\(autoTagTitlePrefixRaw),tag=\(autoTagNeedleRaw),settle=\(autoTagSettleSec)s,cd=\(autoTagCooldownSec)s,max=\(autoTagMaxRetries)) remoteReconnect=\(remoteReconnectEnabled ? 1 : 0)(prefix=\(remoteReconnectTitlePrefixRaw),text=\(remoteReconnectText),cd=\(remoteReconnectCooldownSec)s,eventDriven=1) assistantReconnect=\(assistantReconnectEnabled ? 1 : 0)(prefix=\(assistantReconnectTitlePrefixRaw),text=\(assistantReconnectText),cd=\(assistantReconnectCooldownSec)s,max=\(assistantReconnectMaxConsecutive)) remoteRestart=\(remoteRestartEnabled ? 1 : 0)(prefix=\(remoteRestartTitlePrefixRaw),reply=\(remoteRestartReplyText),maxLen=\(remoteRestartMaxMsgLen),cd=\(remoteRestartCooldownSec)s)")
+log("START targets=\(targetBundleIds.joined(separator: ",")) workerWin=\(dedicatedWorkerWindowEnabled ? 1 : 0) fsWatch=1 allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms autoContinue=\(autoContinueEnabled ? 1 : 0)(text=\(autoContinueText),prefix=\(autoContinueTitlePrefixRaw.isEmpty ? "*" : autoContinueTitlePrefixRaw),cd=\(autoContinueCooldownSec)s,max=\(autoContinueMaxRetries),sweepTop=\(autoContinueSweepTopN)/\(autoContinueSweepCooldownSec)s,diag=\(autoContinueDiagWatchEnabled ? 1 : 0),struct=\(autoContinueStructuralEnabled ? 1 : 0)) limitResume=\(limitResumeEnabled ? 1 : 0)(prefix=\(limitResumeTitlePrefixRaw.isEmpty ? "-" : limitResumeTitlePrefixRaw),max=\(limitResumeMaxPerSession),gap=\(limitResumeGapSec)s,win=\(limitResumeWindowMin)m,probe=\(limitResumeProbeSec)s) autoTag=\(autoTagContinueEnabled ? 1 : 0)(prefix=\(autoTagTitlePrefixRaw),tag=\(autoTagNeedleRaw),settle=\(autoTagSettleSec)s,cd=\(autoTagCooldownSec)s,max=\(autoTagMaxRetries)) remoteReconnect=\(remoteReconnectEnabled ? 1 : 0)(prefix=\(remoteReconnectTitlePrefixRaw),text=\(remoteReconnectText),cd=\(remoteReconnectCooldownSec)s,eventDriven=1) assistantReconnect=\(assistantReconnectEnabled ? 1 : 0)(prefix=\(assistantReconnectTitlePrefixRaw),text=\(assistantReconnectText),cd=\(assistantReconnectCooldownSec)s,max=\(assistantReconnectMaxConsecutive)) remoteRestart=\(remoteRestartEnabled ? 1 : 0)(prefix=\(remoteRestartTitlePrefixRaw),reply=\(remoteRestartReplyText),maxLen=\(remoteRestartMaxMsgLen),cd=\(remoteRestartCooldownSec)s)")
 var ticks = 0
 var paused = false
 var pausedStartedAt: Date? = nil
@@ -13339,6 +13615,9 @@ var lastTickScanMaxSec: Double = 0
 var lastTickHadAction = false
 var lastTickChatWinCount = 0
 let appHealthMonitor = AppHealthMonitor()
+let fileEventMonitor = FileEventWakeupMonitor()
+var nextTickDbDirty = false
+var nextTickDiagDirty = false
 
 while true {
     lastTickScanMaxSec = 0
@@ -13393,9 +13672,22 @@ while true {
     }
     autoreleasepool {
         let loopNow = Date()
-        let metaTriggers: Set<String> = (robinEventsEnabled || remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled || autoContinueEnabled || autoTagContinueEnabled) ? metaObserver.refreshIfNeeded(now: loopNow) : []
-        _ = metaObserver.takeRemoteActivityConvIds()
+        let metaEnabled = robinEventsEnabled || remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled || autoContinueEnabled || autoTagContinueEnabled
+        let metaTriggers: Set<String> = {
+            guard metaEnabled else { return [] }
+            return nextTickDbDirty ? metaObserver.forceRefresh(now: loopNow) : metaObserver.refreshIfNeeded(now: loopNow)
+        }()
+        nextTickDbDirty = false
+        let remoteActivityIds = metaObserver.takeRemoteActivityConvIds()
+        let completedAssistantIds = metaObserver.takeCompletedAssistantTurnConvIds()
         let shortUserTurnIds = metaObserver.takeRemoteUserShortTurnConvIds()
+        if !remoteActivityIds.isEmpty {
+            for cid in remoteActivityIds {
+                inspectedFlagWatermark.removeValue(forKey: cid)
+                sessionAttempts.removeValue(forKey: cid)
+            }
+            lastBurstUntil = max(lastBurstUntil, loopNow.addingTimeInterval(6.0))
+        }
         if remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled {
             for cid in shortUserTurnIds {
                 let byteSize = metaObserver.watermarksBySidebarId[cid]?.latestShortUserByteSize
@@ -13412,13 +13704,17 @@ while true {
                 remoteReconnectUnloadedRetry.removeValue(forKey: cid)
             }
             if assistantReconnectEnabled {
-                for cid in metaTriggers where !shortUserTurnIds.contains(cid) {
-                    pendingAssistantReconnectConvIds.insert(cid)
-                    lastRemoteReconnectInspect.removeValue(forKey: cid)
+                for cid in metaTriggers.union(completedAssistantIds) where !shortUserTurnIds.contains(cid) {
+                    let byteSize = metaObserver.watermarksBySidebarId[cid]?.latestByteSize ?? 0
+                    if !isRecentAllowSelfEcho(sidebarId: cid, byteSize: byteSize, now: loopNow) {
+                        pendingAssistantReconnectConvIds.insert(cid)
+                        lastRemoteReconnectInspect.removeValue(forKey: cid)
+                    }
                 }
             }
         }
-        let diagTriggers = diagTailer.poll(metaObserver: metaObserver, now: loopNow)
+        let diagTriggers = diagTailer.poll(metaObserver: metaObserver, now: loopNow, force: nextTickDiagDirty)
+        nextTickDiagDirty = false
         for cid in metaTriggers.union(diagTriggers) {
             pendingIdleWatchConvIds.insert(cid)
             inspectedIdleConv.removeValue(forKey: cid)
@@ -13550,10 +13846,11 @@ while true {
                         || (remoteRestartEnabled && isRemoteRestartAllowedTitle(winTitlePre)))
                 let resumeTextScan = limitResumeEnabled && limitResumePending && (isGenericPre || isLimitResumeAllowedTitle(winTitlePre))
                 let allPendingReconnectIds = pendingRemoteReconnectConvIds.union(pendingAssistantReconnectConvIds)
+                let curHadRemoteActivity = curSidPre.map { remoteActivityIds.contains($0) || completedAssistantIds.contains($0) } ?? false
                 let reconnectActivityNow = (remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled)
                     && (!allPendingReconnectIds.isEmpty && (isGenericPre || (curSidPre.map { allPendingReconnectIds.contains($0) } ?? false)))
                 let pendingRestartReplyNow = (remoteRestartState.pendingReply != nil)
-                let checkCurrentErrorText = periodicTextScan || resumeTextScan || reconnectActivityNow || pendingRestartReplyNow
+                let checkCurrentErrorText = periodicTextScan || resumeTextScan || reconnectActivityNow || pendingRestartReplyNow || curHadRemoteActivity
                 let tScan0 = Date()
                 let scan = scanWindow(
                     w,
@@ -13600,6 +13897,10 @@ while true {
                     let newlyIdle = previousInProgressConvIds.subtracting(scan.inProgressConvIds)
                     for cid in newlyIdle {
                         inspectedWatchWatermark.removeValue(forKey: cid)
+                        if assistantReconnectEnabled {
+                            pendingAssistantReconnectConvIds.insert(cid)
+                            lastRemoteReconnectInspect.removeValue(forKey: cid)
+                        }
                         if let lastInsp = inspectedIdleConv[cid], now.timeIntervalSince(lastInsp) < idleInspectCooldownSec {
                             continue
                         }
@@ -13813,10 +14114,6 @@ while true {
                     for (el, cid, name, _) in scan.remoteReconnectSessions {
                         let rk = normalizeSessionKey(name)
                         guard !rk.isEmpty, rk != curKey else {
-                            pendingRemoteReconnectConvIds.remove(cid)
-                            pendingRemoteReconnectSince.removeValue(forKey: cid)
-                            pendingAssistantReconnectConvIds.remove(cid)
-                            pendingAssistantReconnectSince.removeValue(forKey: cid)
                             continue
                         }
                         let isTerminalChat = isTerminalArchivedSessionTitle(name)
@@ -13879,7 +14176,7 @@ while true {
                     }
 
                     if let target = selectedReconnect,
-                       canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: minCrossChatSwitchGapSec) {
+                       canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: target.prio == 0 ? min(minCrossChatSwitchGapSec, 1.2) : minCrossChatSwitchGapSec) {
                         if shouldYieldToDispatchOrStop() {
                             writePausedAck()
                             if !paused {
@@ -14022,7 +14319,7 @@ while true {
                 }
 
                 if let (sessionEl, sessionId, sessionName) = chosenFlag,
-                   canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: minCrossChatSwitchGapSec) {
+                   canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: min(minCrossChatSwitchGapSec, 1.2)) {
                     if shouldYieldToDispatchOrStop() {
                         writePausedAck()
                         if !paused {
@@ -14076,13 +14373,22 @@ while true {
                         assistantReconnectAttempts.removeValue(forKey: contKey)
                     } else {
                         var continuedAfterJump = false
-                        if autoContinueEnabled,
-                           let lr = lastScan,
-                           let lw = lastWin,
-                           lr.errorReason != nil,
-                           !lr.isStreaming,
-                           !lr.hasDenyError {
-                            continuedAfterJump = tryAutoContinue(window: lw, scan: lr, pid: pid, sessionKey: contKey, tag: "跳转后")
+                        if let lr = lastScan, let lw = lastWin, !lr.isStreaming, !lr.hasDenyError {
+                            if remoteReconnectEnabled && isRemoteReconnectAllowedTitle(contKey),
+                               tryRemoteReconnect(window: lw, scan: lr, pid: pid, sessionKey: contKey, sidebarId: sessionId, tag: "跳转后").didSend {
+                                continuedAfterJump = true
+                            } else if assistantReconnectEnabled && isAssistantReconnectAllowedTitle(contKey),
+                                      tryAssistantReconnect(window: lw, scan: lr, pid: pid, sessionKey: contKey, sidebarId: sessionId, tag: "跳转后").didSend {
+                                continuedAfterJump = true
+                            } else if autoContinueEnabled, lr.errorReason != nil {
+                                continuedAfterJump = tryAutoContinue(window: lw, scan: lr, pid: pid, sessionKey: contKey, tag: "跳转后")
+                            }
+                            if continuedAfterJump {
+                                pendingRemoteReconnectConvIds.remove(sessionId)
+                                pendingRemoteReconnectSince.removeValue(forKey: sessionId)
+                                pendingAssistantReconnectConvIds.remove(sessionId)
+                                pendingAssistantReconnectSince.removeValue(forKey: sessionId)
+                            }
                         }
                         if continuedAfterJump {
                             sessionAttempts[sessionId] = SessionAttempt(lastTime: Date(), missCount: 1)
@@ -14357,9 +14663,24 @@ while true {
                     loadedEnough = (wr.composerInput != nil && wr.textRowsChecked > 0) || wr.isStreaming || wr.errorReason != nil || wr.hasDenyError
                     let wt = str(ww, "AXTitle").replacingOccurrences(of: "\n", with: " ")
                     noteLimitStall(wr, key: target.contKey)
-                    log("  巡检结果 [\(wt.prefix(40))] streaming=\(wr.isStreaming) error=\(wr.errorReason ?? "none") deny=\(wr.hasDenyError) rows=\(wr.rowsChecked) textRows=\(wr.textRowsChecked) input=\(wr.composerInput != nil)")
-                    if wr.errorReason != nil && !wr.isStreaming && !wr.hasDenyError {
-                        _ = tryAutoContinue(window: ww, scan: wr, pid: pid, sessionKey: target.contKey, tag: "巡检后")
+                    log("  巡检结果 [\(wt.prefix(40))] streaming=\(wr.isStreaming) error=\(wr.errorReason ?? "none") assistCue=[\(wr.assistantReconnectReason ?? "none")] deny=\(wr.hasDenyError) rows=\(wr.rowsChecked) textRows=\(wr.textRowsChecked) input=\(wr.composerInput != nil)")
+                    if !wr.isStreaming && !wr.hasDenyError {
+                        var reconnectedWatch = false
+                        if remoteReconnectEnabled && isRemoteReconnectAllowedTitle(target.contKey),
+                           tryRemoteReconnect(window: ww, scan: wr, pid: pid, sessionKey: target.contKey, sidebarId: target.cid, tag: "巡检后").didSend {
+                            reconnectedWatch = true
+                        } else if assistantReconnectEnabled && isAssistantReconnectAllowedTitle(target.contKey),
+                                  tryAssistantReconnect(window: ww, scan: wr, pid: pid, sessionKey: target.contKey, sidebarId: target.cid, tag: "巡检后").didSend {
+                            reconnectedWatch = true
+                        }
+                        if reconnectedWatch {
+                            pendingRemoteReconnectConvIds.remove(target.cid)
+                            pendingRemoteReconnectSince.removeValue(forKey: target.cid)
+                            pendingAssistantReconnectConvIds.remove(target.cid)
+                            pendingAssistantReconnectSince.removeValue(forKey: target.cid)
+                        } else if wr.errorReason != nil {
+                            _ = tryAutoContinue(window: ww, scan: wr, pid: pid, sessionKey: target.contKey, tag: "巡检后")
+                        }
                     }
                 } else {
                     log("  巡检结果 [\(target.name.prefix(40))] rescan=nil")
@@ -14414,5 +14735,15 @@ while true {
         hadAction: lastTickHadAction,
         windowCount: lastTickChatWinCount
     )
-    Thread.sleep(forTimeInterval: sleepSec)
+    let wake = fileEventMonitor.waitForEvents(
+        timeoutSec: sleepSec,
+        coalesceSec: 0.08,
+        dbFilesProvider: { metaObserver.discoverWatchedStorePaths() },
+        diagFilesProvider: {
+            let info = diagTailer.watchedLogPaths()
+            return info.latestLog.map { [info.dir, $0] } ?? [info.dir]
+        }
+    )
+    nextTickDbDirty = wake.dbDirty
+    nextTickDiagDirty = wake.diagDirty
 }
