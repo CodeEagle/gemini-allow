@@ -194,3 +194,7 @@ KEEP_AWAKE_MODE=off
 
 # 仅在接入外接电源（AC）时持有防休眠断言（1 开启，0 关闭；笔记本用电池时自动释放以省电，Mac mini 等无电池台式机始终视为 AC）。
 KEEP_AWAKE_AC_ONLY=1
+
+# === 崩溃转储核验自动后台拉起（绝不误拦用户 Cmd+Q 手动退出） ===
+# 当运行中的 Gemini.app 异常闪退且 90s 内生成新的 DiagnosticReports/Crashpad 崩溃转储时，自动以 `open -g -a Gemini` 后台拉起恢复（30 分钟内最多 3 次，默认开启 1）。
+AUTO_RELAUNCH_ON_CRASH=1

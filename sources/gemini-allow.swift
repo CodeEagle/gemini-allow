@@ -125,6 +125,7 @@ var ignoreQuotaConfigEnabled = false
 var noFocusStealConfigRaw: String? = nil
 var keepAwakeModeRaw: String = "off"
 var keepAwakeAcOnlyEnabled: Bool = true
+var autoRelaunchOnCrashEnabled: Bool = true
 var autoContinueEnabled = true
 var autoContinueDiagWatchEnabled = true
 var autoContinueStructuralEnabled = true
@@ -326,6 +327,12 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
                 switch val.lowercased() {
                     case "1", "true", "yes", "on": keepAwakeAcOnlyEnabled = true
                     case "0", "false", "no", "off": keepAwakeAcOnlyEnabled = false
+                    default: break
+                }
+            case "AUTO_RELAUNCH_ON_CRASH":
+                switch val.lowercased() {
+                    case "1", "true", "yes", "on": autoRelaunchOnCrashEnabled = true
+                    case "0", "false", "no", "off": autoRelaunchOnCrashEnabled = false
                     default: break
                 }
             default: break
@@ -705,6 +712,44 @@ final class PowerAssertionManager {
             IOPMAssertionRelease(assertionID)
         }
     }
+}
+
+func shouldAutoRelaunchAfterCrash(
+    enabled: Bool,
+    hasSeenRunning: Bool,
+    latestCrashAgeSec: TimeInterval?,
+    recentRelaunchCount: Int,
+    timeSinceLastRelaunch: TimeInterval
+) -> Bool {
+    guard enabled, hasSeenRunning else { return false }
+    guard let age = latestCrashAgeSec, age >= 0, age <= 90.0 else { return false }
+    guard recentRelaunchCount < 3 else { return false }
+    guard timeSinceLastRelaunch >= 45.0 else { return false }
+    return true
+}
+
+func findLatestGeminiCrashReport(homeDir: String) -> (path: String, mtime: Date)? {
+    let fm = FileManager.default
+    let candidatesDirs = [
+        homeDir + "/Library/Logs/DiagnosticReports",
+        homeDir + "/Library/Application Support/com.google.GeminiMacOS/Crashpad/completed",
+    ]
+    var latest: (path: String, mtime: Date)? = nil
+    for dir in candidatesDirs {
+        guard let names = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+        for name in names {
+            let isIps = name.hasPrefix("Gemini-") && name.hasSuffix(".ips")
+            let isDmp = name.hasSuffix(".dmp")
+            guard isIps || isDmp else { continue }
+            let full = dir + "/" + name
+            guard let attrs = try? fm.attributesOfItem(atPath: full),
+                  let mtime = attrs[.modificationDate] as? Date else { continue }
+            if latest == nil || mtime > latest!.mtime {
+                latest = (full, mtime)
+            }
+        }
+    }
+    return latest
 }
 
 var axNoFocusStealEnabled: Bool = parseNoFocusStealPolicyAX(
@@ -1372,7 +1417,8 @@ func normalizeSessionKey(_ raw: String) -> String {
         strippedAny = false
         let trimmedCur = s.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedCur != s { s = trimmedCur }
-        for suf in statusSuffixes where s.hasSuffix(suf) {
+        let lowerS = s.lowercased()
+        for suf in statusSuffixes where lowerS.hasSuffix(suf.lowercased()) {
             s = String(s.dropLast(suf.count))
             strippedAny = true
             break
@@ -10628,7 +10674,7 @@ func isRecentAllowSelfEcho(
     if let ts = byConv[sidebarId], now.timeIntervalSince(ts) <= 25.0, byteSize <= 320 {
         return true
     }
-    if now.timeIntervalSince(lastAny) <= 10.0, byteSize == 192 {
+    if now.timeIntervalSince(lastAny) <= 10.0, (188...204).contains(byteSize) {
         return true
     }
     return false
@@ -12008,6 +12054,13 @@ func runEventsSelfTest() -> Bool {
             && preferredSidebarIdForChat(uuid: "uuid-any-1", robinId: "c_1234567890abcdef") == "sidebar.conversation.c_1234567890abcdef",
         "E48 preferredSidebarIdForChat 优先使用 Gemini 1.159 真实 c_* 会话 UUID 并兼容旧 uuid-*"
     )
+    check(
+        normalizeSessionKey("[管理] PocketFun 底层, pinned") == "[管理] PocketFun 底层"
+            && normalizeSessionKey("Gemini – [管理] PocketFun 底层, in progress") == "[管理] PocketFun 底层"
+            && isRecentAllowSelfEcho(sidebarId: uuidSid, byteSize: 193, now: t0.addingTimeInterval(4), byConv: [:], lastAny: t0)
+            && !isRecentAllowSelfEcho(sidebarId: uuidSid, byteSize: 24, now: t0.addingTimeInterval(4), byConv: [:], lastAny: t0),
+        "E49 兼容 Gemini 1.159.5 小写 ', pinned' / ', in progress' 后缀及 188..204B Allow 自回声过滤"
+    )
 
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
@@ -12602,6 +12655,16 @@ func runHealthAndMountSelfTest() -> Bool {
         preferredSidebarIdForChat(uuid: "c_3c066c9958776141", robinId: "c_33aa0c83442a2948") == "sidebar.conversation.c_3c066c9958776141"
             && preferredSidebarIdForChat(uuid: "uuid-any-1", robinId: "c_1234567890abcdef") == "sidebar.conversation.c_1234567890abcdef",
         "E48 preferredSidebarIdForChat 优先使用 Gemini 1.159 真实 c_* 会话 UUID 并兼容旧 uuid-*"
+    )
+    check(
+        shouldAutoRelaunchAfterCrash(enabled: true, hasSeenRunning: true, latestCrashAgeSec: 12.0, recentRelaunchCount: 0, timeSinceLastRelaunch: 999.0)
+            && !shouldAutoRelaunchAfterCrash(enabled: true, hasSeenRunning: true, latestCrashAgeSec: nil, recentRelaunchCount: 0, timeSinceLastRelaunch: 999.0)
+            && !shouldAutoRelaunchAfterCrash(enabled: true, hasSeenRunning: true, latestCrashAgeSec: 120.0, recentRelaunchCount: 0, timeSinceLastRelaunch: 999.0)
+            && !shouldAutoRelaunchAfterCrash(enabled: true, hasSeenRunning: true, latestCrashAgeSec: 10.0, recentRelaunchCount: 3, timeSinceLastRelaunch: 999.0)
+            && !shouldAutoRelaunchAfterCrash(enabled: true, hasSeenRunning: true, latestCrashAgeSec: 10.0, recentRelaunchCount: 1, timeSinceLastRelaunch: 30.0)
+            && !shouldAutoRelaunchAfterCrash(enabled: true, hasSeenRunning: false, latestCrashAgeSec: 10.0, recentRelaunchCount: 0, timeSinceLastRelaunch: 999.0)
+            && !shouldAutoRelaunchAfterCrash(enabled: false, hasSeenRunning: true, latestCrashAgeSec: 10.0, recentRelaunchCount: 0, timeSinceLastRelaunch: 999.0),
+        "H88 Gemini 崩溃自动拉起严格校验真实崩溃转储时效(<90s)、手动退出放行与 30 分钟熔断上限"
     )
 
     if failures.isEmpty {
@@ -14205,6 +14268,11 @@ var scanNodesSum = 0
 var scanCount = 0
 var lastBackupDismissByPid: [Int32: Date] = [:]
 var lastCrossChatSwitchAt: Date = .distantPast
+var postResumeSettleUntil: Date = .distantPast
+var hasSeenGeminiRunning = false
+var lastCrashRelaunchHandledMtime: Date = Date()
+var lastCrashRelaunchAttemptAt: Date = .distantPast
+var recentCrashRelaunches: [Date] = []
 var lastBurstUntil: Date = .distantPast
 var lastTickScanMaxSec: Double = 0
 var lastTickHadAction = false
@@ -14258,6 +14326,7 @@ while true {
             pausedStartedAt = nil
         }
         log("RESUME：STOP 文件已删除且派发队列空闲")
+        postResumeSettleUntil = resumeNow.addingTimeInterval(2.5)
         paused = false
     }
     let nowAutoPaused = isRelayFilePaused()
@@ -14380,7 +14449,35 @@ while true {
                 startLimitResumeEpoch(probe: true)
             }
         }
-        for app in targetApps() {
+        let liveApps = targetApps()
+        if !liveApps.isEmpty {
+            hasSeenGeminiRunning = true
+        } else if hasSeenGeminiRunning, !shouldYieldToDispatchOrStop() {
+            if let crash = findLatestGeminiCrashReport(homeDir: home),
+               crash.mtime > lastCrashRelaunchHandledMtime {
+                recentCrashRelaunches = recentCrashRelaunches.filter { loopNow.timeIntervalSince($0) <= 1800.0 }
+                let crashAge = loopNow.timeIntervalSince(crash.mtime)
+                let sinceLastRelaunch = loopNow.timeIntervalSince(lastCrashRelaunchAttemptAt)
+                if shouldAutoRelaunchAfterCrash(
+                    enabled: autoRelaunchOnCrashEnabled,
+                    hasSeenRunning: hasSeenGeminiRunning,
+                    latestCrashAgeSec: crashAge,
+                    recentRelaunchCount: recentCrashRelaunches.count,
+                    timeSinceLastRelaunch: sinceLastRelaunch
+                ) {
+                    lastCrashRelaunchHandledMtime = crash.mtime
+                    lastCrashRelaunchAttemptAt = loopNow
+                    recentCrashRelaunches.append(loopNow)
+                    let cname = URL(fileURLWithPath: crash.path).lastPathComponent
+                    log("CRASH_RECOVERY：检测到 Gemini.app 崩溃 (\(cname))，后台自动重启恢复")
+                    let openTask = Process()
+                    openTask.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                    openTask.arguments = ["-g", "-a", "Gemini"]
+                    try? openTask.run()
+                }
+            }
+        }
+        for app in liveApps {
             let pid = app.processIdentifier
             let ax = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(ax, 0.35)
@@ -14782,7 +14879,8 @@ while true {
                     }
 
                     if let target = selectedReconnect,
-                       canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: target.prio == 0 ? min(minCrossChatSwitchGapSec, 1.2) : minCrossChatSwitchGapSec) {
+                       now >= postResumeSettleUntil,
+                       canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: target.prio == 0 ? max(minCrossChatSwitchGapSec, 3.0) : max(minCrossChatSwitchGapSec, 4.0)) {
                         if shouldYieldToDispatchOrStop() {
                             writePausedAck()
                             if !paused {
@@ -14807,15 +14905,21 @@ while true {
                             fallbackWindow: w,
                             pid: pid,
                             tag: "重连巡检",
-                            delaysMs: [max(switchWaitMs, 450), 650, 950, 1200],
-                            deadline: Date().addingTimeInterval(4.5),
+                            delaysMs: [max(switchWaitMs, 650), 750, 1000, 1250],
+                            deadline: Date().addingTimeInterval(5.0),
                             isRemoteSynced: metaObserver.remoteSyncedSidebarIds.contains(target.cid),
                             allowEarlyContinue: false,
                             stopOnContentLoaded: true
                         )
                         var loadedRec = recHitAllow
                         if recHitAllow {
-                            lastBurstUntil = Date().addingTimeInterval(10.0)
+                            let pressedAt = Date()
+                            lastBurstUntil = pressedAt.addingTimeInterval(10.0)
+                            if !target.cid.isEmpty {
+                                lastAllowPressByConvId[target.cid] = pressedAt
+                            } else {
+                                lastAnyAllowPressAt = pressedAt
+                            }
                         }
                         var stillStreamingRec = false
                         var streamingUserTriggeredReconnect = false
@@ -14940,7 +15044,8 @@ while true {
                 }
 
                 if let (sessionEl, sessionId, sessionName) = chosenFlag,
-                   canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: min(minCrossChatSwitchGapSec, 1.2)) {
+                   now >= postResumeSettleUntil,
+                   canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: max(minCrossChatSwitchGapSec, 2.5)) {
                     if shouldYieldToDispatchOrStop() {
                         writePausedAck()
                         if !paused {
@@ -14965,8 +15070,8 @@ while true {
                     }
 
                     let jumpStart = Date()
-                    let jumpDeadline = jumpStart.addingTimeInterval(3.8)
-                    let waitDelaysMs: [Int] = [max(switchWaitMs, 200), 300, 500, 750]
+                    let jumpDeadline = jumpStart.addingTimeInterval(4.2)
+                    let waitDelaysMs: [Int] = [max(switchWaitMs, 450), 500, 750, 950]
                     let (lastWin, lastScan, hitAfterJump) = rescanAfterSwitch(
                         ax: ax,
                         fallbackWindow: w,
@@ -15132,7 +15237,8 @@ while true {
                         }
                     }
                     if let target = selectedAuto,
-                       canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: minCrossChatSwitchGapSec) {
+                       now >= postResumeSettleUntil,
+                       canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: max(minCrossChatSwitchGapSec, 3.0)) {
                         if shouldYieldToDispatchOrStop() {
                             writePausedAck()
                             if !paused {
@@ -15241,7 +15347,8 @@ while true {
                 }()
 
                 guard let target = selectedWatch ?? selectedSweep,
-                      canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: minCrossChatSwitchGapSec) else { continue }
+                      now >= postResumeSettleUntil,
+                      canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: max(minCrossChatSwitchGapSec, 3.0)) else { continue }
                 if shouldYieldToDispatchOrStop() {
                     writePausedAck()
                     if !paused {
@@ -15263,8 +15370,8 @@ while true {
                 let wjr = AXUIElementPerformAction(target.el, "AXPress" as CFString)
                 log("  巡检 AXPress -> \(wjr == .success ? "ok" : "err(\(wjr.rawValue))")")
 
-                let watchDeadline = Date().addingTimeInterval(4.5)
-                let watchDelays: [Int] = [max(switchWaitMs, 450), 650, 950, 1200]
+                let watchDeadline = Date().addingTimeInterval(5.0)
+                let watchDelays: [Int] = [max(switchWaitMs, 650), 750, 1000, 1250]
                 let (watchWin, watchRescan, watchHitAllow) = rescanAfterSwitch(
                     ax: ax,
                     fallbackWindow: w,
@@ -15279,6 +15386,12 @@ while true {
 
                 var loadedEnough = watchHitAllow
                 if watchHitAllow {
+                    let pressedAt = Date()
+                    if !target.cid.isEmpty {
+                        lastAllowPressByConvId[target.cid] = pressedAt
+                    } else {
+                        lastAnyAllowPressAt = pressedAt
+                    }
                     continueAttempts.removeValue(forKey: target.contKey)
                 } else if let wr = watchRescan, let ww = watchWin {
                     loadedEnough = (wr.composerInput != nil && wr.textRowsChecked > 0) || wr.isStreaming || wr.errorReason != nil || wr.hasDenyError
