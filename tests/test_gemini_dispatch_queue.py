@@ -218,6 +218,112 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertEqual(len(q.list_jobs(self.root, "pending")), 1)
 
+    def test_screen_locked_native_ax_bypass_when_ax_readable(self) -> None:
+        opts = q.Options(backend="auto", executor=None, ignore_runtime_config=False)
+        with (
+            mock.patch.object(q, "probe_screen_locked", return_value=True),
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(
+                q, "probe_native_ax_readable_when_locked", return_value=(True, "sidebar_count=5")
+            ) as m_probe,
+        ):
+            gates = q.evaluate_global_gates(opts)
+        m_probe.assert_called_once()
+        self.assertEqual(gates["hard_blocked_by"], [])
+        self.assertEqual(gates["blocked_by"], [])
+        sl = gates["details"]["screen_locked"]
+        self.assertTrue(sl["locked"])
+        self.assertTrue(sl["bypassed"])
+        self.assertTrue(sl["ax_readable"])
+        self.assertEqual(sl["backend"], "native-ax")
+
+    def test_screen_locked_native_ax_blocks_when_ax_unreadable(self) -> None:
+        opts = q.Options(backend="native-ax", executor=None, ignore_runtime_config=False)
+        with (
+            mock.patch.object(q, "probe_screen_locked", return_value=True),
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(
+                q, "probe_native_ax_readable_when_locked", return_value=(False, "empty_ax_tree")
+            ),
+        ):
+            gates = q.evaluate_global_gates(opts)
+        self.assertIn("screen_locked", gates["hard_blocked_by"])
+        self.assertIn("screen_locked", gates["blocked_by"])
+        sl = gates["details"]["screen_locked"]
+        self.assertTrue(sl["locked"])
+        self.assertFalse(sl["bypassed"])
+        self.assertFalse(sl["ax_readable"])
+
+    def test_screen_locked_config_toggle_and_env_override(self) -> None:
+        parser = q.build_parser()
+        rc0, st0 = q.cmd_config(parser.parse_args(["config", "--show"]))
+        self.assertEqual(rc0, 0)
+        self.assertTrue(st0["effective_allow_screen_locked"])
+        self.assertEqual(st0["allow_screen_locked_source"], "default")
+
+        rc_off, st_off = q.cmd_config(parser.parse_args(["config", "--allow-screen-locked", "off"]))
+        self.assertEqual(rc_off, 0)
+        self.assertIs(q.load_runtime_config().get("allow_screen_locked"), False)
+        self.assertFalse(st_off["effective_allow_screen_locked"])
+        self.assertEqual(st_off["allow_screen_locked_source"], "queue_config")
+
+        opts = q.Options(backend="auto", executor=None)
+        with (
+            mock.patch.object(q, "probe_screen_locked", return_value=True),
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "probe_native_ax_readable_when_locked", return_value=(True, "sidebar_count=5")) as m_probe,
+        ):
+            gates_off = q.evaluate_global_gates(opts)
+        m_probe.assert_not_called()
+        self.assertIn("screen_locked", gates_off["hard_blocked_by"])
+
+        rc_tog, st_tog = q.cmd_config(parser.parse_args(["config", "--allow-screen-locked", "toggle"]))
+        self.assertEqual(rc_tog, 0)
+        self.assertTrue(st_tog["effective_allow_screen_locked"])
+
+        with mock.patch.dict(os.environ, {"GEMINI_QUEUE_ALLOW_SCREEN_LOCKED": "0"}):
+            en_env, src_env = q.resolve_effective_allow_screen_locked()
+        self.assertFalse(en_env)
+        self.assertEqual(src_env, "env")
+
+        # Sanitization ignores non-bool allow_screen_locked values
+        q.write_json_atomic(q.queue_config_path(), {"allow_screen_locked": "invalid"})
+        self.assertNotIn("allow_screen_locked", q.load_runtime_config())
+
+        rc_clr, st_clr = q.cmd_config(parser.parse_args(["config", "--clear-allow-screen-locked"]))
+        self.assertEqual(rc_clr, 0)
+        self.assertIsNone(st_clr["allow_screen_locked"])
+        self.assertTrue(st_clr["effective_allow_screen_locked"])
+        self.assertEqual(st_clr["allow_screen_locked_source"], "default")
+
+    def test_screen_locked_forbids_focus_elevation_and_cua_fallback(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_ax(args: list[str], timeout_s: float = 25.0):
+            calls.append(list(args))
+            return 1, {"ok": False, "code": "needs_focus", "error": "NSOpenPanel requires foreground focus"}, ""
+
+        with (
+            mock.patch.object(q, "probe_screen_locked", return_value=True),
+            mock.patch.object(q, "probe_idle_seconds", return_value=9999.0),
+            mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_ax),
+            mock.patch.object(q, "resolve_cua_bin", return_value="/usr/local/bin/cua"),
+            mock.patch.object(q, "resolve_effective_allow_cua_fallback", return_value=(True, "test")),
+        ):
+            rc, data, _, deferred_focus = q._run_gemini_allow_with_focus_policy(
+                ["--ax-dispatch", "--dir", str(self.workdir)],
+                {"id": "q_locked_test", "urgent": True},
+                timeout_s=10.0,
+            )
+            self.assertEqual(rc, 1)
+            self.assertTrue(deferred_focus)
+            self.assertEqual(data.get("status"), "deferred_needs_focus")
+            self.assertIn("screen_locked:", str(data.get("detail") or ""))
+            self.assertEqual(len(calls), 1)
+            self.assertIn("--no-focus-steal", calls[0])
+            self.assertNotIn("--allow-focus-steal", calls[0])
+            self.assertFalse(q.should_fallback_native_ax_to_cua("auto", "ax_failed"))
+
     def test_idle_gate_and_urgent_bypass(self):
         self.add()
         with mock.patch.object(q, "probe_idle_seconds", return_value=1.0):

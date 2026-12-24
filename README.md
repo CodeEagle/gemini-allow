@@ -289,3 +289,8 @@ GEMINI_DISPATCH_STATE_DIR="$HOME/.local/state/gemini-dispatch" \
 ```
 
 也可在 `~/.gemini-allow.conf` 中设置 `IGNORE_QUOTA=1` 作为常驻默认值。开启后仅忽略用量限额提示，「需要重新登录」「你已让系统停止回答」等非限额硬停止依然正常拦截；P0 最高优先级的远程「重新上线 / 重新连接」在任何限额状态下均无条件响应。
+
+## 锁屏纯后台 AX 派发与无人值守防休眠
+
+- **锁屏后台纯 AX 派发（默认开启）**：当运行 `--backend auto|native-ax` 时，`gemini-dispatch-queue` 会在锁屏期间先调用 `gemini-allow --list-sidebar` 校验 `Gemini.app` 的 Accessibility 树是否仍然可读；若可读则允许以纯后台 `--no-focus-steal` 模式继续派发（使用已授权目录芯片 / 主目录）、重命名与清理，并严禁在锁屏态提权焦点或回退 `cua`。若某个新目录必须弹出需要前台交互的 `NSOpenPanel` 或显示器已休眠导致 AX 不可读，任务会无损退回 `pending/`（不消耗 `attempts`），待解锁后继续。可通过 `gemini-dispatch-queue config --allow-screen-locked off|on` 随时开关。
+- **Mac mini 无人值守防休眠（可选 `IOKit.pwr_mgt` 断言）**：在 `~/.gemini-allow.conf` 设置 `KEEP_AWAKE_MODE=display`（或仅防系统休眠的 `system`，默认 `off`、`KEEP_AWAKE_AC_ONLY=1`）并重启守护进程，可在插电状态下通过 macOS 官方 `IOPMAssertionCreateWithName` 阻止闲置息屏/锁屏；无外接显示器的 Mac mini 建议同时关闭“关闭显示器后锁定屏幕”或搭配 HDMI EDID 欺骗器。

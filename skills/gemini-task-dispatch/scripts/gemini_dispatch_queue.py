@@ -555,6 +555,8 @@ def load_runtime_config() -> dict[str, Any]:
             out.pop("backend", None)
     if "allow_cua_fallback" in out and not isinstance(out.get("allow_cua_fallback"), bool):
         out.pop("allow_cua_fallback", None)
+    if "allow_screen_locked" in out and not isinstance(out.get("allow_screen_locked"), bool):
+        out.pop("allow_screen_locked", None)
     for mkey in ("default_model", "default_review_model"):
         if mkey in out:
             try:
@@ -637,6 +639,20 @@ def resolve_effective_backend(cli_backend: str, *, ignore_runtime_config: bool =
         if cfg_backend in ("native-ax", "cua", "agy", "auto"):
             return cfg_backend
     return req or "auto"
+
+
+def resolve_effective_allow_screen_locked(*, ignore_runtime_config: bool = False) -> tuple[bool, str]:
+    """Allow pure-background native-ax dispatch/rename/delete while screen is locked when AX tree is readable."""
+    raw_env = (os.environ.get("GEMINI_QUEUE_ALLOW_SCREEN_LOCKED") or "").strip().lower()
+    if raw_env in ("1", "true", "yes", "on"):
+        return True, "env"
+    if raw_env in ("0", "false", "no", "off"):
+        return False, "env"
+    if not ignore_runtime_config:
+        cfg_val = load_runtime_config().get("allow_screen_locked")
+        if isinstance(cfg_val, bool):
+            return cfg_val, "queue_config"
+    return True, "default"
 
 
 def wake_pending_dir(root: Optional[Path] = None) -> str:
@@ -2664,6 +2680,15 @@ def probe_screen_locked() -> bool:
     return False
 
 
+def probe_native_ax_readable_when_locked() -> tuple[bool, str]:
+    """Verify Gemini.app's AX sidebar tree is still readable in pure background while screen is locked."""
+    rc, data, err = _run_gemini_allow_json(["--list-sidebar"], timeout_s=6.0)
+    if rc == 0 and bool(data.get("ok")) and int(data.get("count") or 0) > 0:
+        return True, f"sidebar_count={int(data.get('count') or 0)}"
+    detail = str(data.get("code") or data.get("error") or err or f"rc={rc}")[:160]
+    return False, detail
+
+
 def probe_idle_seconds() -> float:
     try:
         res = subprocess.run(["ioreg", "-c", "IOHIDSystem"], capture_output=True, text=True, timeout=5)
@@ -2809,8 +2834,38 @@ def evaluate_global_gates(opts: Options) -> dict[str, Any]:
         blocked.append("gemini_not_running")
         hard_blocked.append("gemini_not_running")
     if probe_screen_locked():
-        blocked.append("screen_locked")
-        hard_blocked.append("screen_locked")
+        ignore_rc = bool(getattr(opts, "ignore_runtime_config", False))
+        allow_locked, allow_locked_src = resolve_effective_allow_screen_locked(ignore_runtime_config=ignore_rc)
+        eff_backend = resolve_executor_backend(
+            resolve_effective_backend(opts.backend, ignore_runtime_config=ignore_rc)
+        )
+        if allow_locked and opts.executor is None and eff_backend == "native-ax":
+            ax_ok, ax_detail = probe_native_ax_readable_when_locked()
+            details["screen_locked"] = {
+                "locked": True,
+                "bypassed": bool(ax_ok),
+                "ax_readable": bool(ax_ok),
+                "allow_screen_locked": True,
+                "source": allow_locked_src,
+                "backend": eff_backend,
+                "detail": ax_detail,
+            }
+            if not ax_ok:
+                blocked.append("screen_locked")
+                hard_blocked.append("screen_locked")
+        else:
+            details["screen_locked"] = {
+                "locked": True,
+                "bypassed": False,
+                "ax_readable": None,
+                "allow_screen_locked": bool(allow_locked),
+                "source": allow_locked_src,
+                "backend": eff_backend,
+            }
+            blocked.append("screen_locked")
+            hard_blocked.append("screen_locked")
+    else:
+        details["screen_locked"] = {"locked": False}
     open_count, open_dirs = open_task_worktrees()
     details["open_tasks"] = open_count
     details["max_open"] = eff_max_open
@@ -5610,6 +5665,8 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     clear_ignore_quota = bool(getattr(args, "clear_ignore_quota", False))
     set_allow_cua_fb = getattr(args, "allow_cua_fallback", None)
     clear_allow_cua_fb = bool(getattr(args, "clear_allow_cua_fallback", False))
+    set_allow_screen_locked = getattr(args, "allow_screen_locked", None)
+    clear_allow_screen_locked = bool(getattr(args, "clear_allow_screen_locked", False))
     set_auto_cleanup = getattr(args, "auto_cleanup_terminal", None)
     clear_auto_cleanup = bool(getattr(args, "clear_auto_cleanup_terminal", False))
     set_default_model = getattr(args, "default_model", None)
@@ -5624,6 +5681,8 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --ignore-quota and --clear-ignore-quota"}
     if set_allow_cua_fb is not None and clear_allow_cua_fb:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --allow-cua-fallback and --clear-allow-cua-fallback"}
+    if set_allow_screen_locked is not None and clear_allow_screen_locked:
+        return 2, {"ok": False, "action": "config", "error": "cannot combine --allow-screen-locked and --clear-allow-screen-locked"}
     if set_auto_cleanup is not None and clear_auto_cleanup:
         return 2, {"ok": False, "action": "config", "error": "cannot combine --auto-cleanup-terminal and --clear-auto-cleanup-terminal"}
     if set_default_model is not None and clear_default_model:
@@ -5663,6 +5722,8 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         or clear_ignore_quota
         or set_allow_cua_fb is not None
         or clear_allow_cua_fb
+        or set_allow_screen_locked is not None
+        or clear_allow_screen_locked
         or set_auto_cleanup is not None
         or clear_auto_cleanup
         or set_default_model is not None
@@ -5698,6 +5759,15 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     data["allow_cua_fallback"] = fb_mode in ("on", "1", "true", "yes")
             elif clear_allow_cua_fb:
                 data.pop("allow_cua_fallback", None)
+            if set_allow_screen_locked is not None:
+                sl_mode = str(set_allow_screen_locked).strip().lower()
+                if sl_mode == "toggle":
+                    cur_sl, _ = resolve_effective_allow_screen_locked()
+                    data["allow_screen_locked"] = not cur_sl
+                else:
+                    data["allow_screen_locked"] = sl_mode in ("on", "1", "true", "yes")
+            elif clear_allow_screen_locked:
+                data.pop("allow_screen_locked", None)
             if set_auto_cleanup is not None:
                 ac_mode = str(set_auto_cleanup).strip().lower()
                 if ac_mode == "toggle":
@@ -5743,6 +5813,7 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     eff_max_open, max_open_src, _ = resolve_effective_max_open(DEFAULT_MAX_OPEN, ignore_runtime_config=False)
     eff_ignore_quota, ignore_quota_src = resolve_effective_ignore_quota(ignore_runtime_config=False)
     eff_allow_cua_fb, allow_cua_fb_src = resolve_effective_allow_cua_fallback(ignore_runtime_config=False)
+    eff_allow_locked, allow_locked_src = resolve_effective_allow_screen_locked(ignore_runtime_config=False)
     eff_auto_cleanup, auto_cleanup_src = resolve_effective_auto_cleanup_terminal(cli_flag=True, ignore_runtime_config=False)
     return 0, {
         "ok": True,
@@ -5764,6 +5835,9 @@ def cmd_config(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "allow_cua_fallback": cfg.get("allow_cua_fallback"),
         "effective_allow_cua_fallback": eff_allow_cua_fb,
         "allow_cua_fallback_source": allow_cua_fb_src,
+        "allow_screen_locked": cfg.get("allow_screen_locked"),
+        "effective_allow_screen_locked": eff_allow_locked,
+        "allow_screen_locked_source": allow_locked_src,
         "auto_cleanup_terminal": cfg.get("auto_cleanup_terminal"),
         "effective_auto_cleanup_terminal": eff_auto_cleanup,
         "auto_cleanup_terminal_source": auto_cleanup_src,
@@ -9096,6 +9170,8 @@ def _format_native_ax_fallback_diag(parsed: dict[str, Any], raw_out: str = "") -
 
 
 def should_fallback_native_ax_to_cua(requested_backend: str, error_code: str) -> bool:
+    if probe_screen_locked():
+        return False
     req = (requested_backend or "auto").strip().lower()
     code = (error_code or "").strip()
     if req != "auto" or not code:
@@ -9151,7 +9227,20 @@ def _run_gemini_allow_with_focus_policy(
 ) -> tuple[int, dict[str, Any], str, bool]:
     """Run gemini-allow with --no-focus-steal first; retry with --allow-focus-steal only when urgent or user is idle."""
     rc, data, err = _run_gemini_allow_json(list(base_args) + ["--no-focus-steal"], timeout_s=timeout_s)
-    if str(data.get("code") or "") == "needs_focus":
+    code = str(data.get("code") or "")
+    if code == "needs_focus":
+        if probe_screen_locked():
+            return (
+                1,
+                {
+                    "ok": False,
+                    "status": "deferred_needs_focus",
+                    "code": "needs_focus",
+                    "detail": "screen_locked: background AX requires focus (e.g. NSOpenPanel/modal), deferred until unlock",
+                },
+                err,
+                True,
+            )
         idle_s = probe_idle_seconds()
         if bool(job.get("urgent")) or idle_s >= FOCUS_ELEVATION_MIN_IDLE_SEC:
             log(f"QUEUE focus-elevate {job.get('id', '?')} idle={idle_s:.1f}s urgent={bool(job.get('urgent'))}")
@@ -9168,6 +9257,18 @@ def _run_gemini_allow_with_focus_policy(
                 err,
                 True,
             )
+    elif rc != 0 and code in ("empty_ax_tree", "no_window") and probe_screen_locked():
+        return (
+            1,
+            {
+                "ok": False,
+                "status": "deferred_needs_focus",
+                "code": code,
+                "detail": f"screen_locked: {code}, deferred until display/AX ready",
+            },
+            err,
+            True,
+        )
     return rc, data, err, False
 
 
@@ -9565,8 +9666,9 @@ def _defer_job_for_needs_focus(
     kind: Optional[str] = None,
 ) -> dict[str, Any]:
     jid = job["id"]
+    delay_s = 30.0 if ("screen_locked:" in detail or probe_screen_locked()) else 15.0
     with queue_lock(root):
-        job["not_before"] = time.time() + 15.0
+        job["not_before"] = time.time() + delay_s
         add_history(job, "deferred_needs_focus", detail)
         move_job(root, job, "running", "pending")
         cleanup_sidecars(root, jid)
@@ -10766,7 +10868,7 @@ def run_rename_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
         event="rename_failed",
         reason=detail,
         elapsed=elapsed,
-        capture_screenshots=(opts.executor is None),
+        capture_screenshots=(opts.executor is None and not probe_screen_locked()),
     )
     if "refused_protected_mgmt:" in detail:
         with queue_lock(root):
@@ -11783,7 +11885,7 @@ def run_delete_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
         event="delete_failed",
         reason=detail,
         elapsed=elapsed,
-        capture_screenshots=(opts.executor is None),
+        capture_screenshots=(opts.executor is None and not probe_screen_locked()),
     )
     if any(tag in detail for tag in ("refused_protected_mgmt:", "refused_active_task:", "refused_non_terminal:")):
         with queue_lock(root):
@@ -11873,7 +11975,7 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
                             phase=read_phase(root, jid),
                             elapsed=round(time.time() - started, 1),
                             workspace_ctx={"backend": "native-ax", "code": nat_res.get("code")},
-                            capture_screenshots=True,
+                            capture_screenshots=(not probe_screen_locked()),
                         )
 
         if not ran_native:
@@ -12538,6 +12640,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--clear-allow-cua-fallback",
         action="store_true",
         help="Clear dynamic allow_cua_fallback override from <state_dir>/queue-config.json.",
+    )
+    cfg_sl_grp = cfg_p.add_mutually_exclusive_group()
+    cfg_sl_grp.add_argument(
+        "--allow-screen-locked",
+        choices=["on", "off", "toggle", "true", "false", "1", "0"],
+        help="Allow pure-background native-ax dispatch/rename/delete while screen is locked when AX tree is readable.",
+    )
+    cfg_sl_grp.add_argument(
+        "--clear-allow-screen-locked",
+        action="store_true",
+        help="Clear dynamic allow_screen_locked override from <state_dir>/queue-config.json.",
     )
     cfg_ac_grp = cfg_p.add_mutually_exclusive_group()
     cfg_ac_grp.add_argument(

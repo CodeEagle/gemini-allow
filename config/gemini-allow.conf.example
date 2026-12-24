@@ -187,3 +187,10 @@ AUTO_RESTART_COOLDOWN_SEC=1800
 
 # 预防性最大运行时长重启阈值（秒，0 表示关闭；例如设 21600 表示 6 小时且完全空闲时预防重启）。
 AUTO_RESTART_MAX_UPTIME_SEC=0
+
+# === macOS 官方 IOKit 电源防休眠断言（防止无人值守 Mac 自动息屏锁屏中断流水线） ===
+# 模式：off（默认关闭） | system（仅防系统睡眠，允许息屏） | display（防显示器休眠与闲置自动锁屏，推荐插电 Mac mini / workmini 开启）
+KEEP_AWAKE_MODE=off
+
+# 仅在接入外接电源（AC）时持有防休眠断言（1 开启，0 关闭；笔记本用电池时自动释放以省电，Mac mini 等无电池台式机始终视为 AC）。
+KEEP_AWAKE_AC_ONLY=1

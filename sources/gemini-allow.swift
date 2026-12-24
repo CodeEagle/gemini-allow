@@ -2,6 +2,8 @@ import Cocoa
 import ApplicationServices
 import Darwin
 import SQLite3
+import IOKit.pwr_mgt
+import IOKit.ps
 
 // gemini-allow:
 //   1. 当前会话有「允许」确认按钮 → 直接点掉
@@ -121,6 +123,8 @@ var minCrossChatSwitchGapSec: Double = 4.0
 var dedicatedWorkerWindowEnabled = true
 var ignoreQuotaConfigEnabled = false
 var noFocusStealConfigRaw: String? = nil
+var keepAwakeModeRaw: String = "off"
+var keepAwakeAcOnlyEnabled: Bool = true
 var autoContinueEnabled = true
 var autoContinueDiagWatchEnabled = true
 var autoContinueStructuralEnabled = true
@@ -317,6 +321,13 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             case "AUTO_RESTART_COOLDOWN_SEC": if let n = Int(val), n >= 0 { autoRestartCooldownSec = n }
             case "AUTO_RESTART_MAX_UPTIME_SEC": if let n = Int(val), n >= 0 { autoRestartMaxUptimeSec = n }
             case "NO_FOCUS_STEAL": noFocusStealConfigRaw = val
+            case "KEEP_AWAKE_MODE": keepAwakeModeRaw = val
+            case "KEEP_AWAKE_AC_ONLY":
+                switch val.lowercased() {
+                    case "1", "true", "yes", "on": keepAwakeAcOnlyEnabled = true
+                    case "0", "false", "no", "off": keepAwakeAcOnlyEnabled = false
+                    default: break
+                }
             default: break
         }
     }
@@ -603,6 +614,97 @@ func parseNoFocusStealPolicyAX(args: [String], envVal: String?, configVal: Strin
 
 func shouldAllowFocusElevationAX(noFocusSteal: Bool, requestedActivate: Bool) -> Bool {
     return !noFocusSteal && requestedActivate
+}
+
+enum KeepAwakeMode: String {
+    case off = "off"
+    case system = "system"
+    case display = "display"
+}
+
+func parseKeepAwakeMode(_ raw: String?) -> KeepAwakeMode {
+    guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !t.isEmpty else {
+        return .off
+    }
+    switch t {
+    case "display", "screen", "1", "true", "yes", "on", "full":
+        return .display
+    case "system", "sys", "idle":
+        return .system
+    default:
+        return .off
+    }
+}
+
+func shouldHoldKeepAwakeAssertion(mode: KeepAwakeMode, acOnly: Bool, onACPower: Bool, isStopped: Bool) -> Bool {
+    if mode == .off || isStopped { return false }
+    if acOnly && !onACPower { return false }
+    return true
+}
+
+final class PowerAssertionManager {
+    private var activeMode: KeepAwakeMode = .off
+    private var assertionID: IOPMAssertionID = 0
+
+    static func isOnACPower() -> Bool {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else {
+            return true
+        }
+        guard let source = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? else {
+            return true
+        }
+        return source != (kIOPMBatteryPowerKey as String)
+    }
+
+    func sync(mode: KeepAwakeMode, acOnly: Bool, isStopped: Bool) {
+        let onAC = Self.isOnACPower()
+        let desired: KeepAwakeMode = shouldHoldKeepAwakeAssertion(
+            mode: mode,
+            acOnly: acOnly,
+            onACPower: onAC,
+            isStopped: isStopped
+        ) ? mode : .off
+        if desired == activeMode { return }
+        releaseCurrent(reason: desired == .off ? (isStopped ? "stop_file" : (acOnly && !onAC ? "battery_power" : "off")) : "switch")
+        guard desired != .off else { return }
+        let assertionType: CFString = (desired == .display)
+            ? (kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString)
+            : (kIOPMAssertionTypePreventUserIdleSystemSleep as CFString)
+        var newID: IOPMAssertionID = 0
+        let kr = IOPMAssertionCreateWithName(
+            assertionType,
+            IOPMAssertionLevel(kIOPMAssertionLevelOn),
+            "gemini-allow keep-awake (\(desired.rawValue))" as CFString,
+            &newID
+        )
+        if kr == kIOReturnSuccess {
+            assertionID = newID
+            activeMode = desired
+            log("KEEP_AWAKE：已启用电源防休眠断言 mode=\(desired.rawValue) id=\(newID) acOnly=\(acOnly ? 1 : 0) onAC=\(onAC ? 1 : 0)")
+        } else {
+            log("KEEP_AWAKE：创建防休眠断言失败 mode=\(desired.rawValue) kr=\(kr)")
+        }
+    }
+
+    private func releaseCurrent(reason: String) {
+        guard activeMode != .off, assertionID != 0 else {
+            activeMode = .off
+            assertionID = 0
+            return
+        }
+        let prevMode = activeMode.rawValue
+        let prevID = assertionID
+        IOPMAssertionRelease(prevID)
+        assertionID = 0
+        activeMode = .off
+        log("KEEP_AWAKE：已释放防休眠断言 prevMode=\(prevMode) id=\(prevID) reason=\(reason)")
+    }
+
+    deinit {
+        if activeMode != .off && assertionID != 0 {
+            IOPMAssertionRelease(assertionID)
+        }
+    }
 }
 
 var axNoFocusStealEnabled: Bool = parseNoFocusStealPolicyAX(
@@ -11510,6 +11612,23 @@ func runQuotaSelfTest() -> Bool {
             && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: composerInputId, desc: "Rename this chat", placeholder: ""),
         "H85 重命名候选框严格拒绝 AXTextArea 与 What’s next 等对话输入框文案，绝不误写入聊天框"
     )
+    check(
+        parseKeepAwakeMode("off") == .off
+            && parseKeepAwakeMode("0") == .off
+            && parseKeepAwakeMode(nil) == .off
+            && parseKeepAwakeMode("system") == .system
+            && parseKeepAwakeMode("idle") == .system
+            && parseKeepAwakeMode("display") == .display
+            && parseKeepAwakeMode("on") == .display
+            && parseKeepAwakeMode("1") == .display
+            && !shouldHoldKeepAwakeAssertion(mode: .off, acOnly: false, onACPower: true, isStopped: false)
+            && !shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: true)
+            && !shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: false, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: false, onACPower: false, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .system, acOnly: true, onACPower: true, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: false),
+        "H86 KEEP_AWAKE_MODE 解析与 AC/STOP 防休眠断言条件判定精确"
+    )
 
     if failures.isEmpty {
         print("selftest-quota: \(checks) checks PASSED")
@@ -11802,6 +11921,23 @@ func runEventsSelfTest() -> Bool {
             && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Describe a task", placeholder: "")
             && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: composerInputId, desc: "Rename this chat", placeholder: ""),
         "H85 重命名候选框严格拒绝 AXTextArea 与 What’s next 等对话输入框文案，绝不误写入聊天框"
+    )
+    check(
+        parseKeepAwakeMode("off") == .off
+            && parseKeepAwakeMode("0") == .off
+            && parseKeepAwakeMode(nil) == .off
+            && parseKeepAwakeMode("system") == .system
+            && parseKeepAwakeMode("idle") == .system
+            && parseKeepAwakeMode("display") == .display
+            && parseKeepAwakeMode("on") == .display
+            && parseKeepAwakeMode("1") == .display
+            && !shouldHoldKeepAwakeAssertion(mode: .off, acOnly: false, onACPower: true, isStopped: false)
+            && !shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: true)
+            && !shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: false, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: false, onACPower: false, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .system, acOnly: true, onACPower: true, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: false),
+        "H86 KEEP_AWAKE_MODE 解析与 AC/STOP 防休眠断言条件判定精确"
     )
 
     if failures.isEmpty {
@@ -12376,6 +12512,23 @@ func runHealthAndMountSelfTest() -> Bool {
             && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: composerInputId, desc: "Rename this chat", placeholder: ""),
         "H85 重命名候选框严格拒绝 AXTextArea 与 What’s next 等对话输入框文案，绝不误写入聊天框"
     )
+    check(
+        parseKeepAwakeMode("off") == .off
+            && parseKeepAwakeMode("0") == .off
+            && parseKeepAwakeMode(nil) == .off
+            && parseKeepAwakeMode("system") == .system
+            && parseKeepAwakeMode("idle") == .system
+            && parseKeepAwakeMode("display") == .display
+            && parseKeepAwakeMode("on") == .display
+            && parseKeepAwakeMode("1") == .display
+            && !shouldHoldKeepAwakeAssertion(mode: .off, acOnly: false, onACPower: true, isStopped: false)
+            && !shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: true)
+            && !shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: false, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: false, onACPower: false, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .system, acOnly: true, onACPower: true, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: false),
+        "H86 KEEP_AWAKE_MODE 解析与 AC/STOP 防休眠断言条件判定精确"
+    )
 
     if failures.isEmpty {
         print("selftest-health: \(checks) checks PASSED")
@@ -12739,6 +12892,23 @@ func runModelSelectorSelfTest() -> Bool {
             && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: "", desc: "Describe a task", placeholder: "")
             && !isRenameTextFieldCandidateAX(role: "AXTextField", ident: composerInputId, desc: "Rename this chat", placeholder: ""),
         "H85 重命名候选框严格拒绝 AXTextArea 与 What’s next 等对话输入框文案，绝不误写入聊天框"
+    )
+    check(
+        parseKeepAwakeMode("off") == .off
+            && parseKeepAwakeMode("0") == .off
+            && parseKeepAwakeMode(nil) == .off
+            && parseKeepAwakeMode("system") == .system
+            && parseKeepAwakeMode("idle") == .system
+            && parseKeepAwakeMode("display") == .display
+            && parseKeepAwakeMode("on") == .display
+            && parseKeepAwakeMode("1") == .display
+            && !shouldHoldKeepAwakeAssertion(mode: .off, acOnly: false, onACPower: true, isStopped: false)
+            && !shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: true)
+            && !shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: false, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: false, onACPower: false, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .system, acOnly: true, onACPower: true, isStopped: false)
+            && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: false),
+        "H86 KEEP_AWAKE_MODE 解析与 AC/STOP 防休眠断言条件判定精确"
     )
 
     if failures.isEmpty {
@@ -13939,7 +14109,7 @@ func rescanAfterSwitch(
 var lastSweepTime: Date = .distantPast
 let minSweepGapSec: TimeInterval = 2.0
 
-log("START targets=\(targetBundleIds.joined(separator: ",")) workerWin=\(dedicatedWorkerWindowEnabled ? 1 : 0) fsWatch=1 allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms autoContinue=\(autoContinueEnabled ? 1 : 0)(text=\(autoContinueText),prefix=\(autoContinueTitlePrefixRaw.isEmpty ? "*" : autoContinueTitlePrefixRaw),cd=\(autoContinueCooldownSec)s,max=\(autoContinueMaxRetries),sweepTop=\(autoContinueSweepTopN)/\(autoContinueSweepCooldownSec)s,diag=\(autoContinueDiagWatchEnabled ? 1 : 0),struct=\(autoContinueStructuralEnabled ? 1 : 0)) limitResume=\(limitResumeEnabled ? 1 : 0)(prefix=\(limitResumeTitlePrefixRaw.isEmpty ? "-" : limitResumeTitlePrefixRaw),max=\(limitResumeMaxPerSession),gap=\(limitResumeGapSec)s,win=\(limitResumeWindowMin)m,probe=\(limitResumeProbeSec)s) autoTag=\(autoTagContinueEnabled ? 1 : 0)(prefix=\(autoTagTitlePrefixRaw),tag=\(autoTagNeedleRaw),settle=\(autoTagSettleSec)s,cd=\(autoTagCooldownSec)s,max=\(autoTagMaxRetries)) remoteReconnect=\(remoteReconnectEnabled ? 1 : 0)(prefix=\(remoteReconnectTitlePrefixRaw),text=\(remoteReconnectText),cd=\(remoteReconnectCooldownSec)s,eventDriven=1) assistantReconnect=\(assistantReconnectEnabled ? 1 : 0)(prefix=\(assistantReconnectTitlePrefixRaw),text=\(assistantReconnectText),cd=\(assistantReconnectCooldownSec)s,max=\(assistantReconnectMaxConsecutive)) remoteRestart=\(remoteRestartEnabled ? 1 : 0)(prefix=\(remoteRestartTitlePrefixRaw),reply=\(remoteRestartReplyText),maxLen=\(remoteRestartMaxMsgLen),cd=\(remoteRestartCooldownSec)s)")
+log("START targets=\(targetBundleIds.joined(separator: ",")) workerWin=\(dedicatedWorkerWindowEnabled ? 1 : 0) fsWatch=1 allow=\(allowNeedleRaw) flag=\(flagNeedleRaw) retry=\(sessionRetrySec)s wait=\(switchWaitMs)ms autoContinue=\(autoContinueEnabled ? 1 : 0)(text=\(autoContinueText),prefix=\(autoContinueTitlePrefixRaw.isEmpty ? "*" : autoContinueTitlePrefixRaw),cd=\(autoContinueCooldownSec)s,max=\(autoContinueMaxRetries),sweepTop=\(autoContinueSweepTopN)/\(autoContinueSweepCooldownSec)s,diag=\(autoContinueDiagWatchEnabled ? 1 : 0),struct=\(autoContinueStructuralEnabled ? 1 : 0)) limitResume=\(limitResumeEnabled ? 1 : 0)(prefix=\(limitResumeTitlePrefixRaw.isEmpty ? "-" : limitResumeTitlePrefixRaw),max=\(limitResumeMaxPerSession),gap=\(limitResumeGapSec)s,win=\(limitResumeWindowMin)m,probe=\(limitResumeProbeSec)s) autoTag=\(autoTagContinueEnabled ? 1 : 0)(prefix=\(autoTagTitlePrefixRaw),tag=\(autoTagNeedleRaw),settle=\(autoTagSettleSec)s,cd=\(autoTagCooldownSec)s,max=\(autoTagMaxRetries)) remoteReconnect=\(remoteReconnectEnabled ? 1 : 0)(prefix=\(remoteReconnectTitlePrefixRaw),text=\(remoteReconnectText),cd=\(remoteReconnectCooldownSec)s,eventDriven=1) assistantReconnect=\(assistantReconnectEnabled ? 1 : 0)(prefix=\(assistantReconnectTitlePrefixRaw),text=\(assistantReconnectText),cd=\(assistantReconnectCooldownSec)s,max=\(assistantReconnectMaxConsecutive)) remoteRestart=\(remoteRestartEnabled ? 1 : 0)(prefix=\(remoteRestartTitlePrefixRaw),reply=\(remoteRestartReplyText),maxLen=\(remoteRestartMaxMsgLen),cd=\(remoteRestartCooldownSec)s) keepAwake=\(parseKeepAwakeMode(keepAwakeModeRaw).rawValue)(acOnly=\(keepAwakeAcOnlyEnabled ? 1 : 0))")
 var ticks = 0
 var paused = false
 var pausedStartedAt: Date? = nil
@@ -13955,6 +14125,13 @@ var lastTickHadAction = false
 var lastTickChatWinCount = 0
 let appHealthMonitor = AppHealthMonitor()
 let fileEventMonitor = FileEventWakeupMonitor()
+let powerAssertionManager = PowerAssertionManager()
+let configuredKeepAwakeMode = parseKeepAwakeMode(keepAwakeModeRaw)
+powerAssertionManager.sync(
+    mode: configuredKeepAwakeMode,
+    acOnly: keepAwakeAcOnlyEnabled,
+    isStopped: FileManager.default.fileExists(atPath: stopPath)
+)
 var nextTickDbDirty = false
 var nextTickDiagDirty = false
 
@@ -13963,6 +14140,9 @@ while true {
     lastTickHadAction = false
     lastTickChatWinCount = 0
     if shouldYieldToDispatchOrStop() {
+        if FileManager.default.fileExists(atPath: stopPath) {
+            powerAssertionManager.sync(mode: configuredKeepAwakeMode, acOnly: keepAwakeAcOnlyEnabled, isStopped: true)
+        }
         writePausedAck()
         if !paused {
             log("PAUSED：STOP 文件或派发队列运行中，完全静默礼让")
@@ -15053,6 +15233,13 @@ while true {
         }
     }
     ticks += 1
+    if ticks % 30 == 0 {
+        powerAssertionManager.sync(
+            mode: configuredKeepAwakeMode,
+            acOnly: keepAwakeAcOnlyEnabled,
+            isStopped: FileManager.default.fileExists(atPath: stopPath)
+        )
+    }
     if ticks % 120 == 0 {
         rotateLogIfNeeded()
     }
