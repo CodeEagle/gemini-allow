@@ -200,6 +200,7 @@ DEFAULT_DELETE_PRIORITY = -100
 AUTO_CLEANUP_PROJECT_COOLDOWN_SEC = 180.0
 SIDEBAR_RECONCILE_INTERVAL_SEC = 600.0
 FOCUS_ELEVATION_MIN_IDLE_SEC = float(os.environ.get("GEMINI_QUEUE_FOCUS_IDLE_SEC", "15.0"))
+UMBRELLA_GUARD_MAX_HOLD_SEC = float(os.environ.get("GEMINI_QUEUE_GUARD_YIELD_SEC", "15.0"))
 # Global scheduling priority: P1 dispatch (0) > P2 rename (1) > P3 delete (2, lowest)
 JOB_KIND_PRIORITY_TIER: dict[str, int] = {"dispatch": 0, "rename": 1, "delete": 2}
 RECONNECT_PREEMPT_RE = re.compile(
@@ -2690,6 +2691,21 @@ def probe_native_ax_readable_when_locked() -> tuple[bool, str]:
         return True, f"sidebar_count={int(data.get('count') or 0)}"
     detail = str(data.get("code") or data.get("error") or err or f"rc={rc}")[:160]
     return False, detail
+
+
+def _latest_chatstore_mtime() -> float:
+    """Stat-only (<1ms) check for recent ChatInfo2.store / WAL writes from remote/assistant activity."""
+    base = _real_user_home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini"
+    if not base.is_dir():
+        return 0.0
+    latest = 0.0
+    with contextlib.suppress(OSError):
+        for p in base.glob("user*/ChatInfo2.store*"):
+            with contextlib.suppress(OSError):
+                mt = p.stat().st_mtime
+                if mt > latest:
+                    latest = mt
+    return latest
 
 
 def probe_idle_seconds() -> float:
@@ -12408,6 +12424,25 @@ def drain(opts: Options) -> dict[str, Any]:
             return summary
         summary["recovered"] = recover_orphans(root)
         umbrella_guard_id: Optional[str] = None
+        umbrella_guard_acquired_at: float = 0.0
+        umbrella_guard_db_mtime: float = 0.0
+
+        def _release_umbrella_guard() -> None:
+            nonlocal umbrella_guard_id
+            if umbrella_guard_id is not None and guard is not None:
+                with contextlib.suppress(Exception):
+                    guard.cmd_end(argparse.Namespace(id=umbrella_guard_id))
+                umbrella_guard_id = None
+            if guard is not None:
+                with contextlib.suppress(Exception):
+                    gpaths = guard.get_paths()
+                    with guard.state_lock(gpaths["lock_file"]):
+                        gst = guard.load_state(gpaths["queue_file"])
+                        guard.prune_stale(gst, now=time.time())
+                        if not gst.get("tasks") and (gst.get("paused_by_guard") or guard.is_guard_owned_stop_file(gpaths["stop_file"])):
+                            guard.finalize_empty_queue(gst, gpaths["stop_file"])
+                            guard.save_state(gpaths["queue_file"], gst)
+
         try:
             for _ in range(max(1, opts.max_jobs)):
                 if not list_jobs(root, "pending"):
@@ -12451,6 +12486,8 @@ def drain(opts: Options) -> dict[str, Any]:
                     break
                 if opts.use_guard and guard is not None and umbrella_guard_id is None:
                     umbrella_guard_id = f"drain-{os.getpid()}-{secrets.token_hex(4)}"
+                    umbrella_guard_acquired_at = time.time()
+                    umbrella_guard_db_mtime = _latest_chatstore_mtime()
                     with contextlib.suppress(Exception):
                         guard.cmd_begin(
                             argparse.Namespace(
@@ -12468,6 +12505,21 @@ def drain(opts: Options) -> dict[str, Any]:
                 if umbrella_guard_id is not None and guard is not None:
                     with contextlib.suppress(Exception):
                         guard.cmd_heartbeat(argparse.Namespace(id=umbrella_guard_id, ttl=300.0))
+                if umbrella_guard_id is not None and opts.executor is None:
+                    cur_db_mtime = _latest_chatstore_mtime()
+                    held_s = max(0.0, time.time() - umbrella_guard_acquired_at)
+                    yield_reason = ""
+                    if umbrella_guard_db_mtime > 0 and cur_db_mtime > umbrella_guard_db_mtime:
+                        yield_reason = "chatstore_activity"
+                    elif held_s >= UMBRELLA_GUARD_MAX_HOLD_SEC:
+                        yield_reason = f"max_hold({held_s:.1f}s)"
+                    elif outcome.get("outcome") in ("retry", "failed", "deferred_needs_focus"):
+                        yield_reason = f"outcome:{outcome.get('outcome')}"
+                    if yield_reason:
+                        _release_umbrella_guard()
+                        summary["yielded_for_gemini_allow"] = True
+                        log(f"QUEUE guard-yield reason={yield_reason} held={held_s:.1f}s")
+                        break
                 if outcome.get("outcome") in ("quota", "deferred_user_draft", "deferred_needs_focus"):
                     if outcome.get("outcome") == "quota":
                         summary["blocked_by"] = ["quota_exhausted"]
@@ -12475,18 +12527,7 @@ def drain(opts: Options) -> dict[str, Any]:
                     if not has_ready_aux:
                         break
         finally:
-            if umbrella_guard_id is not None and guard is not None:
-                with contextlib.suppress(Exception):
-                    guard.cmd_end(argparse.Namespace(id=umbrella_guard_id))
-            if guard is not None:
-                with contextlib.suppress(Exception):
-                    gpaths = guard.get_paths()
-                    with guard.state_lock(gpaths["lock_file"]):
-                        gst = guard.load_state(gpaths["queue_file"])
-                        guard.prune_stale(gst, now=time.time())
-                        if not gst.get("tasks") and (gst.get("paused_by_guard") or guard.is_guard_owned_stop_file(gpaths["stop_file"])):
-                            guard.finalize_empty_queue(gst, gpaths["stop_file"])
-                            guard.save_state(gpaths["queue_file"], gst)
+            _release_umbrella_guard()
     return summary
 
 

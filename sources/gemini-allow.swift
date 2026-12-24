@@ -1873,6 +1873,12 @@ struct ConversationWatermark: Equatable {
     }
 }
 
+func preferredSidebarIdForChat(uuid: String, robinId: String) -> String {
+    if uuid.hasPrefix("c_") { return "sidebar.conversation.\(uuid)" }
+    if !robinId.isEmpty { return "sidebar.conversation.\(robinId)" }
+    return "sidebar.conversation.\(uuid)"
+}
+
 final class ChatStoreMetaObserver {
     private let geminiCacheBase: String
     private var lastRefreshTime: Date = .distantPast
@@ -2034,7 +2040,7 @@ final class ChatStoreMetaObserver {
                     let uuid = String(cString: cUuid)
                     let robinId = String(cString: cRobin)
                     if !uuid.isEmpty && !robinId.isEmpty {
-                        newRobinMap[robinId] = "sidebar.conversation.\(robinId)"
+                        newRobinMap[robinId] = preferredSidebarIdForChat(uuid: uuid, robinId: robinId)
                     }
                 }
                 sqlite3_finalize(stmt)
@@ -2229,7 +2235,7 @@ final class ChatStoreMetaObserver {
                         primaryWm = wm
                     }
                     if let wm = primaryWm {
-                        let logSid = sidebarIds.last ?? sidebarIds[0]
+                        let logSid = preferredSidebarIdForChat(uuid: chat.uuid, robinId: chat.robinId)
                         let sInfo = firedShortTurnIdx.map { " shortUserIdx=\($0)" } ?? ""
                         if let rx = reindexLogged {
                             log("META_EVENT reindex [\(logSid)] prevIdx=\(rx.prevIdx) -> idx=\(rx.curIdx) lastUpdDelta=\(String(format: "%.1f", rx.deltaSec))s\(sInfo)")
@@ -3611,7 +3617,8 @@ func scanWindow(
                     result.resumeCandidates.append((el, ident, name, rf.origin))
                 }
 
-                if (remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled) && ident.hasPrefix("sidebar.conversation.") && !isSidebarInProgress(name) {
+                let isPriorityReconnect = priorityConvIds.contains(ident)
+                if (remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled) && ident.hasPrefix("sidebar.conversation.") && (!isSidebarInProgress(name) || isPriorityReconnect) {
                     if ((remoteReconnectEnabled && isRemoteReconnectAllowedTitle(name))
                         || (assistantReconnectEnabled && isAssistantReconnectAllowedTitle(name))
                         || (remoteRestartEnabled && isRemoteRestartAllowedTitle(name))) {
@@ -5742,6 +5749,9 @@ func nativeRenameConversationAX(
         didElevateFocus: &didElevateFocus,
         expectDialog: true
     ) else {
+        if axNoFocusStealEnabled && !app.isActive {
+            return ["ok": false, "status": "failed", "code": "needs_focus", "error": "context menu Rename/重命名 requires focus (no-focus-steal)"]
+        }
         return ["ok": false, "status": "failed", "code": "menu_not_found", "error": "context menu Rename/重命名 not found"]
     }
 
@@ -5995,6 +6005,9 @@ func nativeDeleteConversationAX(
         didElevateFocus: &didElevateFocus,
         expectDialog: true
     ) else {
+        if axNoFocusStealEnabled && !app.isActive {
+            return ["ok": false, "status": "failed", "code": "needs_focus", "error": "context menu Delete/删除 requires focus (no-focus-steal)"]
+        }
         return ["ok": false, "status": "failed", "code": "menu_not_found", "error": "context menu Delete/删除 not found"]
     }
     let deletePreferredLabels = ["删除", "刪除", "Delete", "永久删除", "永久刪除", "确认", "確認", "Confirm", "确定", "確定", "OK"]
@@ -11675,6 +11688,11 @@ func runQuotaSelfTest() -> Bool {
             && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: false),
         "H86 KEEP_AWAKE_MODE 解析与 AC/STOP 防休眠断言条件判定精确"
     )
+    check(
+        preferredSidebarIdForChat(uuid: "c_3c066c9958776141", robinId: "c_33aa0c83442a2948") == "sidebar.conversation.c_3c066c9958776141"
+            && preferredSidebarIdForChat(uuid: "uuid-any-1", robinId: "c_1234567890abcdef") == "sidebar.conversation.c_1234567890abcdef",
+        "E48 preferredSidebarIdForChat 优先使用 Gemini 1.159 真实 c_* 会话 UUID 并兼容旧 uuid-*"
+    )
 
     if failures.isEmpty {
         print("selftest-quota: \(checks) checks PASSED")
@@ -11984,6 +12002,11 @@ func runEventsSelfTest() -> Bool {
             && shouldHoldKeepAwakeAssertion(mode: .system, acOnly: true, onACPower: true, isStopped: false)
             && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: false),
         "H86 KEEP_AWAKE_MODE 解析与 AC/STOP 防休眠断言条件判定精确"
+    )
+    check(
+        preferredSidebarIdForChat(uuid: "c_3c066c9958776141", robinId: "c_33aa0c83442a2948") == "sidebar.conversation.c_3c066c9958776141"
+            && preferredSidebarIdForChat(uuid: "uuid-any-1", robinId: "c_1234567890abcdef") == "sidebar.conversation.c_1234567890abcdef",
+        "E48 preferredSidebarIdForChat 优先使用 Gemini 1.159 真实 c_* 会话 UUID 并兼容旧 uuid-*"
     )
 
     if failures.isEmpty {
@@ -12575,6 +12598,11 @@ func runHealthAndMountSelfTest() -> Bool {
             && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: false),
         "H86 KEEP_AWAKE_MODE 解析与 AC/STOP 防休眠断言条件判定精确"
     )
+    check(
+        preferredSidebarIdForChat(uuid: "c_3c066c9958776141", robinId: "c_33aa0c83442a2948") == "sidebar.conversation.c_3c066c9958776141"
+            && preferredSidebarIdForChat(uuid: "uuid-any-1", robinId: "c_1234567890abcdef") == "sidebar.conversation.c_1234567890abcdef",
+        "E48 preferredSidebarIdForChat 优先使用 Gemini 1.159 真实 c_* 会话 UUID 并兼容旧 uuid-*"
+    )
 
     if failures.isEmpty {
         print("selftest-health: \(checks) checks PASSED")
@@ -12962,6 +12990,11 @@ func runModelSelectorSelfTest() -> Bool {
             && shouldHoldKeepAwakeAssertion(mode: .system, acOnly: true, onACPower: true, isStopped: false)
             && shouldHoldKeepAwakeAssertion(mode: .display, acOnly: true, onACPower: true, isStopped: false),
         "H86 KEEP_AWAKE_MODE 解析与 AC/STOP 防休眠断言条件判定精确"
+    )
+    check(
+        preferredSidebarIdForChat(uuid: "c_3c066c9958776141", robinId: "c_33aa0c83442a2948") == "sidebar.conversation.c_3c066c9958776141"
+            && preferredSidebarIdForChat(uuid: "uuid-any-1", robinId: "c_1234567890abcdef") == "sidebar.conversation.c_1234567890abcdef",
+        "E48 preferredSidebarIdForChat 优先使用 Gemini 1.159 真实 c_* 会话 UUID 并兼容旧 uuid-*"
     )
 
     if failures.isEmpty {

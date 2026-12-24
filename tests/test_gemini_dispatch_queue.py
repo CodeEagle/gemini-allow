@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -462,6 +463,81 @@ class QueueTests(unittest.TestCase):
         blocks = q.load_active_model_blocks()
         self.assertIn("__default__", blocks)
         self.assertEqual(blocks["__default__"]["reason"], "quota_exhausted")
+
+    def test_drain_yields_umbrella_guard_when_chatstore_updates(self) -> None:
+        w1 = self.base / "wt_y1"
+        w2 = self.base / "wt_y2"
+        w1.mkdir(parents=True, exist_ok=True)
+        w2.mkdir(parents=True, exist_ok=True)
+        _, r1 = q.cmd_add(add_args(title="[进行中][Demo]Yield1", dir=str(w1), prompt="y1"))
+        _, r2 = q.cmd_add(add_args(title="[进行中][Demo]Yield2", dir=str(w2), prompt="y2"))
+        stop_file = self.base / "STOP"
+        guard_calls: list[str] = []
+
+        class FakeGuard:
+            @staticmethod
+            def get_paths():
+                return {"lock_file": self.base / "g.lock", "queue_file": self.base / "g.json", "stop_file": stop_file}
+
+            @staticmethod
+            @contextlib.contextmanager
+            def state_lock(_p):
+                yield
+
+            @staticmethod
+            def load_state(_p):
+                return {"tasks": [], "paused_by_guard": False}
+
+            @staticmethod
+            def prune_stale(_st, now=0.0):
+                pass
+
+            @staticmethod
+            def is_guard_owned_stop_file(_sf):
+                return False
+
+            @staticmethod
+            def finalize_empty_queue(_st, _sf):
+                pass
+
+            @staticmethod
+            def save_state(_p, _st):
+                pass
+
+            @staticmethod
+            def cmd_begin(_ns):
+                guard_calls.append("begin")
+                stop_file.write_text("1", encoding="utf-8")
+                return {"blocked_by_quota": False}
+
+            @staticmethod
+            def cmd_heartbeat(_ns):
+                guard_calls.append("hb")
+
+            @staticmethod
+            def cmd_end(_ns):
+                guard_calls.append("end")
+                stop_file.unlink(missing_ok=True)
+
+        mtimes = iter([100.0, 105.0])
+
+        def fake_native(job, pfile, opts):
+            return 0, json.dumps({"status": "dispatched", "conversation_id": f"c_{job['id']}", "renamed": True})
+
+        with (
+            mock.patch.object(q, "guard", FakeGuard),
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "native_ax_dispatch_executor", side_effect=fake_native),
+            mock.patch.object(q, "_latest_chatstore_mtime", side_effect=lambda: next(mtimes, 105.0)),
+        ):
+            summary = q.drain(q.Options(max_jobs=5, use_guard=True, use_agent_display=False, backend="native-ax"))
+
+        self.assertEqual(len(summary["processed"]), 1)
+        self.assertTrue(summary.get("yielded_for_gemini_allow"))
+        self.assertIn("end", guard_calls)
+        self.assertFalse(stop_file.exists())
+        self.assertTrue(q.job_file(self.root, "done", r1["id"]).exists())
+        self.assertTrue(q.job_file(self.root, "pending", r2["id"]).exists())
 
     def test_idle_gate_and_urgent_bypass(self):
         self.add()
