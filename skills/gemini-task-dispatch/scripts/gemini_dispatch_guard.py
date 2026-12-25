@@ -183,9 +183,11 @@ def prune_stale(state: dict[str, Any], now: float | None = None) -> list[str]:
 
 
 def write_stop_file(stop_file: Path) -> None:
-    """Create the gemini-allow STOP marker file."""
+    """Create the gemini-allow STOP marker file atomically."""
     stop_file.parent.mkdir(parents=True, exist_ok=True)
-    stop_file.write_text("paused_by=gemini-dispatch-guard\n", encoding="utf-8")
+    tmp = stop_file.with_name(f".{stop_file.name}.{os.getpid()}.tmp")
+    tmp.write_text("paused_by=gemini-dispatch-guard\n", encoding="utf-8")
+    os.replace(tmp, stop_file)
 
 
 def is_guard_owned_stop_file(stop_file: Path) -> bool:

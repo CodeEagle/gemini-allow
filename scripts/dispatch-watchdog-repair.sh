@@ -81,14 +81,26 @@ try:
     proc = d.get("processed") or []
     blocked = d.get("blocked_by") or []
     ok = any(p.get("outcome") in ("dispatched", "renamed", "deleted") for p in proc)
-    quota = any("quota" in str(b) for b in blocked)
-    print("yes" if (ok or quota) else "no")
+    external_gate = any(("quota" in str(b) or "screen_locked" in str(b)) for b in blocked)
+    if ok:
+        print("dispatched")
+    elif external_gate:
+        print("external_gate")
+    else:
+        print("no")
 except Exception:
     print("no")
 ' "$DRAIN_OUT" 2>/dev/null || echo "no")"
 
-if [ "$PROCESSED_OK" = "yes" ]; then
-    log "resolved deterministically (dispatched or quota-paused); skipping agy repair"
+if [ "$PROCESSED_OK" = "dispatched" ]; then
+    rm -f "$ALERT_FILE"
+    log "resolved deterministically (dispatched); cleared alert and skipping agy repair"
+    exit 0
+fi
+
+if [ "$PROCESSED_OK" = "external_gate" ]; then
+    rm -f "$ALERT_FILE"
+    log "gated by external OS/quota condition (quota or screen_locked with AX unreadable); cleared alert and skipping agy repair"
     exit 0
 fi
 

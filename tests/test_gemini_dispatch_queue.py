@@ -325,6 +325,25 @@ class QueueTests(unittest.TestCase):
             self.assertNotIn("--allow-focus-steal", calls[0])
             self.assertFalse(q.should_fallback_native_ax_to_cua("auto", "ax_failed"))
 
+    def test_screen_locked_mid_drain_no_chat_window_defers_without_burning_attempt(self) -> None:
+        def fake_ax_no_chat_win(args: list[str], timeout_s: float = 25.0):
+            return 1, {"ok": False, "code": "no_chat_window", "error": "no readable Gemini.app chat window"}, ""
+
+        with (
+            mock.patch.object(q, "probe_screen_locked", return_value=True),
+            mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_ax_no_chat_win),
+        ):
+            rc, data, _, deferred_focus = q._run_gemini_allow_with_focus_policy(
+                ["--ax-dispatch", "--dir", str(self.workdir)],
+                {"id": "q_locked_no_chat_win"},
+                timeout_s=10.0,
+            )
+            self.assertEqual(rc, 1)
+            self.assertTrue(deferred_focus)
+            self.assertEqual(data.get("status"), "deferred_needs_focus")
+            self.assertEqual(data.get("code"), "no_chat_window")
+            self.assertIn("screen_locked:", str(data.get("detail") or ""))
+
     def test_model_quota_blocks_same_model_but_allows_other_models_even_with_ignore_quota(self) -> None:
         parser = q.build_parser()
         q.cmd_config(parser.parse_args(["config", "--ignore-quota", "on"]))
@@ -4911,6 +4930,11 @@ class RelayAndPerfFixesTests(unittest.TestCase):
 
 
 class NativeAXBackendTests(unittest.TestCase):
+    def setUp(self) -> None:
+        p = mock.patch.object(q, "probe_screen_locked", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_auto_prefers_native_ax_without_cua_and_falls_back_when_absent(self) -> None:
         with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
              mock.patch.object(q, "resolve_cua_bin", return_value=None):
@@ -6457,6 +6481,11 @@ class TestGemini1159FolderDialogCompatibility(unittest.TestCase):
 
 
 class TestAutoCleanupAndSidebarReconcile(unittest.TestCase):
+    def setUp(self) -> None:
+        p = mock.patch.object(q, "probe_screen_locked", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_cmd_add_auto_enqueues_project_terminal_cleanup_and_dedupes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
             repo = Path(tmp) / "ProjAlpha"

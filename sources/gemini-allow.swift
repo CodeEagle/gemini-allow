@@ -705,6 +705,29 @@ func parseKeepAwakeMode(_ raw: String?) -> KeepAwakeMode {
     }
 }
 
+func isGuardOwnedStopFileContent(_ raw: String) -> Bool {
+    return raw.contains("paused_by=gemini-dispatch-guard")
+}
+
+func isManualUserStopFile(at stopFilePath: String, guardQueueFilePath: String? = nil) -> Bool {
+    guard FileManager.default.fileExists(atPath: stopFilePath) else { return false }
+    if let qPath = guardQueueFilePath,
+       let data = try? Data(contentsOf: URL(fileURLWithPath: qPath)),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        if (obj["manual_stop_preexisting"] as? Bool) == true {
+            return true
+        }
+        if (obj["paused_by_guard"] as? Bool) == true {
+            return false
+        }
+    }
+    if let content = try? String(contentsOfFile: stopFilePath, encoding: .utf8),
+       isGuardOwnedStopFileContent(content) {
+        return false
+    }
+    return true
+}
+
 func shouldHoldKeepAwakeAssertion(mode: KeepAwakeMode, acOnly: Bool, onACPower: Bool, isStopped: Bool) -> Bool {
     if mode == .off || isStopped { return false }
     if acOnly && !onACPower { return false }
@@ -11575,12 +11598,55 @@ func canPerformCrossChatSwitch(now: Date, lastSwitchAt: Date, minGapSec: Double)
     return now.timeIntervalSince(lastSwitchAt) >= minGapSec
 }
 
+func isMacScreenLockedCG() -> Bool {
+    guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
+          let raw = dict["CGSSessionScreenIsLocked"] else {
+        return false
+    }
+    if let b = raw as? Bool { return b }
+    if let n = raw as? NSNumber { return n.boolValue }
+    return false
+}
+
+func isAllowScreenLockedEnabled(
+    queueCfg: [String: Any],
+    env: [String: String] = ProcessInfo.processInfo.environment
+) -> Bool {
+    if let rawEnv = env["GEMINI_QUEUE_ALLOW_SCREEN_LOCKED"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       !rawEnv.isEmpty {
+        if ["1", "true", "yes", "on"].contains(rawEnv) { return true }
+        if ["0", "false", "no", "off"].contains(rawEnv) { return false }
+    }
+    if let cfgBool = queueCfg["allow_screen_locked"] as? Bool {
+        return cfgBool
+    }
+    return true
+}
+
+func isNativeGeminiSidebarReadableWhileLockedAX() -> Bool {
+    guard let app = ensureGeminiRunningAX(allowLaunch: false) else { return false }
+    let axApp = AXUIElementCreateApplication(app.processIdentifier)
+    AXUIElementSetMessagingTimeout(axApp, 1.0)
+    guard let picked = findMainChatWindowAX(in: axApp, preferSecondary: false) else {
+        return false
+    }
+    let sidebarWin = pickWindowWithVisibleSidebarAX(in: axApp, preferred: picked.window)
+    return !listSidebarRowsAX(in: sidebarWin).isEmpty
+}
+
+func defaultWatchdogScreenLockGated(queueCfg: [String: Any]) -> Bool {
+    guard isMacScreenLockedCG() else { return false }
+    guard isAllowScreenLockedEnabled(queueCfg: queueCfg) else { return true }
+    return !isNativeGeminiSidebarReadableWhileLockedAX()
+}
+
 enum DispatchWatchdogDecision: Equatable {
     case disabled
     case empty
     case running
     case quotaPaused
     case manualStop
+    case screenLocked
     case guardActive
     case guardYieldCooldown
     case fullCapacity(openCount: Int, maxOpen: Int, needsReconcile: Bool)
@@ -11605,6 +11671,7 @@ final class DispatchQueueWatchdog {
     private let trackerBinPath: String
     private let repairCmd: String
     private let realHome: String
+    private let screenLockGateProbe: ([String: Any]) -> Bool
 
     private let stateLock = NSLock()
     private var activeProcess: Process? = nil
@@ -11615,6 +11682,8 @@ final class DispatchQueueWatchdog {
     private var lastEscalateAt: Date = .distantPast
     private var lastReconcileAt: Date = .distantPast
     private var lastObservedDoneMtime: Date = .distantPast
+    private var wasScreenLockGated: Bool = false
+    private var loggedScreenLockGate: Bool = false
     private(set) var stallSince: Date? = nil
     private var fullCapSince: Date? = nil
     private(set) var lastActionableIds: [String] = []
@@ -11635,7 +11704,8 @@ final class DispatchQueueWatchdog {
         guardBinPath: String = dispatchGuardBinPath,
         trackerBinPath: String = dispatchTrackerBinPath,
         repairCmd: String = dispatchWatchdogRepairCmd,
-        realHome: String = home
+        realHome: String = home,
+        screenLockGateProbe: @escaping ([String: Any]) -> Bool = defaultWatchdogScreenLockGated
     ) {
         self.enabled = enabled
         self.checkIntervalSec = max(1.0, checkIntervalSec)
@@ -11651,6 +11721,7 @@ final class DispatchQueueWatchdog {
         self.trackerBinPath = trackerBinPath
         self.repairCmd = repairCmd
         self.realHome = realHome
+        self.screenLockGateProbe = screenLockGateProbe
     }
 
     private var pendingDir: String { stateDir + "/dispatch-queue/pending" }
@@ -11718,10 +11789,18 @@ final class DispatchQueueWatchdog {
     }
 
     private func inspectGuardState(nowTs: TimeInterval) -> (hasActive: Bool, hasZombie: Bool, pausedByGuard: Bool) {
+        let guardOwnedStop: Bool = {
+            guard FileManager.default.fileExists(atPath: stopFilePath),
+                  let content = try? String(contentsOfFile: stopFilePath, encoding: .utf8) else {
+                return false
+            }
+            return isGuardOwnedStopFileContent(content)
+        }()
         guard let obj = readJsonDict(at: guardQueuePath) else {
-            return (false, false, false)
+            return (false, guardOwnedStop, guardOwnedStop)
         }
-        let pausedByGuard = (obj["paused_by_guard"] as? Bool) ?? false
+        let pausedByGuard = ((obj["paused_by_guard"] as? Bool) ?? false) || guardOwnedStop
+        let manualPreexisting = (obj["manual_stop_preexisting"] as? Bool) ?? false
         let tasks = (obj["tasks"] as? [[String: Any]]) ?? []
         var active = false
         var expired = false
@@ -11740,7 +11819,7 @@ final class DispatchQueueWatchdog {
                 expired = true
             }
         }
-        let hasZombie = !active && (expired || pausedByGuard)
+        let hasZombie = !active && !manualPreexisting && (expired || pausedByGuard)
         return (active, hasZombie, pausedByGuard)
     }
 
@@ -11802,6 +11881,19 @@ final class DispatchQueueWatchdog {
             stallSince = nil
             fullCapSince = nil
             return .manualStop
+        }
+
+        if screenLockGateProbe(queueCfg) {
+            wasScreenLockGated = true
+            stallSince = nil
+            fullCapSince = nil
+            lastActionableIds = []
+            clearAlertIfPresent()
+            return .screenLocked
+        }
+        if wasScreenLockGated {
+            wasScreenLockGated = false
+            lastKickAt = .distantPast
         }
 
         // O(1) progress tracking via done/ directory mtime
@@ -12042,6 +12134,16 @@ final class DispatchQueueWatchdog {
     func tickIfNeeded(now: Date = Date(), quotaPaused: Bool, geminiRunning: Bool = true) -> DispatchWatchdogDecision {
         let decision = evaluate(now: now, quotaPaused: quotaPaused)
         let fm = FileManager.default
+        if decision == .screenLocked {
+            if !loggedScreenLockGate {
+                loggedScreenLockGate = true
+                log("DISPATCH_WATCHDOG_LOCKED 检测到屏幕已锁定且 Gemini.app AX 树不可读，静默等待解锁（不累计停滞告警）")
+            }
+            return decision
+        } else if loggedScreenLockGate && !wasScreenLockGated {
+            loggedScreenLockGate = false
+            log("DISPATCH_WATCHDOG_UNLOCKED 屏幕锁或 AX 可读性已恢复，恢复派发队列巡检")
+        }
         switch decision {
         case .kick(let pendingCount, let actionableCount, let stallSec, let pruneZombieGuard):
             lastKickAt = now
@@ -13857,7 +13959,8 @@ func runHealthAndMountSelfTest() -> Bool {
         guardBinPath: "/nonexistent/guard",
         trackerBinPath: "/nonexistent/tracker",
         repairCmd: "",
-        realHome: wdTmpDir
+        realHome: wdTmpDir,
+        screenLockGateProbe: { _ in false }
     )
     let wdD1 = wd.evaluate(now: wdNow, quotaPaused: true, bypassCheckInterval: true)
     let wdD2 = wd.evaluate(now: wdNow.addingTimeInterval(2), quotaPaused: false, bypassCheckInterval: true)
@@ -13936,6 +14039,56 @@ func runHealthAndMountSelfTest() -> Bool {
             && !shouldTriggerPostQuotaAllowSweep(wasQuotaPaused: true, isQuotaPaused: true)
             && !shouldTriggerPostQuotaAllowSweep(wasQuotaPaused: false, isQuotaPaused: true),
         "H96 限额状态从暂停恢复为可用时精确触发一次待允许会话补扫"
+    )
+
+    // H97: KEEP_AWAKE 不被派发守卫临时 STOP 误释放 + 锁屏 AX 不可读时 Watchdog 静默清告警并在解锁后立即恢复 Kick
+    let guardStopFile = wdTmpDir + "/STOP_GUARD"
+    let guardQueueFile = wdTmpDir + "/guard-state-test.json"
+    try? "paused_by=gemini-dispatch-guard\n".write(toFile: guardStopFile, atomically: true, encoding: .utf8)
+    try? "{\"paused_by_guard\":true,\"manual_stop_preexisting\":false,\"tasks\":[{\"id\":\"g1\",\"expires_at\":1999999999}]}".write(toFile: guardQueueFile, atomically: true, encoding: .utf8)
+    let guardStopIsManual = isManualUserStopFile(at: guardStopFile, guardQueueFilePath: guardQueueFile)
+    try? "manual_user_pause\n".write(toFile: guardStopFile, atomically: true, encoding: .utf8)
+    try? "{\"paused_by_guard\":false,\"manual_stop_preexisting\":false,\"tasks\":[]}".write(toFile: guardQueueFile, atomically: true, encoding: .utf8)
+    let manualStopIsManual = isManualUserStopFile(at: guardStopFile, guardQueueFilePath: guardQueueFile)
+    try? wdFM.removeItem(atPath: guardStopFile)
+    try? wdFM.removeItem(atPath: guardQueueFile)
+    try? wdFM.removeItem(atPath: wdTmpDir + "/gemini-dispatched-tasks.json")
+
+    var simulatedLocked = true
+    let wdLock = DispatchQueueWatchdog(
+        enabled: true,
+        checkIntervalSec: 1.0,
+        kickCooldownSec: 60.0,
+        healSec: 300.0,
+        escalateSec: 600.0,
+        escalateCooldownSec: 600.0,
+        stateDir: wdTmpDir,
+        stopFilePath: wdStop,
+        ignoreQuotaMarkerFile: wdIgnoreQuota,
+        queueBinPath: "/nonexistent/queue",
+        guardBinPath: "/nonexistent/guard",
+        trackerBinPath: "/nonexistent/tracker",
+        repairCmd: "",
+        realHome: wdTmpDir,
+        screenLockGateProbe: { _ in simulatedLocked }
+    )
+    let staleAlertPath = wdTmpDir + "/dispatch-stall-alert.json"
+    try? "{\"stall_sec\":612}".write(toFile: staleAlertPath, atomically: true, encoding: .utf8)
+    let wdLocked1 = wdLock.evaluate(now: wdNow, quotaPaused: false, bypassCheckInterval: true)
+    let wdLocked2 = wdLock.evaluate(now: wdNow.addingTimeInterval(700), quotaPaused: false, bypassCheckInterval: true)
+    let alertClearedOnLock = !wdFM.fileExists(atPath: staleAlertPath)
+    let stallNilWhileLocked = (wdLock.stallSince == nil)
+    simulatedLocked = false
+    let wdUnlockedKick = wdLock.evaluate(now: wdNow.addingTimeInterval(705), quotaPaused: false, bypassCheckInterval: true)
+    check(
+        !guardStopIsManual
+            && manualStopIsManual
+            && wdLocked1 == .screenLocked
+            && wdLocked2 == .screenLocked
+            && alertClearedOnLock
+            && stallNilWhileLocked
+            && wdUnlockedKick == .kick(pendingCount: 1, actionableCount: 1, stallSec: 0, pruneZombieGuard: false),
+        "H97 派发守卫临时 STOP 不误释放 KEEP_AWAKE，且锁屏 AX 不可读时看门狗静默清告警、解锁后立即恢复 Kick"
     )
 
     if failures.isEmpty {
@@ -15598,12 +15751,13 @@ var lastTickChatWinCount = 0
 let appHealthMonitor = AppHealthMonitor()
 let dispatchWatchdog = DispatchQueueWatchdog()
 let fileEventMonitor = FileEventWakeupMonitor()
+let guardQueueStatePath = dispatchStateDir + "/gemini-dispatch-queue.json"
 let powerAssertionManager = PowerAssertionManager()
 let configuredKeepAwakeMode = parseKeepAwakeMode(keepAwakeModeRaw)
 powerAssertionManager.sync(
     mode: configuredKeepAwakeMode,
     acOnly: keepAwakeAcOnlyEnabled,
-    isStopped: FileManager.default.fileExists(atPath: stopPath)
+    isStopped: isManualUserStopFile(at: stopPath, guardQueueFilePath: guardQueueStatePath)
 )
 var nextTickDbDirty = false
 var nextTickDiagDirty = false
@@ -15613,9 +15767,11 @@ while true {
     lastTickHadAction = false
     lastTickChatWinCount = 0
     if shouldYieldToDispatchOrStop() {
-        if FileManager.default.fileExists(atPath: stopPath) {
-            powerAssertionManager.sync(mode: configuredKeepAwakeMode, acOnly: keepAwakeAcOnlyEnabled, isStopped: true)
-        }
+        powerAssertionManager.sync(
+            mode: configuredKeepAwakeMode,
+            acOnly: keepAwakeAcOnlyEnabled,
+            isStopped: isManualUserStopFile(at: stopPath, guardQueueFilePath: guardQueueStatePath)
+        )
         writePausedAck()
         if !paused {
             log("PAUSED：STOP 文件或派发队列运行中，完全静默礼让")
@@ -15650,6 +15806,11 @@ while true {
             pausedStartedAt = nil
         }
         log("RESUME：STOP 文件已删除且派发队列空闲")
+        powerAssertionManager.sync(
+            mode: configuredKeepAwakeMode,
+            acOnly: keepAwakeAcOnlyEnabled,
+            isStopped: isManualUserStopFile(at: stopPath, guardQueueFilePath: guardQueueStatePath)
+        )
         postResumeSettleUntil = resumeNow.addingTimeInterval(2.5)
         paused = false
     }
@@ -16882,7 +17043,7 @@ while true {
         powerAssertionManager.sync(
             mode: configuredKeepAwakeMode,
             acOnly: keepAwakeAcOnlyEnabled,
-            isStopped: FileManager.default.fileExists(atPath: stopPath)
+            isStopped: isManualUserStopFile(at: stopPath, guardQueueFilePath: guardQueueStatePath)
         )
     }
     if ticks % 120 == 0 {

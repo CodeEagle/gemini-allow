@@ -9565,7 +9565,7 @@ def _run_gemini_allow_with_focus_policy(
                 err,
                 True,
             )
-    elif rc != 0 and code in ("empty_ax_tree", "no_window") and probe_screen_locked():
+    elif rc != 0 and code in ("empty_ax_tree", "no_window", "no_chat_window") and probe_screen_locked():
         return (
             1,
             {
