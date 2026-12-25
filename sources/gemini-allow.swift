@@ -83,6 +83,8 @@ let ignoreQuotaMarkerPath = home + "/.gemini-allow.IGNORE_QUOTA"
 let queueConfigPath = home + "/.local/state/gemini-dispatch/queue-config.json"
 let restartStatePath = home + "/.gemini-allow.restart-state.json"
 let dispatchStateDir = home + "/.local/state/gemini-dispatch"
+let daemonLockPath = dispatchStateDir + "/gemini-allow-daemon.lock"
+var daemonLockFD: Int32 = -1
 let dispatchQueueRunningDir = dispatchStateDir + "/dispatch-queue/running"
 let pausedAckPath = dispatchStateDir + "/gemini-allow.paused"
 let logPath = home + "/Library/Logs/gemini-allow.log"
@@ -110,7 +112,7 @@ let ensureWindowFlag = CommandLine.arguments.contains("--ensure-window")
 let axRenameFlag = CommandLine.arguments.contains("--ax-rename")
 let axDeleteFlag = CommandLine.arguments.contains("--ax-delete")
 let axDispatchFlag = CommandLine.arguments.contains("--ax-dispatch")
-let hasNativeAXSubcommand = (sidebarScrollArg != nil) || listSidebarFlag || axRenameFlag || axDeleteFlag || axDispatchFlag
+let hasNativeAXSubcommand = (sidebarScrollArg != nil) || listSidebarFlag || ensureWindowFlag || axRenameFlag || axDeleteFlag || axDispatchFlag
 
 // 默认值，实际从 ~/.gemini-allow.conf 读取；改配置不必重编译。支持用 `|` 分隔多个匹配特征。
 var allowNeedleRaw = "允许，键盘快捷键为 Command Return|允许, keyboard shortcut Command Return|允许，keyboard shortcut Command Return|允许一次，键盘快捷键为 Command Return|允许一次, keyboard shortcut Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|继续, keyboard shortcut Command Return|继续，keyboard shortcut Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Allow once，键盘快捷键为 Command Return|Continue, keyboard shortcut Command Return|Continue，键盘快捷键为 Command Return"
@@ -430,8 +432,36 @@ func log(_ msg: String) {
     }
 }
 
+func tryAcquireDaemonSingleInstanceLock(at lockPath: String) -> Int32? {
+    let parentDir = (lockPath as NSString).deletingLastPathComponent
+    if !parentDir.isEmpty {
+        try? FileManager.default.createDirectory(atPath: parentDir, withIntermediateDirectories: true)
+    }
+    let fd = open(lockPath, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+    guard fd >= 0 else { return nil }
+    if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        close(fd)
+        return nil
+    }
+    let pidText = "\(getpid())\n"
+    _ = ftruncate(fd, 0)
+    _ = lseek(fd, 0, SEEK_SET)
+    pidText.withCString { ptr in
+        _ = write(fd, ptr, strlen(ptr))
+    }
+    return fd
+}
+
+func releaseDaemonSingleInstanceLock(_ fd: inout Int32) {
+    guard fd >= 0 else { return }
+    _ = flock(fd, LOCK_UN)
+    close(fd)
+    fd = -1
+}
+
 func restartSelf(after seconds: TimeInterval) -> Never {
     Thread.sleep(forTimeInterval: seconds)
+    releaseDaemonSingleInstanceLock(&daemonLockFD)
     if isLaunchd {
         // 交由 launchd KeepAlive 拉起全新 PID，避免同进程内 AXIsProcessTrusted() 缓存死锁
         exit(1)
@@ -12743,6 +12773,20 @@ func runHealthAndMountSelfTest() -> Bool {
         "H89 直接「请重新上线」与「发『重新上线』」CTA 精确命中且严格拒绝否定句"
     )
 
+    let h90LockFile = NSTemporaryDirectory() + "gemini-allow-daemon-lock-selftest-\(getpid())-\(UUID().uuidString).lock"
+    defer { try? FileManager.default.removeItem(atPath: h90LockFile) }
+    var h90Fd1 = tryAcquireDaemonSingleInstanceLock(at: h90LockFile) ?? -1
+    let h90FirstAcquired = (h90Fd1 >= 0)
+    let h90SecondBlocked = (tryAcquireDaemonSingleInstanceLock(at: h90LockFile) == nil)
+    releaseDaemonSingleInstanceLock(&h90Fd1)
+    var h90Fd3 = tryAcquireDaemonSingleInstanceLock(at: h90LockFile) ?? -1
+    let h90ReacquiredAfterRelease = (h90Fd3 >= 0)
+    releaseDaemonSingleInstanceLock(&h90Fd3)
+    check(
+        h90FirstAcquired && h90SecondBlocked && h90ReacquiredAfterRelease,
+        "H90 常驻守护单实例 flock(LOCK_EX|LOCK_NB) 排他互斥与释放后重获锁"
+    )
+
     if failures.isEmpty {
         print("selftest-health: \(checks) checks PASSED")
         return true
@@ -13584,6 +13628,18 @@ func handleRestartGeminiCLI() {
 }
 handleRestartGeminiCLI()
 
+let isResidentDaemonMode = !hasNativeAXSubcommand && !probe && (probeChatId == nil)
+if isResidentDaemonMode {
+    let envDaemonLock = (ProcessInfo.processInfo.environment["GEMINI_ALLOW_DAEMON_LOCK_PATH"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let resolvedDaemonLockPath = envDaemonLock.isEmpty ? daemonLockPath : envDaemonLock
+    guard let acquiredFD = tryAcquireDaemonSingleInstanceLock(at: resolvedDaemonLockPath) else {
+        print("[gemini-allow] resident daemon already running (lock held at \(resolvedDaemonLockPath)); exiting.")
+        fflush(stdout)
+        exit(0)
+    }
+    daemonLockFD = acquiredFD
+}
+
 rotateLogIfNeeded()
 
 // macOS 启动/登录瞬间 TCC 可能尚未就绪，AXIsProcessTrusted() 一旦在同进程返回 false 会被缓存。
@@ -13935,7 +13991,7 @@ func cliFlagValues(_ flag: String) -> [String] {
     return out
 }
 
-if listSidebarFlag || axRenameFlag || axDeleteFlag || axDispatchFlag {
+if listSidebarFlag || ensureWindowFlag || axRenameFlag || axDeleteFlag || axDispatchFlag {
     let isMutatingOp = axRenameFlag || axDeleteFlag || axDispatchFlag
     let allowEnsureWin = isMutatingOp || ensureWindowFlag
 
@@ -14022,6 +14078,14 @@ if listSidebarFlag || axRenameFlag || axDeleteFlag || axDispatchFlag {
                 "pid": app.processIdentifier,
                 "count": rows.count,
                 "rows": rows,
+            ])
+        }
+
+        if ensureWindowFlag && !axRenameFlag && !axDeleteFlag && !axDispatchFlag {
+            emitJSONAndExit([
+                "ok": true,
+                "pid": app.processIdentifier,
+                "ensured_window": true,
             ])
         }
 

@@ -2694,10 +2694,17 @@ def probe_native_ax_readable_when_locked() -> tuple[bool, str]:
     return False, detail
 
 
+def _safe_is_dir(p: Path) -> bool:
+    try:
+        return p.is_dir()
+    except OSError:
+        return False
+
+
 def _latest_chatstore_mtime() -> float:
     """Stat-only (<1ms) check for recent ChatInfo2.store / WAL writes from remote/assistant activity."""
     base = _real_user_home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini"
-    if not base.is_dir():
+    if not _safe_is_dir(base):
         return 0.0
     latest = 0.0
     with contextlib.suppress(OSError):
@@ -2968,7 +2975,11 @@ def eligible_jobs(
                 skipped[jid] = f"model_blocked:{bkey}:{breason}"
                 continue
             target_dir = norm_dir(str(job.get("dir") or ""))
-            if (opts.executor is None or job.get("wait_for_dir")) and target_dir and not Path(target_dir).is_dir():
+            if job.get("wait_for_dir"):
+                if target_dir and not Path(target_dir).is_dir():
+                    skipped[jid] = "dir_not_ready"
+                    continue
+            elif opts.executor is None and target_dir and not resolve_execution_mount_dir(job):
                 skipped[jid] = "dir_not_ready"
                 continue
             if target_dir in busy:
@@ -3035,12 +3046,71 @@ def _is_ignored_system_path(path_str: str) -> bool:
     return any(path_str == p or path_str.startswith(p + "/") for p in IGNORED_SYSTEM_PREFIXES)
 
 
+_WORKTREE_PLACEHOLDER_SLUGS = {"slug", "name", "xxx", "example", "branch", "worktree"}
+
+
+def _extract_unique_isolated_worktree_dir(prompt: str, directory: str) -> str:
+    """When --dir points to an existing main repo <repo> and prompt uniquely names <repo>-wt-<slug>, return that worktree path."""
+    repo_norm = norm_dir(directory)
+    if not repo_norm or not Path(repo_norm).is_dir():
+        return ""
+    if "-wt-" in Path(repo_norm).name:
+        return ""
+    home_str = norm_dir(str(_real_user_home()))
+    prefixes: list[tuple[str, str]] = [(repo_norm, repo_norm)]
+    if repo_norm.startswith(home_str + os.sep):
+        rel = repo_norm[len(home_str) + 1 :]
+        if rel:
+            prefixes.append((f"~/{rel}", repo_norm))
+
+    matched: list[str] = []
+    for raw_prefix, canon_prefix in prefixes:
+        pat = re.compile(rf"(?<![A-Za-z0-9_~/-]){re.escape(raw_prefix)}-wt-([A-Za-z0-9][A-Za-z0-9._-]*)")
+        for m in pat.finditer(prompt or ""):
+            slug = m.group(1).rstrip("._-")
+            if not slug or slug.lower() in _WORKTREE_PLACEHOLDER_SLUGS:
+                continue
+            cand = norm_dir(f"{canon_prefix}-wt-{slug}")
+            if cand and cand != repo_norm and cand not in matched:
+                matched.append(cand)
+    return matched[0] if len(matched) == 1 else ""
+
+
+def resolve_execution_mount_dir(job: dict[str, Any]) -> str:
+    """Resolve an existing physical directory to mount for execution while keeping job['dir'] as logical worktree mutex key."""
+    target_dir = norm_dir(str(job.get("dir") or ""))
+    if target_dir and Path(target_dir).is_dir():
+        return target_dir
+    for raw_ed in job.get("extra_dirs") or []:
+        ed = norm_dir(str(raw_ed))
+        if ed and Path(ed).is_dir():
+            return ed
+    home_str = norm_dir(str(_real_user_home()))
+    if bool(job.get("needs_home")) and home_str and Path(home_str).is_dir():
+        return home_str
+    if target_dir:
+        cur = Path(target_dir).parent
+        while cur != cur.parent:
+            cur_s = norm_dir(str(cur))
+            if cur_s in NON_ATTACHABLE_ROOTS:
+                break
+            under_home = bool(home_str and (cur_s == home_str or cur_s.startswith(home_str + os.sep)))
+            if not under_home and _is_ignored_system_path(cur_s):
+                break
+            if cur.is_dir():
+                return cur_s
+            cur = cur.parent
+    return ""
+
+
 def _infer_and_validate_job_dirs(
     prompt: str,
     directory: str,
     explicit_extra_dirs: list[str],
     needs_home: bool,
     allow_missing_dir: bool,
+    *,
+    wait_for_dir: bool = False,
 ) -> tuple[Optional[str], list[str], list[str]]:
     """Pre-flight validate --dir/--extra-dir/--no-home and auto-infer external dirs from prompt."""
     home_str = norm_dir(str(_real_user_home()))
@@ -3069,7 +3139,22 @@ def _infer_and_validate_job_dirs(
                 [],
             )
 
-    # 2) --dir existence check (auto-mkdir under ~/tasks/ or /tmp/)
+    # 2) Explicit --extra-dir existence check (evaluated first so valid extra_dirs can back deferred worktree creation)
+    merged_extra: list[str] = []
+    has_existing_extra_dir = False
+    for raw_ed in explicit_extra_dirs:
+        ed = norm_dir(raw_ed)
+        if not ed:
+            continue
+        ed_exists = Path(ed).is_dir()
+        if not ed_exists and not allow_missing_dir:
+            return f"extra_dir not found: {ed}", [], []
+        if ed_exists:
+            has_existing_extra_dir = True
+        if ed not in merged_extra:
+            merged_extra.append(ed)
+
+    # 3) --dir existence check (auto-mkdir under ~/tasks/ or /tmp/, or allow uncreated worktree when mountable parent exists)
     dir_path = Path(directory)
     if not dir_path.is_dir():
         is_auto_mkdir = (
@@ -3080,19 +3165,30 @@ def _infer_and_validate_job_dirs(
         )
         if is_auto_mkdir:
             dir_path.mkdir(parents=True, exist_ok=True)
-        elif not allow_missing_dir:
-            return f"dir not found: {directory}", [], []
-
-    # 3) Explicit --extra-dir existence check
-    merged_extra: list[str] = []
-    for raw_ed in explicit_extra_dirs:
-        ed = norm_dir(raw_ed)
-        if not ed:
-            continue
-        if not Path(ed).is_dir() and not allow_missing_dir:
-            return f"extra_dir not found: {ed}", [], []
-        if ed not in merged_extra:
-            merged_extra.append(ed)
+        else:
+            parent_path = dir_path.parent
+            parent_norm = norm_dir(str(parent_path)) if str(parent_path) else ""
+            parent_under_home = bool(
+                home_str and (parent_norm == home_str or parent_norm.startswith(home_str + os.sep))
+            )
+            under_home_existing_parent = (
+                needs_home
+                and directory.startswith(home_str + os.sep)
+                and parent_under_home
+                and parent_norm not in NON_ATTACHABLE_ROOTS
+                and parent_path.is_dir()
+            )
+            extra_dir_with_existing_parent = (
+                has_existing_extra_dir
+                and bool(parent_norm)
+                and parent_norm not in NON_ATTACHABLE_ROOTS
+                and parent_path.is_dir()
+            )
+            can_defer_worktree_creation = (not wait_for_dir) and (
+                under_home_existing_parent or extra_dir_with_existing_parent
+            )
+            if not allow_missing_dir and not can_defer_worktree_creation:
+                return f"dir not found: {directory}", [], []
 
     # 4) Scan prompt for external absolute paths outside ~ and auto-infer nearest existing dir
     candidates: list[str] = list(PROMPT_ABS_PATH_RE.findall(prompt))
@@ -3376,23 +3472,50 @@ def reconcile_sidebar_titles(
         rows = list(sidebar_rows)
 
     tasks_by_cid: dict[str, dict[str, Any]] = {}
+    eq_id_map: dict[str, set[str]] = {}
     if tracker is not None:
         with contextlib.suppress(Exception), _with_tracker_state_dir():
             paths = tracker.get_paths()
             ledger = tracker.load_ledger(paths["ledger_file"])
+            seed_ids: set[str] = set()
+            for r in rows:
+                rcid = str(r.get("conversation_id") or "").strip().replace("sidebar.conversation.", "", 1)
+                if rcid:
+                    seed_ids.add(rcid)
+            for t in ledger.get("tasks", []):
+                if isinstance(t, dict):
+                    for k in (t.get("conversation_id"), t.get("id"), t.get("robin_conversation_id")):
+                        if k:
+                            seed_ids.add(str(k).strip())
+            if hasattr(tracker, "build_conversation_id_equivalence_map") and seed_ids:
+                eq_id_map = tracker.build_conversation_id_equivalence_map(seed_ids)
             for t in ledger.get("tasks", []):
                 if not isinstance(t, dict):
                     continue
-                for key in (
+                expanded_keys: set[str] = set()
+                for raw_key in (
                     str(t.get("conversation_id") or "").strip(),
                     str(t.get("id") or "").strip(),
                     str(t.get("robin_conversation_id") or "").strip(),
                 ):
-                    if not key:
+                    if not raw_key:
                         continue
+                    expanded_keys.add(raw_key)
+                    if hasattr(tracker, "expand_conversation_id_variants"):
+                        for v in tracker.expand_conversation_id_variants(raw_key):
+                            expanded_keys.update(eq_id_map.get(v, {v}))
+                for key in expanded_keys:
                     prev = tasks_by_cid.get(key)
                     if prev is None or (bool(t.get("closed")) and not bool(prev.get("closed"))) or float(t.get("updated_at") or 0.0) >= float(prev.get("updated_at") or 0.0):
                         tasks_by_cid[key] = t
+
+    def _expand_chain_cids(raw_cid: str) -> set[str]:
+        if not raw_cid:
+            return set()
+        if tracker is not None and hasattr(tracker, "resolve_equivalent_conversation_ids"):
+            with contextlib.suppress(Exception):
+                return tracker.resolve_equivalent_conversation_ids(raw_cid) | {raw_cid}
+        return set(_resolve_sidebar_conv_ids_from_db(raw_cid)) | {raw_cid}
 
     chain_closed_map: dict[str, str] = {}
     cdir = review_chains_dir_path()
@@ -3424,7 +3547,8 @@ def reconcile_sidebar_titles(
                     exec_cid = _resolve_conv_id_from_job_id(root, exec_jid)
                     arch_exec = f"[已完成][{c_proj}]{c_base} (R{r_num}提交送审)"
                     if exec_cid and RENAME_TITLE_RE.match(arch_exec):
-                        chain_closed_map[exec_cid] = arch_exec
+                        for ec in _expand_chain_cids(exec_cid):
+                            chain_closed_map[ec] = arch_exec
                 if rev_jid and verdict in ("approved", "rework", "blocked_max_rounds"):
                     rev_cid = _resolve_conv_id_from_job_id(root, rev_jid)
                     if verdict == "approved":
@@ -3434,7 +3558,8 @@ def reconcile_sidebar_titles(
                     else:
                         arch_rev = f"[已完成][Review][{c_proj}]{c_base} (R{r_num}打回)"
                     if rev_cid and RENAME_TITLE_RE.match(arch_rev):
-                        chain_closed_map[rev_cid] = arch_rev
+                        for rc_id in _expand_chain_cids(rev_cid):
+                            chain_closed_map[rc_id] = arch_rev
 
     candidates: list[dict[str, Any]] = []
     untracked_stopped: list[dict[str, str]] = []
@@ -3836,25 +3961,42 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if raw_chain_id and not REVIEW_CHAIN_ID_RE.match(raw_chain_id):
         return 2, {"ok": False, "action": "add", "error": f"invalid --review-chain-id: {raw_chain_id!r}"}
 
-    directory = norm_dir(args.dir)
+    raw_directory = norm_dir(args.dir)
+    directory = raw_directory
     no_home = bool(getattr(args, "no_home", False))
     needs_home = not no_home
+    wait_for_dir = bool(getattr(args, "wait_for_dir", False))
     if eff_review_model and not needs_home:
         return 2, {
             "ok": False,
             "action": "add",
             "error": "--review-model requires home directory (~) mounted so the worker can invoke gemini-dispatch-queue review",
         }
+    explicit_extra_list = [str(d) for d in (args.extra_dir or [])]
+    promoted_worktree_dir = ""
+    if not allow_mgmt_title and not wait_for_dir:
+        cand_wt = _extract_unique_isolated_worktree_dir(prompt, raw_directory)
+        if cand_wt:
+            promoted_worktree_dir = cand_wt
+            directory = cand_wt
+            if raw_directory not in [norm_dir(x) for x in explicit_extra_list if str(x).strip()]:
+                explicit_extra_list = [raw_directory] + explicit_extra_list
     preflight_err, merged_extra_dirs, inferred_extra_dirs = _infer_and_validate_job_dirs(
         prompt=prompt,
         directory=directory,
-        explicit_extra_dirs=[str(d) for d in (args.extra_dir or [])],
+        explicit_extra_dirs=explicit_extra_list,
         needs_home=needs_home,
         allow_missing_dir=bool(getattr(args, "allow_missing_dir", False)),
+        wait_for_dir=wait_for_dir,
     )
     if preflight_err:
         return 2, {"ok": False, "action": "add", "error": preflight_err}
-    pending_dirs = [directory] + [d for d in merged_extra_dirs if d != directory]
+    mount_probe_dir = (
+        directory
+        if Path(directory).is_dir()
+        else (resolve_execution_mount_dir({"dir": directory, "extra_dirs": merged_extra_dirs, "needs_home": needs_home}) or directory)
+    )
+    pending_dirs = [mount_probe_dir] + [d for d in merged_extra_dirs if d != mount_probe_dir]
     if needs_home:
         home_norm = norm_dir(str(_real_user_home()))
         if home_norm not in pending_dirs:
@@ -3917,7 +4059,7 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if cfile.exists() and not args.force:
                 return 2, {"ok": False, "action": "add", "error": f"review chain already exists: {review_chain_id}"}
             project, base_title = _parse_project_and_base_title(title)
-            base_commit = _git_head_commit(directory)
+            base_commit = _git_head_commit(directory) or _git_head_commit(raw_directory)
             dispatched_prompt = _append_exec_review_protocol(
                 original_prompt=prompt,
                 chain_id=review_chain_id,
@@ -3997,6 +4139,8 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "not_before": 0,
             "history": [],
         }
+        if wait_for_dir:
+            job["wait_for_dir"] = True
         if eff_model:
             job["model"] = eff_model
         if review_chain_id:
@@ -4028,6 +4172,7 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         f"QUEUE add {job_id} title={title!r} dir={directory} model={eff_model or '-'} "
         f"review={eff_review_model or '-'} chain={review_chain_id or '-'} owner={caller_origin or '-'} "
         f"position={position} attached={attached_dirs}"
+        + (f" promoted_from={raw_directory}" if promoted_worktree_dir else "")
     )
     resp: dict[str, Any] = {
         "ok": True,
@@ -4036,12 +4181,15 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "duplicate": False,
         "id": job_id,
         "position": position,
+        "dir": directory,
         "model": eff_model,
         "model_source": model_source,
         "attached_dirs": attached_dirs,
         "auto_inferred_extra_dirs": inferred_extra_dirs,
         "mount_check": mount_check,
     }
+    if promoted_worktree_dir:
+        resp["auto_promoted_worktree_dir"] = promoted_worktree_dir
     if auto_cleanup_info is not None:
         resp["auto_cleanup"] = auto_cleanup_info
     active_blocks = load_active_model_blocks()
@@ -4545,15 +4693,18 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             t_paths = tracker.get_paths()
             ledger = tracker.load_ledger(t_paths["ledger_file"])
             to_close: list[str] = []
+            eq_curr = (
+                tracker.resolve_equivalent_conversation_ids(current_conv_id)
+                if (current_conv_id and hasattr(tracker, "resolve_equivalent_conversation_ids"))
+                else ({current_conv_id} if current_conv_id else set())
+            )
             for entry in ledger.get("tasks", []):
                 if not isinstance(entry, dict) or entry.get("closed"):
                     continue
                 eid = str(entry.get("conversation_id") or entry.get("id") or "").strip()
                 ewt = norm_dir(str(entry.get("worktree") or "").strip()) if entry.get("worktree") else ""
-                match_conv = bool(
-                    current_conv_id
-                    and (entry.get("id") == current_conv_id or entry.get("conversation_id") == current_conv_id)
-                )
+                entry_ids = {str(entry.get("id") or "").strip(), str(entry.get("conversation_id") or "").strip(), str(entry.get("robin_conversation_id") or "").strip()} - {""}
+                match_conv = bool(eq_curr and (entry_ids & eq_curr))
                 match_wt = bool(ewt and ewt == directory)
                 if (match_conv or match_wt) and eid and eid not in to_close:
                     to_close.append(eid)
@@ -4821,11 +4972,17 @@ def _close_open_tracker_for_worktree_or_conv(
         ]
         to_close: list[str] = []
         if resolved_conv:
+            eq_resolved = (
+                tracker.resolve_equivalent_conversation_ids(resolved_conv)
+                if hasattr(tracker, "resolve_equivalent_conversation_ids")
+                else {resolved_conv}
+            )
             for entry in open_entries:
                 eid = str(entry.get("conversation_id") or entry.get("id") or "").strip()
-                if (entry.get("id") == resolved_conv or entry.get("conversation_id") == resolved_conv) and eid and eid not in to_close:
+                entry_ids = {str(entry.get("id") or "").strip(), str(entry.get("conversation_id") or "").strip(), str(entry.get("robin_conversation_id") or "").strip()} - {""}
+                if (entry_ids & eq_resolved) and eid and eid not in to_close:
                     to_close.append(eid)
-        else:
+        if not to_close:
             norm_want = _norm_title_for_match(match_title)
             title_matches: list[str] = []
             if norm_want:
@@ -5899,7 +6056,8 @@ def cmd_relay_switch(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 def _required_folders(job: dict[str, Any]) -> list[str]:
     dirs: list[str] = []
     home_str = norm_dir(str(_real_user_home()))
-    target_str = norm_dir(str(job["dir"]))
+    raw_target = norm_dir(str(job["dir"]))
+    target_str = raw_target if Path(raw_target).is_dir() else (resolve_execution_mount_dir(job) or raw_target)
     if job.get("needs_home"):
         dirs.append(home_str)
         if not target_str.startswith(home_str + os.sep) and target_str != home_str:
@@ -5908,7 +6066,11 @@ def _required_folders(job: dict[str, Any]) -> list[str]:
         dirs.append(target_str)
     for extra in job.get("extra_dirs") or []:
         nd = norm_dir(str(extra))
-        if nd and nd not in dirs and not any(_is_under_root(nd, existing) for existing in dirs):
+        if not nd:
+            continue
+        if not Path(nd).is_dir() and nd != target_str:
+            continue
+        if nd not in dirs and not any(_is_under_root(nd, existing) for existing in dirs):
             dirs.append(nd)
     return dirs
 
@@ -9323,7 +9485,9 @@ def native_ax_dispatch_executor(
     opts: Options,
 ) -> tuple[int, str]:
     req_folders = _required_folders(job)
-    primary_norm = norm_dir(str(job["dir"]))
+    logical_norm = norm_dir(str(job["dir"]))
+    exec_dir = resolve_execution_mount_dir(job) or str(job["dir"])
+    exec_norm = norm_dir(exec_dir)
     home_norm = norm_dir(str(_real_user_home()))
     req_model, _ = resolve_effective_task_model(
         str(job.get("model") or ""),
@@ -9332,7 +9496,7 @@ def native_ax_dispatch_executor(
     args = [
         "--ax-dispatch",
         "--dir",
-        str(job["dir"]),
+        exec_dir,
         "--title",
         str(job["title"]),
         "--prompt-file",
@@ -9344,7 +9508,9 @@ def native_ax_dispatch_executor(
         args.append("--no-home")
     for rf in req_folders:
         rf_norm = norm_dir(rf)
-        if rf_norm in (primary_norm, home_norm):
+        if rf_norm in (exec_norm, logical_norm, home_norm):
+            continue
+        if not Path(rf_norm).is_dir():
             continue
         args.extend(["--extra-dir", rf_norm])
     rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=55.0)
@@ -10202,9 +10368,12 @@ def _resolve_sidebar_conv_ids_from_db(conv_id: str) -> list[str]:
     if c_prefixed not in out:
         out.append(c_prefixed)
 
-    caches_root = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS"
+    env_base = os.environ.get("GEMINI_CACHE_BASE", "").strip()
+    caches_root = Path(env_base).expanduser() if env_base else (Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS")
+    if not env_base and not _safe_is_dir(caches_root):
+        caches_root = _real_user_home() / "Library" / "Caches" / "com.google.GeminiMacOS"
     with contextlib.suppress(Exception):
-        if not caches_root.is_dir():
+        if not _safe_is_dir(caches_root):
             return out
         stores = sorted(caches_root.glob("**/ChatInfo2.store"), key=lambda p: p.stat().st_mtime, reverse=True)
         for db_path in stores[:4]:
@@ -10266,7 +10435,9 @@ def _conversation_exists_in_local_db(conv_id: str) -> Optional[bool]:
 
     env_base = os.environ.get("GEMINI_CACHE_BASE", "").strip()
     caches_root = Path(env_base).expanduser() if env_base else (Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS")
-    if not caches_root.is_dir():
+    if not env_base and not _safe_is_dir(caches_root):
+        caches_root = _real_user_home() / "Library" / "Caches" / "com.google.GeminiMacOS"
+    if not _safe_is_dir(caches_root):
         return None
 
     stores: list[Path] = []
@@ -10962,7 +11133,8 @@ def cua_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, str]:
 
 
 def _close_in_tracker_if_needed(job: dict[str, Any], conv_id: str, final_title: str) -> tuple[bool, str]:
-    if tracker is None or not conv_id:
+    title_hint = str(job.get("match_title") or final_title or "").strip()
+    if tracker is None or (not conv_id and not title_hint):
         return False, ""
     m = TERMINAL_STATUS_RE.match(final_title)
     raw_terminal = m.group(1) if m else ""
@@ -10972,7 +11144,13 @@ def _close_in_tracker_if_needed(job: dict[str, Any], conv_id: str, final_title: 
         with contextlib.suppress(Exception), _with_tracker_state_dir():
             paths = tracker.get_paths()
             ledger = tracker.load_ledger(paths["ledger_file"])
-            idx = tracker.find_task_index(ledger["tasks"], conv_id)
+            idx = tracker.find_task_index(
+                ledger["tasks"],
+                conv_id,
+                match_title=title_hint,
+                prefer_open=True,
+                allow_unique_open_title_fallback=True,
+            )
             if idx is not None and not ledger["tasks"][idx].get("closed"):
                 should_close = True
     if not should_close or not terminal_status:
@@ -10984,6 +11162,7 @@ def _close_in_tracker_if_needed(job: dict[str, Any], conv_id: str, final_title: 
                     id=conv_id,
                     status=terminal_status,
                     summary=str(job.get("summary") or f"renamed via queue:{job['id']}"),
+                    title=title_hint,
                     verify_sidebar=False,
                     fixture=None,
                 )
@@ -12070,11 +12249,18 @@ def run_delete_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
         deleted_count = int((result or {}).get("deleted_count", len(deleted_list)))
         closed_ids: list[str] = []
         if job.get("close_tracker", True):
-            for item in deleted_list:
+            close_items = list(deleted_list)
+            if not close_items:
+                fallback_cid = str((result or {}).get("conversation_id") or job.get("conversation_id") or "").strip()
+                fallback_title = str((result or {}).get("title") or job.get("match_title") or "").strip()
+                if fallback_cid:
+                    close_items.append({"conversation_id": fallback_cid, "title": fallback_title})
+            for item in close_items:
                 cid = str(item.get("conversation_id") or "").strip()
                 ctitle = str(item.get("title") or "").strip()
                 if cid:
-                    ok_c, _ = _close_in_tracker_if_needed(job, cid, ctitle or "[已完成]")
+                    close_title = ctitle if TERMINAL_STATUS_RE.match(ctitle) else (f"[已完成]{ctitle[5:]}" if ctitle.startswith(("[进行中]", "[待开始]")) else "[已完成]")
+                    ok_c, _ = _close_in_tracker_if_needed(job, cid, close_title)
                     if ok_c:
                         closed_ids.append(cid)
         job["finished_at"] = time.time()
@@ -12760,6 +12946,7 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--dedupe-key", default="")
     a.add_argument("--max-attempts", type=int, default=DEFAULT_MAX_ATTEMPTS)
     a.add_argument("--allow-missing-dir", action="store_true")
+    a.add_argument("--wait-for-dir", action="store_true", help="Explicitly hold dispatch in dir_not_ready until --dir physically exists on disk.")
     a.add_argument("--allow-mgmt-title", action="store_true", help="Allow [管理] <Title> for management orchestrator handoff (skips task tracker).")
     a.add_argument("--model", default="", help="Target Gemini.app execution model: neon, carbon, helium, hydrogen, or auto (also supports '自动').")
     a.add_argument("--review-model", default="", help="Enable automated Code Review closed-loop with specified review model (e.g. carbon).")

@@ -573,6 +573,136 @@ class GeminiTaskTrackerTests(unittest.TestCase):
             self.assertEqual(res["state"], expected_state)
             self.assertEqual(res["reason"], code)
 
+    def test_dual_id_equivalence_close_patrol_and_unique_title_fallback(self) -> None:
+        import argparse
+        import sqlite3
+        from unittest import mock
+
+        sys.path.insert(0, str(SCRIPT_DIR))
+        import gemini_task_tracker as tracker
+
+        cache_base = self.root / "GeminiCacheDual"
+        user0 = cache_base / "user0"
+        logs_dir = self.root / "GeminiLogsDual"
+        user0.mkdir(parents=True)
+        logs_dir.mkdir(parents=True)
+
+        db_path = user0 / "ChatInfo2.store"
+        now_ts = 1_800_100_000.0
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZLASTUPDATEDTIME REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE ZCHATMESSAGESTOREDMODEL (ZCHATUUID TEXT, ZMESSAGEINDEX INTEGER, ZISUSERTURN INTEGER, ZCREATEDTIME REAL, ZBYTESIZE INTEGER, ZHASTASKARTIFACTS INTEGER)"
+        )
+        conn.execute(
+            "INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('81c5c94fbeef477d', 'c_09cfb88198542fe0', ?)",
+            (now_ts - 120.0,),
+        )
+        conn.execute(
+            "INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('81c5c94fbeef477d', 8, 0, ?, 1200, 1)",
+            (now_ts - 120.0,),
+        )
+        conn.execute(
+            "INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('aa11bb22cc33dd44', 'c_robin_rev_99', ?)",
+            (now_ts - 90.0,),
+        )
+        conn.execute(
+            "INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('aa11bb22cc33dd44', 4, 0, ?, 640, 0)",
+            (now_ts - 90.0,),
+        )
+        conn.commit()
+        conn.close()
+
+        env = dict(self.env, GEMINI_CACHE_BASE=str(cache_base), GEMINI_DIAG_LOGS_DIR=str(logs_dir))
+        with mock.patch.dict(os.environ, env):
+            # 1) Registered with sidebar c_<ZCHATUUID>, probed via --no-ui, closed via Robin ID
+            tracker.register_task_entry(
+                conversation_id="c_81c5c94fbeef477d",
+                title="[进行中][EndlessInvok]P0总装收口",
+                worktree="/tmp/wt-endless-p0",
+            )
+            eq_ids = tracker.resolve_equivalent_conversation_ids("c_09cfb88198542fe0")
+            self.assertIn("c_81c5c94fbeef477d", eq_ids)
+            self.assertIn("81c5c94fbeef477d", eq_ids)
+            self.assertIn("c_09cfb88198542fe0", eq_ids)
+
+            with mock.patch.object(tracker.time, "time", return_value=now_ts):
+                rc_p, patrol_res = tracker.cmd_patrol(argparse.Namespace(fixture=None, no_ui=True))
+            self.assertEqual(rc_p, tracker.EXIT_ACTIONABLE, patrol_res)
+            self.assertEqual(patrol_res["open_tasks"][0]["patrol_action"], "turn_finished_needs_review")
+
+            rc_c1, close_res1 = tracker.cmd_close(
+                argparse.Namespace(
+                    id="c_09cfb88198542fe0",
+                    status="已完成",
+                    summary="closed by Robin ID",
+                    title="[已完成][EndlessInvok]P0总装收口",
+                    verify_sidebar=False,
+                    fixture=None,
+                )
+            )
+            self.assertEqual(rc_c1, 0, close_res1)
+            self.assertTrue(close_res1["task"]["closed"])
+            self.assertEqual(close_res1["task"]["robin_conversation_id"], "c_09cfb88198542fe0")
+            self.assertEqual(close_res1["open_count"], 0)
+
+            # 2) Reverse direction: registered with Robin ID, closed via c_<ZCHATUUID>
+            tracker.register_task_entry(
+                conversation_id="c_robin_rev_99",
+                title="[进行中][Demo]反向双ID关闭",
+                worktree="/tmp/wt-rev",
+            )
+            rc_c2, close_res2 = tracker.cmd_close(
+                argparse.Namespace(
+                    id="c_aa11bb22cc33dd44",
+                    status="已完成",
+                    summary="closed by local ChatUUID",
+                    title="",
+                    verify_sidebar=False,
+                    fixture=None,
+                )
+            )
+            self.assertEqual(rc_c2, 0, close_res2)
+            self.assertTrue(close_res2["task"]["closed"])
+            self.assertEqual(close_res2["open_count"], 0)
+
+            # 3) Fallback when ChatInfo2.store has no mapping (e.g. sandboxed): unique open canonical title matches,
+            #    while ambiguous duplicate open titles refuse to guess.
+            tracker.register_task_entry(
+                conversation_id="c_local_unmapped_1",
+                title="[进行中][Demo]沙盒唯一标题兜底关闭",
+                worktree="/tmp/wt-unmapped-1",
+            )
+            rc_c3, close_res3 = tracker.cmd_close(
+                argparse.Namespace(
+                    id="c_robin_unmapped_1",
+                    status="已完成",
+                    summary="closed via unique open canonical title",
+                    title="[已完成][Demo]沙盒唯一标题兜底关闭",
+                    verify_sidebar=False,
+                    fixture=None,
+                )
+            )
+            self.assertEqual(rc_c3, 0, close_res3)
+            self.assertTrue(close_res3["task"]["closed"])
+
+            tracker.register_task_entry(conversation_id="c_dup_1", title="[进行中][Demo]重名任务", worktree="/tmp/wt-d1")
+            tracker.register_task_entry(conversation_id="c_dup_2", title="[进行中][Demo]重名任务", worktree="/tmp/wt-d2")
+            rc_dup, close_dup = tracker.cmd_close(
+                argparse.Namespace(
+                    id="c_robin_unknown_dup",
+                    status="已完成",
+                    summary="must not close ambiguous duplicate title",
+                    title="[已完成][Demo]重名任务",
+                    verify_sidebar=False,
+                    fixture=None,
+                )
+            )
+            self.assertEqual(rc_dup, tracker.EXIT_REJECTED)
+            self.assertEqual(close_dup["error"], "task_not_found")
+
 
 if __name__ == "__main__":
     unittest.main()

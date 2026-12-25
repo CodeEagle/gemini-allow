@@ -6799,6 +6799,256 @@ class TestAutoCleanupAndSidebarReconcile(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], env=env, check=True)
 
 
+class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
+    def test_uncreated_wt_dir_enqueues_and_dispatches_via_physical_mount_without_dir_not_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_home = base / "home"
+            gh_root = fake_home / "Develop" / "GitHub"
+            main_repo = gh_root / "BitDancePocket"
+            ci_repo = gh_root / "BitDancePocketCI"
+            main_repo.mkdir(parents=True)
+            ci_repo.mkdir(parents=True)
+            uncreated_wt = gh_root / "BitDancePocket-wt-relay-bptr"
+            state_dir = base / "state"
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+                    "GEMINI_DISPATCH_MOUNT_CHECK": "0",
+                },
+            ), mock.patch.object(q, "_real_user_home", return_value=fake_home):
+                # 1) Enqueue uncreated -wt- path WITHOUT --allow-missing-dir
+                rc_add, res_add = q.cmd_add(
+                    add_args(
+                        title="[进行中][Relay][BitDance]W1 架构基建",
+                        dir=str(uncreated_wt),
+                        extra_dir=[str(main_repo), str(ci_repo)],
+                        prompt=f"请先从 {main_repo} 创建独立工作树 {uncreated_wt} 并完成开发",
+                    )
+                )
+                self.assertEqual(rc_add, 0, res_add)
+                self.assertFalse(uncreated_wt.exists())
+
+                root = q.queue_root()
+                # 2) eligible_jobs marks it ready immediately (no dir_not_ready deadlock), even while main_repo is busy!
+                ready, skipped = q.eligible_jobs(
+                    root,
+                    q.Options(use_guard=False, executor=None),
+                    {q.norm_dir(str(main_repo))},
+                )
+                self.assertEqual([j["id"] for j in ready], [res_add["id"]], skipped)
+                self.assertNotIn(res_add["id"], skipped)
+
+                # 3) Explicit --wait-for-dir still holds in dir_not_ready until directory physically exists
+                rc_wait, res_wait = q.cmd_add(
+                    add_args(
+                        title="[进行中][BitDance]显式等待工作树",
+                        dir=str(gh_root / "BitDancePocket-wt-wait-explicit"),
+                        extra_dir=[str(main_repo)],
+                        allow_missing_dir=True,
+                        wait_for_dir=True,
+                        prompt="wait for upstream dir",
+                    )
+                )
+                self.assertEqual(rc_wait, 0, res_wait)
+                _, skipped2 = q.eligible_jobs(root, q.Options(use_guard=False, executor=None), set())
+                self.assertEqual(skipped2.get(res_wait["id"]), "dir_not_ready")
+
+                # 4) native_ax_dispatch_executor passes physical exec_dir as --dir to gemini-allow --ax-dispatch,
+                #    while tracker registers logical job["dir"] (uncreated_wt)!
+                captured_ax_args: list[str] = []
+
+                def fake_ax_json(args, timeout_s=55.0):
+                    if "--ax-dispatch" in args:
+                        captured_ax_args.extend(args)
+                        return 0, {
+                            "ok": True,
+                            "status": "dispatched",
+                            "conversation_id": "c_local_relay_w1",
+                            "title": "[进行中][Relay][BitDance]W1 架构基建",
+                            "renamed": True,
+                        }, ""
+                    return 0, {"ok": True}, ""
+
+                with mock.patch.object(q, "probe_gemini_running", return_value=True), \
+                     mock.patch.object(q, "probe_screen_locked", return_value=False), \
+                     mock.patch.object(q, "probe_idle_seconds", return_value=999.0), \
+                     mock.patch.object(q, "probe_quota_available", return_value={"available": True}), \
+                     mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+                     mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_ax_json):
+                    summary = q.drain(q.Options(use_guard=False, backend="native-ax", max_jobs=1))
+
+                self.assertEqual(len(summary["processed"]), 1, summary)
+                self.assertEqual(summary["processed"][0]["outcome"], "dispatched")
+                dir_flag_idx = captured_ax_args.index("--dir")
+                self.assertEqual(captured_ax_args[dir_flag_idx + 1], q.norm_dir(str(main_repo)))
+
+                open_cnt, open_dirs = q.open_task_worktrees()
+                self.assertEqual(open_cnt, 1)
+                self.assertIn(q.norm_dir(str(uncreated_wt)), open_dirs)
+                self.assertNotIn(q.norm_dir(str(main_repo)), open_dirs)
+
+    def test_prompt_unique_wt_dir_auto_promotes_lock_key_avoiding_worktree_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            fake_home = base / "home"
+            gh_root = fake_home / "Develop" / "GitHub"
+            main_repo = gh_root / "BitDancePocket"
+            ci_repo = gh_root / "BitDancePocketCI"
+            main_repo.mkdir(parents=True)
+            ci_repo.mkdir(parents=True)
+            wt_w91a = gh_root / "BitDancePocket-wt-w91a"
+            state_dir = base / "state"
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+                    "GEMINI_DISPATCH_MOUNT_CHECK": "0",
+                },
+            ), mock.patch.object(q, "_real_user_home", return_value=fake_home):
+                prompt_w91a = (
+                    f"目标仓库：{main_repo}\n"
+                    f"请先从 {main_repo} 的 main 创建独立工作树 {wt_w91a}（分支 feat/w91a），全部改动仅在 {wt_w91a} 内完成。"
+                )
+                rc, res = q.cmd_add(
+                    add_args(
+                        title="[进行中][BitDance]W91A 界面打磨与移动端适配",
+                        dir=str(main_repo),
+                        extra_dir=[str(ci_repo)],
+                        prompt=prompt_w91a,
+                    )
+                )
+                self.assertEqual(rc, 0, res)
+                self.assertEqual(res.get("auto_promoted_worktree_dir"), q.norm_dir(str(wt_w91a)))
+
+                root = q.queue_root()
+                job = q.read_json(q.job_file(root, "pending", res["id"]))
+                assert job is not None
+                self.assertEqual(job["dir"], q.norm_dir(str(wt_w91a)))
+                self.assertIn(q.norm_dir(str(main_repo)), job["extra_dirs"])
+                self.assertIn(q.norm_dir(str(ci_repo)), job["extra_dirs"])
+
+                # Even when parallel W91B holds main_repo in open_dirs, W91A is NOT blocked by worktree_busy!
+                ready, skipped = q.eligible_jobs(
+                    root,
+                    q.Options(use_guard=False, executor=None),
+                    {q.norm_dir(str(main_repo))},
+                )
+                self.assertEqual([j["id"] for j in ready], [res["id"]], skipped)
+
+                # Ambiguous prompt mentioning two distinct -wt- paths must NOT auto-promote
+                prompt_ambig = f"对比 {gh_root}/BitDancePocket-wt-a 与 {gh_root}/BitDancePocket-wt-b"
+                rc2, res2 = q.cmd_add(
+                    add_args(
+                        title="[进行中][BitDance]双工作树对比只读分析",
+                        dir=str(main_repo),
+                        prompt=prompt_ambig,
+                    )
+                )
+                self.assertEqual(rc2, 0, res2)
+                self.assertNotIn("auto_promoted_worktree_dir", res2)
+                job2 = q.read_json(q.job_file(root, "pending", res2["id"]))
+                assert job2 is not None
+                self.assertEqual(job2["dir"], q.norm_dir(str(main_repo)))
+
+    def test_rename_close_tracker_bridges_robin_id_and_chatuuid_releasing_open_dirs(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            state_dir = base / "state"
+            cache_base = base / "GeminiCache"
+            user0 = cache_base / "user0"
+            user0.mkdir(parents=True)
+            wt_dir = base / "EndlessInvok-wt-p0-rig-composite-fix"
+            wt_dir.mkdir(parents=True)
+
+            conn = sqlite3.connect(str(user0 / "ChatInfo2.store"))
+            conn.execute(
+                "CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZLASTUPDATEDTIME REAL)"
+            )
+            conn.execute(
+                "INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('81c5c94fbeef477d', 'c_09cfb88198542fe0', ?)",
+                (time.time(),),
+            )
+            conn.commit()
+            conn.close()
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_CACHE_BASE": str(cache_base),
+                    "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+                },
+            ):
+                assert q.tracker is not None
+                q.tracker.register_task_entry(
+                    conversation_id="c_81c5c94fbeef477d",
+                    title="[进行中][EndlessInvok]P0总装收口:268套件终验",
+                    worktree=str(wt_dir),
+                )
+                cnt_before, dirs_before = q.open_task_worktrees()
+                self.assertEqual(cnt_before, 1)
+                self.assertIn(q.norm_dir(str(wt_dir)), dirs_before)
+
+                rc_rn, res_rn = q.cmd_rename(
+                    rename_args(
+                        conversation_id="c_09cfb88198542fe0",
+                        title="[已完成][EndlessInvok]P0总装收口:268套件终验",
+                        close_tracker=True,
+                        urgent=True,
+                    )
+                )
+                self.assertEqual(rc_rn, 0, res_rn)
+
+                def fake_rn_exec(job, pfile, opts):
+                    return 0, json.dumps(
+                        {
+                            "status": "renamed",
+                            "conversation_id": "c_81c5c94fbeef477d",
+                            "title": job["title"],
+                        }
+                    )
+
+                with mock.patch.object(q, "probe_gemini_running", return_value=True), \
+                     mock.patch.object(q, "probe_screen_locked", return_value=False), \
+                     mock.patch.object(q, "probe_idle_seconds", return_value=999.0), \
+                     mock.patch.object(q, "probe_quota_available", return_value={"available": True}):
+                    summary = q.drain(q.Options(use_guard=False, executor=fake_rn_exec, max_jobs=1))
+
+                self.assertEqual(summary["processed"][0]["outcome"], "renamed")
+                done_job = q.read_json(q.job_file(q.queue_root(), "done", res_rn["id"]))
+                assert done_job is not None
+                self.assertTrue(done_job["result"]["tracker_closed"], done_job)
+
+                cnt_after, dirs_after = q.open_task_worktrees()
+                self.assertEqual(cnt_after, 0)
+                self.assertEqual(dirs_after, set())
+
+                # Also verify reconcile_sidebar_titles recognizes the closed task across Robin <-> ChatUUID
+                rec_res = q.reconcile_sidebar_titles(
+                    q.queue_root(),
+                    dry_run=True,
+                    sidebar_rows=[
+                        {
+                            "conversation_id": "c_81c5c94fbeef477d",
+                            "raw_label": "[进行中][EndlessInvok]P0总装收口:268套件终验",
+                            "title": "[进行中][EndlessInvok]P0总装收口:268套件终验",
+                        }
+                    ],
+                )
+                self.assertTrue(rec_res["ok"], rec_res)
+                self.assertEqual(rec_res["matched_candidates"], 1, rec_res)
+                self.assertEqual(rec_res["candidates"][0]["reason"], "tracker_closed:已完成")
+
+
 if __name__ == "__main__":
     unittest.main()
+
 

@@ -623,6 +623,189 @@ def _normalize_coredata_ts(raw_ts: Any) -> float | None:
     return val if val > 1_200_000_000.0 else (val + APPLE_EPOCH_OFFSET)
 
 
+def _safe_path_exists(p: Path) -> bool:
+    try:
+        return p.exists()
+    except OSError:
+        return False
+
+
+def _resolve_default_gemini_cache_base(cache_base: Path | None = None) -> Path:
+    if cache_base is not None:
+        return Path(cache_base).expanduser()
+    env_val = (os.environ.get("GEMINI_CACHE_BASE") or "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+    home_cand = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini"
+    if _safe_path_exists(home_cand):
+        return home_cand
+    return _real_user_home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini"
+
+
+def _resolve_default_gemini_logs_dir(logs_dir: Path | None = None) -> Path:
+    if logs_dir is not None:
+        return Path(logs_dir).expanduser()
+    env_val = (os.environ.get("GEMINI_DIAG_LOGS_DIR") or "").strip()
+    if env_val:
+        return Path(env_val).expanduser()
+    home_cand = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Logs"
+    if _safe_path_exists(home_cand):
+        return home_cand
+    return _real_user_home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Logs"
+
+
+def expand_conversation_id_variants(raw_id: str) -> set[str]:
+    """Expand a single conversation identifier into local ZCHATUUID / c_<uuid> variants."""
+    clean = str(raw_id or "").strip()
+    if clean.startswith("sidebar.conversation."):
+        clean = clean.replace("sidebar.conversation.", "", 1).strip()
+    if not clean:
+        return set()
+    out: set[str] = {clean}
+    if clean.startswith("c_"):
+        body = clean[2:].strip()
+        if body:
+            out.add(body)
+            out.add(body.lower())
+            out.add(body.upper())
+            out.add(f"c_{body.lower()}")
+            compact = body.replace("-", "").lower()
+            if compact:
+                out.add(compact)
+                out.add(f"c_{compact}")
+    else:
+        out.add(clean.lower())
+        out.add(clean.upper())
+        out.add(f"c_{clean}")
+        out.add(f"c_{clean.lower()}")
+        compact = clean.replace("-", "").lower()
+        if compact:
+            out.add(compact)
+            out.add(compact.upper())
+            out.add(f"c_{compact}")
+    return {v for v in out if v}
+
+
+def build_conversation_id_equivalence_map(
+    conv_ids: set[str] | list[str] | None = None,
+    *,
+    cache_base: Path | None = None,
+) -> dict[str, set[str]]:
+    """Build equivalence classes linking ZCHATUUID <-> c_<uuid> <-> ZROBINCONVERSATIONID from ChatInfo2.store."""
+    groups: list[set[str]] = []
+    seed_variants: set[str] = set()
+    if conv_ids is not None:
+        for raw in conv_ids:
+            vset = expand_conversation_id_variants(str(raw or ""))
+            if vset:
+                groups.append(set(vset))
+                seed_variants.update(vset)
+
+    resolved_cache = _resolve_default_gemini_cache_base(cache_base)
+    try:
+        user_dirs = (
+            sorted(p for p in resolved_cache.iterdir() if p.is_dir() and p.name.startswith("user"))
+            if resolved_cache.exists()
+            else []
+        )
+    except OSError:
+        user_dirs = []
+
+    for udir in user_dirs:
+        db_file = udir / "ChatInfo2.store"
+        try:
+            if not db_file.exists():
+                continue
+        except OSError:
+            continue
+        uri = f"file:{urllib.parse.quote(str(db_file))}?mode=ro"
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=0.25)
+        except sqlite3.Error:
+            continue
+        try:
+            cur = conn.cursor()
+            if conv_ids is not None:
+                if not seed_variants:
+                    continue
+                if len(seed_variants) <= 200:
+                    vlist = sorted(seed_variants)
+                    ph = ",".join("?" for _ in vlist)
+                    rows = cur.execute(
+                        "SELECT ZCHATUUID, ZROBINCONVERSATIONID FROM ZCHATINFOSTOREDMODEL "
+                        "WHERE ZCHATUUID IS NOT NULL AND ("
+                        f"ZCHATUUID IN ({ph}) OR lower(replace(ZCHATUUID, '-', '')) IN ({ph}) "
+                        f"OR ZROBINCONVERSATIONID IN ({ph}))",
+                        vlist + vlist + vlist,
+                    ).fetchall()
+                else:
+                    rows = cur.execute(
+                        "SELECT ZCHATUUID, ZROBINCONVERSATIONID FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID IS NOT NULL"
+                    ).fetchall()
+            else:
+                rows = cur.execute(
+                    "SELECT ZCHATUUID, ZROBINCONVERSATIONID FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID IS NOT NULL"
+                ).fetchall()
+            for raw_uuid, raw_robin in rows:
+                cuuid = str(raw_uuid or "").strip()
+                robin = str(raw_robin or "").strip()
+                row_set = expand_conversation_id_variants(cuuid) | expand_conversation_id_variants(robin)
+                if row_set:
+                    if conv_ids is not None and not (row_set & seed_variants) and len(seed_variants) > 200:
+                        continue
+                    groups.append(row_set)
+        except sqlite3.Error:
+            pass
+        finally:
+            conn.close()
+
+    merged: list[set[str]] = []
+    for grp in groups:
+        hit_indices = [i for i, existing in enumerate(merged) if existing & grp]
+        if not hit_indices:
+            merged.append(set(grp))
+        else:
+            primary = merged[hit_indices[0]]
+            primary.update(grp)
+            for idx in reversed(hit_indices[1:]):
+                primary.update(merged.pop(idx))
+
+    eq_map: dict[str, set[str]] = {}
+    for comp in merged:
+        frozen = set(comp)
+        for token in frozen:
+            eq_map[token] = frozen
+    return eq_map
+
+
+def resolve_equivalent_conversation_ids(
+    conv_ids: str | set[str] | list[str],
+    *,
+    cache_base: Path | None = None,
+) -> set[str]:
+    """Return all equivalent identifiers (ZCHATUUID, c_<uuid>, ZROBINCONVERSATIONID) for conv_ids."""
+    seeds = [conv_ids] if isinstance(conv_ids, str) else list(conv_ids)
+    eq_map = build_conversation_id_equivalence_map(seeds, cache_base=cache_base)
+    out: set[str] = set()
+    for raw in seeds:
+        for v in expand_conversation_id_variants(str(raw or "")):
+            out.update(eq_map.get(v, {v}))
+    return out
+
+
+_CANONICAL_CLOSE_TITLE_BODY_RE = re.compile(
+    r"^\[(?:待开始|进行中|已完成|已完结|完结|已废弃|阻塞)\](\[[^\]]+\].+)$"
+)
+
+
+def _canonical_title_match_key(title: str) -> str:
+    norm = re.sub(r"\]\s+", "]", str(title or "").strip()).strip()
+    if not norm or norm.startswith("[管理]"):
+        return ""
+    m = _CANONICAL_CLOSE_TITLE_BODY_RE.match(norm)
+    return m.group(1).strip() if m else ""
+
+
 def probe_local_db_and_logs(
     conv_ids: set[str] | list[str] | None = None,
     *,
@@ -630,20 +813,20 @@ def probe_local_db_and_logs(
     logs_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Read-only zero-UI probe of Gemini.app local ChatInfo2.store SQLite metadata and diagnostic*.log."""
-    home = Path.home()
-    resolved_cache = cache_base or Path(
-        os.environ.get("GEMINI_CACHE_BASE") or (home / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini")
-    ).expanduser()
-    resolved_logs = logs_dir or Path(
-        os.environ.get("GEMINI_DIAG_LOGS_DIR") or (home / "Library" / "Caches" / "com.google.GeminiMacOS" / "Logs")
-    ).expanduser()
+    resolved_cache = _resolve_default_gemini_cache_base(cache_base)
+    resolved_logs = _resolve_default_gemini_logs_dir(logs_dir)
 
     wanted = {
         c.replace("sidebar.conversation.", "", 1).strip()
         for c in (conv_ids or [])
         if isinstance(c, str) and c.strip()
     }
+    wanted_variants: set[str] = set()
+    for w in wanted:
+        wanted_variants.update(expand_conversation_id_variants(w))
+
     records: dict[str, dict[str, Any]] = {}
+    alias_to_recs: dict[str, list[dict[str, Any]]] = {}
     accessible = False
     db_files_checked = 0
     last_error = ""
@@ -676,14 +859,15 @@ def probe_local_db_and_logs(
             byte_expr = "ZBYTESIZE" if "ZBYTESIZE" in msg_cols else "0"
             art_expr = "ZHASTASKARTIFACTS" if "ZHASTASKARTIFACTS" in msg_cols else "0"
 
-            if wanted:
-                placeholders = ",".join("?" for _ in wanted)
-                wanted_list = sorted(wanted)
+            if wanted_variants:
+                placeholders = ",".join("?" for _ in wanted_variants)
+                wanted_list = sorted(wanted_variants)
                 info_rows = cur.execute(
                     "SELECT ZCHATUUID, ZROBINCONVERSATIONID, ZLASTUPDATEDTIME "
                     "FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID IS NOT NULL "
-                    f"AND (ZCHATUUID IN ({placeholders}) OR ZROBINCONVERSATIONID IN ({placeholders}))",
-                    wanted_list + wanted_list,
+                    f"AND (ZCHATUUID IN ({placeholders}) OR lower(replace(ZCHATUUID, '-', '')) IN ({placeholders}) "
+                    f"OR ZROBINCONVERSATIONID IN ({placeholders}))",
+                    wanted_list + wanted_list + wanted_list,
                 ).fetchall()
             else:
                 info_rows = cur.execute(
@@ -696,8 +880,8 @@ def probe_local_db_and_logs(
                 robin = str(raw_robin or "").strip()
                 if not cuuid:
                     continue
-                keys = [k for k in (cuuid, robin) if k]
-                if wanted and not any(k in wanted for k in keys):
+                all_keys = expand_conversation_id_variants(cuuid) | expand_conversation_id_variants(robin)
+                if wanted and not (all_keys & wanted):
                     continue
                 msg_row = cur.execute(
                     f"SELECT ZMESSAGEINDEX, ZISUSERTURN, ZCREATEDTIME, {byte_expr}, {art_expr} "
@@ -716,9 +900,15 @@ def probe_local_db_and_logs(
                     "has_task_artifacts": bool(msg_row[4]) if msg_row else False,
                     "diag_event": None,
                 }
-                for k in keys:
-                    if not wanted or k in wanted:
+                for ak in all_keys:
+                    alias_to_recs.setdefault(ak, []).append(rec)
+                if wanted:
+                    for k in all_keys & wanted:
                         records[k] = rec
+                else:
+                    for k in (cuuid, f"c_{cuuid.replace('-', '').lower()}", robin):
+                        if k:
+                            records[k] = rec
         except sqlite3.Error as exc:
             last_error = str(exc)
         finally:
@@ -754,8 +944,12 @@ def probe_local_db_and_logs(
                     ev = "aborted"
                 elif "[RemoteControl] Stream error:" in ln or "Loop exited with ERROR" in ln:
                     ev = "stream_error"
-                if ev and cid in records:
-                    records[cid]["diag_event"] = ev
+                if ev:
+                    if cid in alias_to_recs:
+                        for target_rec in alias_to_recs[cid]:
+                            target_rec["diag_event"] = ev
+                    elif cid in records:
+                        records[cid]["diag_event"] = ev
     except OSError:
         pass
 
@@ -767,11 +961,67 @@ def probe_local_db_and_logs(
     }
 
 
-def find_task_index(tasks: list[dict[str, Any]], identifier: str) -> int | None:
-    """Locate task index matching either `id` or `conversation_id`."""
-    for idx, task in enumerate(tasks):
-        if task.get("id") == identifier or (identifier and task.get("conversation_id") == identifier):
-            return idx
+def find_task_index(
+    tasks: list[dict[str, Any]],
+    identifier: str,
+    *,
+    equiv_ids: set[str] | None = None,
+    match_title: str = "",
+    prefer_open: bool = False,
+    allow_unique_open_title_fallback: bool = False,
+    cache_base: Path | None = None,
+) -> int | None:
+    """Locate task index matching `id` / `conversation_id` / ChatInfo2.store equivalence class (or unique open canonical title)."""
+    clean_id = str(identifier or "").strip()
+    if clean_id.startswith("sidebar.conversation."):
+        clean_id = clean_id.replace("sidebar.conversation.", "", 1).strip()
+
+    if clean_id:
+        exact_hits = [
+            idx
+            for idx, task in enumerate(tasks)
+            if task.get("id") == clean_id
+            or task.get("conversation_id") == clean_id
+            or task.get("robin_conversation_id") == clean_id
+            or task.get("id") == identifier
+            or task.get("conversation_id") == identifier
+        ]
+        if exact_hits:
+            if prefer_open:
+                open_exact = [idx for idx in exact_hits if not tasks[idx].get("closed")]
+                if open_exact:
+                    return open_exact[-1]
+            return exact_hits[0]
+
+        eq_set = set(equiv_ids) if equiv_ids is not None else resolve_equivalent_conversation_ids(clean_id, cache_base=cache_base)
+        if eq_set:
+            eq_hits: list[int] = []
+            for idx, task in enumerate(tasks):
+                task_keys: set[str] = set()
+                for field in ("id", "conversation_id", "robin_conversation_id"):
+                    val = str(task.get(field) or "").strip()
+                    if val:
+                        task_keys.update(expand_conversation_id_variants(val))
+                if task_keys & eq_set:
+                    eq_hits.append(idx)
+            if eq_hits:
+                if prefer_open:
+                    open_eq = [idx for idx in eq_hits if not tasks[idx].get("closed")]
+                    if open_eq:
+                        return open_eq[-1]
+                return eq_hits[-1]
+
+    if allow_unique_open_title_fallback and match_title:
+        want_key = _canonical_title_match_key(match_title)
+        if want_key:
+            open_title_hits = [
+                idx
+                for idx, task in enumerate(tasks)
+                if not task.get("closed") and _canonical_title_match_key(str(task.get("title") or "")) == want_key
+            ]
+            if len(open_title_hits) == 1:
+                return open_title_hits[0]
+
     return None
 
 
@@ -1137,7 +1387,12 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     with ledger_lock(paths["lock_file"]):
         ledger = load_ledger(paths["ledger_file"])
-        wanted_conv_ids = {str(t.get("conversation_id") or "") for t in ledger["tasks"] if not t.get("closed") and t.get("conversation_id")}
+        wanted_conv_ids = {
+            str(t.get("conversation_id") or "")
+            for t in ledger["tasks"]
+            if not t.get("closed") and t.get("conversation_id")
+        }
+        eq_map = build_conversation_id_equivalence_map(wanted_conv_ids | set(rows.keys())) if (wanted_conv_ids or rows) else {}
         db_probe = probe_local_db_and_logs(wanted_conv_ids) if wanted_conv_ids else {"accessible": False, "records": {}}
         open_tasks: list[dict[str, Any]] = []
         actionable_tasks: list[dict[str, Any]] = []
@@ -1149,9 +1404,17 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if task.get("closed"):
                 continue
             conv_id = str(task.get("conversation_id") or "")
+            eq_cands: set[str] = set()
             if conv_id:
-                tracked_conv_ids.add(conv_id)
+                for v in expand_conversation_id_variants(conv_id):
+                    eq_cands.update(eq_map.get(v, {v}))
+                tracked_conv_ids.update(eq_cands)
             row = rows.get(conv_id) if conv_id else None
+            if row is None and eq_cands:
+                for cand_id in sorted(eq_cands):
+                    if cand_id in rows:
+                        row = rows[cand_id]
+                        break
             db_rec = db_probe["records"].get(conv_id) if conv_id else None
             action = classify_patrol_action(row)
             git_info = probe_git_worktree(str(task.get("worktree") or ""))
@@ -1251,44 +1514,69 @@ def cmd_patrol(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
 
 
-def cmd_close(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
-    """CLI handler for `close`, enforcing terminal-status and optional sidebar verification gates."""
-    if args.status not in TERMINAL_STATUSES:
+def close_task(
+    identifier: str,
+    *,
+    status: str,
+    summary: str = "",
+    title: str = "",
+    verify_sidebar: bool = False,
+    fixture: str | None = None,
+    cache_base: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Close a tracked task by ID, ChatInfo2.store equivalent ID (ZCHATUUID <-> Robin ID), or unique open canonical title."""
+    if status not in TERMINAL_STATUSES:
         return EXIT_REJECTED, {
             "ok": False,
             "action": "close",
-            "id": args.id,
+            "id": identifier,
             "error": "non_terminal_status",
-            "message": f"Cannot close task with non-terminal status {args.status!r}; allowed: {list(TERMINAL_STATUSES)}",
+            "message": f"Cannot close task with non-terminal status {status!r}; allowed: {list(TERMINAL_STATUSES)}",
         }
 
     paths = get_paths()
     sidebar_row: dict[str, Any] | None = None
+    clean_req_id = str(identifier or "").strip().replace("sidebar.conversation.", "", 1).strip()
+    req_equiv = resolve_equivalent_conversation_ids(clean_req_id, cache_base=cache_base) if clean_req_id else set()
 
     with ledger_lock(paths["lock_file"]):
         ledger = load_ledger(paths["ledger_file"])
-        idx = find_task_index(ledger["tasks"], args.id)
+        idx = find_task_index(
+            ledger["tasks"],
+            identifier,
+            equiv_ids=req_equiv,
+            match_title=title,
+            prefer_open=True,
+            allow_unique_open_title_fallback=True,
+            cache_base=cache_base,
+        )
         if idx is None:
-            return EXIT_REJECTED, {"ok": False, "action": "close", "id": args.id, "error": "task_not_found"}
+            return EXIT_REJECTED, {"ok": False, "action": "close", "id": identifier, "error": "task_not_found"}
         task = ledger["tasks"][idx]
 
-        if args.verify_sidebar:
-            probe = probe_sidebar(fixture_path=args.fixture)
+        if verify_sidebar:
+            probe = probe_sidebar(fixture_path=fixture)
             if not probe["ok"]:
                 return EXIT_UNAVAILABLE, {
                     "ok": False,
                     "action": "close",
-                    "id": args.id,
+                    "id": identifier,
                     "error": f"sidebar_unavailable:{probe['state']}",
                     "reason": probe["reason"],
                 }
             conv_id = str(task.get("conversation_id") or "")
             sidebar_row = probe["rows"].get(conv_id) if conv_id else None
             if sidebar_row is None:
+                row_equiv = set(req_equiv) | (resolve_equivalent_conversation_ids(conv_id, cache_base=cache_base) if conv_id else set())
+                for cand_id in sorted(row_equiv):
+                    if cand_id in probe["rows"]:
+                        sidebar_row = probe["rows"][cand_id]
+                        break
+            if sidebar_row is None:
                 return EXIT_REJECTED, {
                     "ok": False,
                     "action": "close",
-                    "id": args.id,
+                    "id": identifier,
                     "error": "sidebar_row_missing",
                     "conversation_id": conv_id,
                 }
@@ -1296,7 +1584,7 @@ def cmd_close(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 return EXIT_REJECTED, {
                     "ok": False,
                     "action": "close",
-                    "id": args.id,
+                    "id": identifier,
                     "error": "task_still_in_progress",
                     "sidebar_row": sidebar_row,
                 }
@@ -1304,18 +1592,20 @@ def cmd_close(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 return EXIT_REJECTED, {
                     "ok": False,
                     "action": "close",
-                    "id": args.id,
+                    "id": identifier,
                     "error": "sidebar_title_not_terminal",
                     "sidebar_row": sidebar_row,
                 }
 
         now = time.time()
-        task["status"] = args.status
+        task["status"] = status
         task["closed"] = True
         task["closed_at"] = now
         task["updated_at"] = now
-        if args.summary:
-            task["close_summary"] = args.summary
+        if clean_req_id.startswith("c_") and clean_req_id not in (task.get("id"), task.get("conversation_id")):
+            task["robin_conversation_id"] = clean_req_id
+        if summary:
+            task["close_summary"] = summary
         if sidebar_row is not None:
             task["last_sidebar_title"] = sidebar_row["title"]
             task["last_title_status"] = sidebar_row["title_status"]
@@ -1323,7 +1613,7 @@ def cmd_close(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             task["title"] = sidebar_row["title"]
 
         save_ledger(paths["ledger_file"], ledger)
-        if args.summary and QUOTA_EXHAUSTED_RE.search(args.summary):
+        if summary and QUOTA_EXHAUSTED_RE.search(summary):
             save_quota_state(
                 paths["quota_file"],
                 {
@@ -1332,7 +1622,7 @@ def cmd_close(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                     "marked_at": now,
                     "expires_at": now + DEFAULT_QUOTA_COOLDOWN_SEC,
                     "reset_at": None,
-                    "reason": args.summary,
+                    "reason": summary,
                     "source": "tracker_close",
                     "task_id": task["id"],
                 },
@@ -1349,6 +1639,18 @@ def cmd_close(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "all_terminal": open_count == 0,
         "task": task,
     }
+
+
+def cmd_close(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """CLI handler for `close`, enforcing terminal-status and optional sidebar verification gates."""
+    return close_task(
+        args.id,
+        status=args.status,
+        summary=str(getattr(args, "summary", "") or ""),
+        title=str(getattr(args, "title", "") or ""),
+        verify_sidebar=bool(getattr(args, "verify_sidebar", False)),
+        fixture=getattr(args, "fixture", None),
+    )
 
 
 def cmd_reopen(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
@@ -1424,6 +1726,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_close.add_argument("--id", required=True, help="Task ID or conversation ID.")
     p_close.add_argument("--status", required=True, help=f"Terminal status ({'/'.join(TERMINAL_STATUSES)}).")
     p_close.add_argument("--summary", default="", help="Short completion/blocking/deprecation summary.")
+    p_close.add_argument("--title", default="", help="Optional canonical title fallback when matching open task across local/Robin IDs.")
     p_close.add_argument(
         "--verify-sidebar",
         action="store_true",
