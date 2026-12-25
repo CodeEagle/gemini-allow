@@ -7047,6 +7047,66 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                 self.assertEqual(rec_res["matched_candidates"], 1, rec_res)
                 self.assertEqual(rec_res["candidates"][0]["reason"], "tracker_closed:已完成")
 
+    def test_drain_blocks_on_cooldown_until_only_state_and_diag_log(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            state_dir = base / "state"
+            logs_dir = base / "logs"
+            proj_dir = base / "repo"
+            state_dir.mkdir(parents=True)
+            logs_dir.mkdir(parents=True)
+            proj_dir.mkdir(parents=True)
+
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_DIAG_LOGS_DIR": str(logs_dir),
+                    "GEMINI_DISPATCH_QUEUE_QUIET": "1",
+                },
+            ):
+                rc_add, res_add = q.cmd_add(add_args(dir=str(proj_dir), title="[进行中][Demo]限额拦截回归"))
+                self.assertEqual(rc_add, 0, res_add)
+
+                # Case 1: cooldown_until-only state written by gemini-allow must block dispatch
+                (state_dir / "gemini-quota-state.json").write_text(
+                    json.dumps(
+                        {
+                            "exhausted": True,
+                            "source": "gemini_allow",
+                            "reason": "over quota / modes disabled",
+                            "marked_at": time.time(),
+                            "cooldown_until": time.time() + 3600.0,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(q, "probe_gemini_running", return_value=True), \
+                     mock.patch.object(q, "probe_screen_locked", return_value=False), \
+                     mock.patch.object(q, "probe_idle_seconds", return_value=999.0):
+                    s1 = q.drain(q.Options(use_guard=False, executor=lambda *a: (0, "{}")))
+                self.assertIn("quota_exhausted", s1["blocked_by"], s1)
+                self.assertEqual(s1["processed"], [], s1)
+                self.assertEqual(len(q.list_jobs(q.queue_root(), "pending")), 1)
+
+                # Case 2: even with clear quota-state file, live diag log showing 7 modes disabled blocks dispatch
+                (state_dir / "gemini-quota-state.json").write_text(
+                    json.dumps({"exhausted": False, "cleared_at": 100.0}),
+                    encoding="utf-8",
+                )
+                ts_prefix = time.strftime("%Y%m%d-%H%M%S", time.localtime(time.time() - 30.0))
+                (logs_dir / "diagnostic20261225-100707-TEST.log").write_text(
+                    f"{ts_prefix}.000 [main] [QuotaEnforcementServiceImpl.swift fetchModeFeatureQuota():826] CheckModeFeatureQuota:\n"
+                    "    7 modes disabled,\n",
+                    encoding="utf-8",
+                )
+                with mock.patch.object(q, "probe_gemini_running", return_value=True), \
+                     mock.patch.object(q, "probe_screen_locked", return_value=False), \
+                     mock.patch.object(q, "probe_idle_seconds", return_value=999.0):
+                    s2 = q.drain(q.Options(use_guard=False, executor=lambda *a: (0, "{}")))
+                self.assertIn("quota_exhausted", s2["blocked_by"], s2)
+                self.assertEqual(s2["processed"], [], s2)
+
 
 if __name__ == "__main__":
     unittest.main()

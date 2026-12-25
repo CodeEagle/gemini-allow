@@ -703,6 +703,82 @@ class GeminiTaskTrackerTests(unittest.TestCase):
             self.assertEqual(rc_dup, tracker.EXIT_REJECTED)
             self.assertEqual(close_dup["error"], "task_not_found")
 
+    def test_quota_schema_interop_and_diag_log_probe(self) -> None:
+        import time
+        from unittest import mock
+
+        sys.path.insert(0, str(SCRIPT_DIR))
+        import gemini_task_tracker as tracker
+
+        logs_dir = self.root / "GeminiQuotaLogs"
+        logs_dir.mkdir(parents=True)
+        diag = logs_dir / "diagnostic20261225-100707-B759.log"
+
+        with mock.patch.dict(os.environ, self.env):
+            # 1) gemini-allow writes cooldown_until without expires_at -> must honor and NOT overwrite!
+            paths = tracker.get_paths()
+            now_ts = time.time()
+            tracker.save_quota_state(
+                paths["quota_file"],
+                {
+                    "exhausted": True,
+                    "source": "gemini_allow",
+                    "reason": "gemini_allow: over quota / modes disabled",
+                    "marked_at": now_ts,
+                    "cooldown_until": now_ts + 3600.0,
+                },
+            )
+            res = tracker.check_quota_availability()
+            self.assertFalse(res["available"], res)
+            self.assertEqual(res["source"], "quota_state")
+            self.assertEqual(res["state_source"], "gemini_allow")
+            persisted = tracker.load_quota_state(paths["quota_file"])
+            self.assertTrue(persisted["exhausted"], "must not wipe cooldown_until-only quota state")
+
+            # 2) mark_quota_exhausted writes both expires_at and cooldown_until
+            st = tracker.mark_quota_exhausted(reason="manual limit", source="test", cooldown_minutes=60.0, now=now_ts)
+            self.assertAlmostEqual(st["expires_at"], now_ts + 3600.0, places=2)
+            self.assertAlmostEqual(st["cooldown_until"], st["expires_at"], places=2)
+
+            # 3) clear_quota_state -> falls back to diagnostic log check when diag_logs_dir passed
+            tracker.clear_quota_state(now=1_000_000.0)
+            t_local = time.localtime(now_ts - 60.0)
+            ts_prefix = time.strftime("%Y%m%d-%H%M%S", t_local)
+            diag.write_text(
+                f"{ts_prefix}.000 [main] [QuotaEnforcementServiceImpl.swift fetchModeFeatureQuota():826] CheckModeFeatureQuota:\n"
+                "    7 modes disabled,\n",
+                encoding="utf-8",
+            )
+            res_diag = tracker.check_quota_availability(diag_logs_dir=logs_dir)
+            self.assertFalse(res_diag["available"], res_diag)
+            self.assertEqual(res_diag["source"], "gemini_diag_log")
+
+            # 4) Inline single-line CheckModeFeatureQuota also blocks, and 0 modes clears it
+            diag.write_text(
+                f"{ts_prefix}.500 [main] [QuotaEnforcementServiceImpl.swift applyInlineQuotaEnforcement(_:chatId:):919] Inline CheckModeFeatureQuota:     2 modes disabled,     7 actions disabled\n",
+                encoding="utf-8",
+            )
+            res_inline = tracker.check_quota_availability(diag_logs_dir=logs_dir)
+            self.assertFalse(res_inline["available"], res_inline)
+
+            diag.write_text(
+                f"{ts_prefix}.900 [main] [QuotaEnforcementServiceImpl.swift fetchModeFeatureQuota():826] CheckModeFeatureQuota:\n"
+                "    0 modes disabled,\n",
+                encoding="utf-8",
+            )
+            res_ok = tracker.check_quota_availability(diag_logs_dir=logs_dir)
+            self.assertTrue(res_ok["available"], res_ok)
+
+            # 5) Explicit clear_quota_state after log timestamp overrides stale limited entry
+            diag.write_text(
+                f"{ts_prefix}.500 [main] [QuotaEnforcementServiceImpl.swift applyInlineQuotaEnforcement(_:chatId:):919] Inline CheckModeFeatureQuota:     2 modes disabled,     7 actions disabled\n",
+                encoding="utf-8",
+            )
+            os.utime(diag, (now_ts - 60.0, now_ts - 60.0))
+            tracker.clear_quota_state(now=now_ts + 5.0)
+            res_after_clear = tracker.check_quota_availability(diag_logs_dir=logs_dir, now=now_ts + 10.0)
+            self.assertTrue(res_after_clear["available"], res_after_clear)
+
 
 if __name__ == "__main__":
     unittest.main()

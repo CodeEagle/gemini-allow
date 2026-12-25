@@ -2582,6 +2582,14 @@ struct QuotaSignalParser {
             }
             if let smp = flush() { out.append(smp) }
         }
+        if line.contains("CheckModeFeatureQuota:") && (line.contains("modes disabled") || line.contains("actions disabled")) {
+            let m = Self.firstInt(Self.modesDisabledRegex, line)
+            let a = Self.firstInt(Self.actionsDisabledRegex, line)
+            if m != nil || a != nil {
+                out.append(QuotaSample(kind: "feature", limited: (m ?? 0) > 0 || (a ?? 0) > 0))
+                return out
+            }
+        }
         if let n = Self.firstInt(Self.overQuotaRegex, line) {
             out.append(QuotaSample(kind: "info", limited: n > 0))
             return out
@@ -10367,7 +10375,9 @@ func isExternalQuotaExhausted(now: Date = Date()) -> Bool {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
         let exhausted = (obj["exhausted"] as? Bool) ?? false
-        let until = (obj["cooldown_until"] as? Double) ?? Double((obj["cooldown_until"] as? Int) ?? 0)
+        let cooldownUntil = (obj["cooldown_until"] as? Double) ?? Double((obj["cooldown_until"] as? Int) ?? 0)
+        let expiresAt = (obj["expires_at"] as? Double) ?? Double((obj["expires_at"] as? Int) ?? 0)
+        let until = max(cooldownUntil, expiresAt)
         if exhausted && until > ts {
             cachedExternalQuotaPaused = true
             return true
@@ -10384,6 +10394,18 @@ func isQuotaPaused(now: Date = Date()) -> Bool {
     return diagTailer.quotaMonitor.limited || now < axQuotaLimitedUntil || isExternalQuotaExhausted(now: now)
 }
 
+func shouldResyncExhaustedQuotaState(
+    isLimitedLocally: Bool,
+    ignoreQuotaEnabled: Bool,
+    externalQuotaExhausted: Bool,
+    now: Date,
+    lastResyncAt: Date,
+    minIntervalSec: TimeInterval = 30.0
+) -> Bool {
+    guard isLimitedLocally, !ignoreQuotaEnabled, !externalQuotaExhausted else { return false }
+    return now.timeIntervalSince(lastResyncAt) >= minIntervalSec
+}
+
 func logQuotaPauseThrottled(now: Date = Date()) {
     if now.timeIntervalSince(lastQuotaPauseLog) >= 60.0 {
         lastQuotaPauseLog = now
@@ -10393,19 +10415,24 @@ func logQuotaPauseThrottled(now: Date = Date()) {
 
 func syncDispatchQuotaState(exhausted: Bool, reason: String) {
     let nowTs = Date().timeIntervalSince1970
+    let untilTs = nowTs + 240.0 * 60.0
     let payload: [String: Any] = exhausted
         ? [
+            "version": 1,
             "exhausted": true,
             "source": "gemini_allow",
             "reason": reason,
             "marked_at": nowTs,
-            "cooldown_until": nowTs + 240.0 * 60.0
+            "expires_at": untilTs,
+            "cooldown_until": untilTs
         ]
         : [
+            "version": 1,
             "exhausted": false,
             "source": "gemini_allow",
             "reason": reason,
             "cleared_at": nowTs,
+            "expires_at": 0.0,
             "cooldown_until": 0.0
         ]
     if let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]) {
@@ -10690,6 +10717,7 @@ var pendingRemoteReconnectSince: [String: Date] = [:]
 var pendingAssistantReconnectConvIds: Set<String> = []
 var pendingAssistantReconnectSince: [String: Date] = [:]
 var prevIgnoreQuotaLogged: Bool? = nil
+var lastQuotaStateResyncAt: Date = .distantPast
 var lastRemoteReconnectInspect: [String: Date] = [:]
 var remoteReconnectUnloadedRetry: [String: Int] = [:]
 var lastAllowPressByConvId: [String: Date] = [:]
@@ -11524,6 +11552,12 @@ func runQuotaSelfTest() -> Bool {
         check(feed(mon, [noise] + feat(0, 0), at: t0.addingTimeInterval(90)) == [.recovered(60)], "B4 夹杂无关行仍应 recovered")
         let mon2 = QuotaLimitMonitor()
         check(feed(mon2, feat(0, 3), at: t0) == [.limited], "B5 actions disabled>0 应触发 limited")
+        let monInline = QuotaLimitMonitor()
+        let inlineLimited = "20261225-104632.209 [com.apple.main-thread] [QuotaEnforcementServiceImpl.swift applyInlineQuotaEnforcement(_:chatId:):919] Inline CheckModeFeatureQuota:     2 modes disabled,     7 actions disabled"
+        let inlineClear = "20261225-104633.000 [com.apple.main-thread] [QuotaEnforcementServiceImpl.swift applyInlineQuotaEnforcement(_:chatId:):919] Inline CheckModeFeatureQuota:     0 modes disabled,     0 actions disabled"
+        check(feed(monInline, [inlineLimited], at: t0) == [.limited], "B6 单行 Inline CheckModeFeatureQuota>0 应触发 limited")
+        check(feed(monInline, [inlineClear], at: t0.addingTimeInterval(5)).isEmpty, "B7 Inline 清零首样本防抖")
+        check(feed(monInline, [inlineClear], at: t0.addingTimeInterval(35)) == [.recovered(35)], "B8 Inline 清零持续>=20s 应恢复")
     }
     do {  // C. 抖动：正常→限额反复不应误报恢复
         let mon = QuotaLimitMonitor()
@@ -12142,6 +12176,14 @@ func runEventsSelfTest() -> Bool {
             && !isRecentAllowSelfEcho(sidebarId: robinSid, byteSize: 200, now: t0.addingTimeInterval(2), byConv: [robinSid: t0], lastAny: .distantPast)
             && !isRecentAllowSelfEcho(sidebarId: uuidSid, byteSize: 200, now: t0.addingTimeInterval(2), byConv: [:], lastAny: t0),
         "E50 精确收敛 Allow 自回声区间到 188..197B，绝不吞掉 200B 的「重新上线」与「连接上了」短指令"
+    )
+    check(
+        shouldResyncExhaustedQuotaState(isLimitedLocally: true, ignoreQuotaEnabled: false, externalQuotaExhausted: false, now: t0.addingTimeInterval(40), lastResyncAt: t0)
+            && !shouldResyncExhaustedQuotaState(isLimitedLocally: true, ignoreQuotaEnabled: true, externalQuotaExhausted: false, now: t0.addingTimeInterval(40), lastResyncAt: t0)
+            && !shouldResyncExhaustedQuotaState(isLimitedLocally: true, ignoreQuotaEnabled: false, externalQuotaExhausted: true, now: t0.addingTimeInterval(40), lastResyncAt: t0)
+            && !shouldResyncExhaustedQuotaState(isLimitedLocally: true, ignoreQuotaEnabled: false, externalQuotaExhausted: false, now: t0.addingTimeInterval(10), lastResyncAt: t0)
+            && !shouldResyncExhaustedQuotaState(isLimitedLocally: false, ignoreQuotaEnabled: false, externalQuotaExhausted: false, now: t0.addingTimeInterval(40), lastResyncAt: t0),
+        "E52 shouldResyncExhaustedQuotaState 严格覆盖 ignore_quota OFF 补写与防抖"
     )
     check(
         !shouldStopRescanOnContentLoaded(hasComposerInput: true, hasScrollToBottom: true, hasErrorOrReconnect: false, isStreaming: false, hasDenyError: false, textRowsChecked: 3, latestUserTextEmpty: false, didScrollThisPass: false)
@@ -14549,8 +14591,13 @@ while true {
         }
         let curIgnoreSt = resolveIgnoreQuotaRuntimeState(now: loopNow)
         if prevIgnoreQuotaLogged != curIgnoreSt.enabled {
-            if prevIgnoreQuotaLogged != nil {
+            if let wasIgnoring = prevIgnoreQuotaLogged {
                 log("QUOTA_SWITCH 忽略限额热开关已切换为 \(curIgnoreSt.enabled ? "ON" : "OFF") (source=\(curIgnoreSt.source))")
+                if wasIgnoring && !curIgnoreSt.enabled && (diagTailer.quotaMonitor.limited || loopNow < axQuotaLimitedUntil) {
+                    log("LIMIT_PAUSE 忽略限额已关闭，立即补同步限额状态至派发队列")
+                    syncDispatchQuotaState(exhausted: true, reason: "gemini_allow: ignore_quota turned off while over quota")
+                    lastQuotaStateResyncAt = loopNow
+                }
             }
             prevIgnoreQuotaLogged = curIgnoreSt.enabled
         }
@@ -14576,15 +14623,28 @@ while true {
                 } else {
                     log("LIMIT_PAUSE 检测到限额（over quota / modes disabled），暂停所有自动重试与巡检")
                     syncDispatchQuotaState(exhausted: true, reason: "gemini_allow: over quota / modes disabled")
+                    lastQuotaStateResyncAt = loopNow
                 }
             case .recovered(let dur):
                 axQuotaLimitedUntil = .distantPast
+                lastQuotaStateResyncAt = .distantPast
                 log(String(format: "LIMIT 限额已解除（持续约 %.0f 分钟），恢复自动重试与巡检", dur / 60.0))
                 syncDispatchQuotaState(exhausted: false, reason: String(format: "gemini_allow: recovered after %.0fm", dur / 60.0))
                 if limitResumeEnabled {
                     startLimitResumeEpoch(probe: false)
                 }
             }
+        }
+        if shouldResyncExhaustedQuotaState(
+            isLimitedLocally: diagTailer.quotaMonitor.limited || loopNow < axQuotaLimitedUntil,
+            ignoreQuotaEnabled: curIgnoreSt.enabled,
+            externalQuotaExhausted: isExternalQuotaExhausted(now: loopNow),
+            now: loopNow,
+            lastResyncAt: lastQuotaStateResyncAt
+        ) {
+            log("LIMIT_PAUSE 检测到队列 quota 状态未锁定，补同步限额状态至派发队列")
+            syncDispatchQuotaState(exhausted: true, reason: "gemini_allow: active over quota / modes disabled")
+            lastQuotaStateResyncAt = loopNow
         }
         if limitResumeEnabled {
             if limitResumePending && loopNow > limitResumeUntil {

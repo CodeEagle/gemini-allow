@@ -151,6 +151,7 @@ def mark_quota_exhausted(
         "exhausted": True,
         "marked_at": ts,
         "expires_at": expires_at,
+        "cooldown_until": expires_at,
         "reset_at": reset_at or None,
         "reason": reason,
         "source": source,
@@ -168,10 +169,141 @@ def clear_quota_state(*, now: float | None = None) -> dict[str, Any]:
         "version": 1,
         "exhausted": False,
         "cleared_at": ts,
+        "expires_at": 0.0,
+        "cooldown_until": 0.0,
     }
     with ledger_lock(paths["lock_file"]):
         save_quota_state(paths["quota_file"], state)
     return state
+
+
+_DIAG_ENTRY_TS_RE = re.compile(r"^(\d{8}-\d{6})")
+_DIAG_OVER_QUOTA_RE = re.compile(r"Quota info updated,\s*(\d+)\s+modes?\s+over quota")
+_DIAG_MODES_DISABLED_RE = re.compile(r"(\d+)\s+modes?\s+disabled")
+_DIAG_ACTIONS_DISABLED_RE = re.compile(r"(\d+)\s+actions?\s+disabled")
+
+
+def _parse_diag_entry_ts(line: str) -> float | None:
+    m = _DIAG_ENTRY_TS_RE.match(line)
+    if not m:
+        return None
+    try:
+        return time.mktime(time.strptime(m.group(1), "%Y%m%d-%H%M%S"))
+    except (ValueError, OverflowError):
+        return None
+
+
+def probe_gemini_diag_log_quota(
+    *,
+    logs_dir: Path,
+    cleared_at: float = 0.0,
+    now: float | None = None,
+    max_age_sec: float = 21600.0,
+) -> dict[str, Any] | None:
+    """Inspect the newest Gemini.app diagnostic log tail for active over-quota signals."""
+    if not logs_dir.is_dir():
+        return None
+    try:
+        candidates = sorted(
+            (p for p in logs_dir.glob("diagnostic*.log") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+    if not candidates:
+        return None
+    latest = candidates[0]
+    ts = time.time() if now is None else now
+    try:
+        st = latest.stat()
+    except OSError:
+        return None
+    if cleared_at > 0 and st.st_mtime <= cleared_at:
+        return {"limited": False, "log_file": latest.name}
+    if (ts - st.st_mtime) > max_age_sec:
+        return {"limited": False, "log_file": latest.name}
+
+    try:
+        with open(latest, "rb") as fh:
+            if st.st_size > 98304:
+                fh.seek(-98304, os.SEEK_END)
+            raw_bytes = fh.read()
+    except OSError:
+        return None
+
+    lines = raw_bytes.decode("utf-8", errors="replace").splitlines()
+    kind_state: dict[str, tuple[bool, float, str]] = {}
+    pending_feature = False
+    pending_ts: float = 0.0
+    modes_dis: int | None = None
+    actions_dis: int | None = None
+
+    def _flush_pending() -> None:
+        nonlocal pending_feature, modes_dis, actions_dis
+        if pending_feature and (modes_dis is not None or actions_dis is not None):
+            lim = ((modes_dis or 0) > 0) or ((actions_dis or 0) > 0)
+            eff_ts = pending_ts if pending_ts > 0 else st.st_mtime
+            reason = f"CheckModeFeatureQuota: {modes_dis or 0} modes disabled, {actions_dis or 0} actions disabled"
+            kind_state["feature"] = (lim, eff_ts, reason)
+        pending_feature = False
+        modes_dis = None
+        actions_dis = None
+
+    for line in lines:
+        entry_ts = _parse_diag_entry_ts(line)
+        if pending_feature:
+            if entry_ts is None:
+                m_m = _DIAG_MODES_DISABLED_RE.search(line)
+                if m_m:
+                    modes_dis = int(m_m.group(1))
+                m_a = _DIAG_ACTIONS_DISABLED_RE.search(line)
+                if m_a:
+                    actions_dis = int(m_a.group(1))
+                if modes_dis is not None and actions_dis is not None:
+                    _flush_pending()
+                continue
+            _flush_pending()
+
+        if "CheckModeFeatureQuota:" in line and ("modes disabled" in line or "actions disabled" in line):
+            m_m = _DIAG_MODES_DISABLED_RE.search(line)
+            m_a = _DIAG_ACTIONS_DISABLED_RE.search(line)
+            if m_m or m_a:
+                md = int(m_m.group(1)) if m_m else 0
+                ad = int(m_a.group(1)) if m_a else 0
+                eff_ts = entry_ts if entry_ts is not None else st.st_mtime
+                kind_state["feature"] = (md > 0 or ad > 0, eff_ts, f"Inline CheckModeFeatureQuota: {md} modes disabled, {ad} actions disabled")
+                continue
+
+        m_oq = _DIAG_OVER_QUOTA_RE.search(line)
+        if m_oq:
+            n = int(m_oq.group(1))
+            eff_ts = entry_ts if entry_ts is not None else st.st_mtime
+            kind_state["info"] = (n > 0, eff_ts, f"Quota info updated, {n} modes over quota")
+            continue
+
+        if "fetchModeFeatureQuota" in line and "CheckModeFeatureQuota:" in line:
+            pending_feature = True
+            pending_ts = entry_ts if entry_ts is not None else st.st_mtime
+            modes_dis = None
+            actions_dis = None
+
+    _flush_pending()
+
+    for _, (is_lim, sample_ts, reason) in kind_state.items():
+        if not is_lim:
+            continue
+        if cleared_at > 0 and sample_ts <= cleared_at:
+            continue
+        if (ts - sample_ts) > max_age_sec:
+            continue
+        return {
+            "limited": True,
+            "reason": reason,
+            "ts": sample_ts,
+            "log_file": latest.name,
+        }
+    return {"limited": False, "log_file": latest.name}
 
 
 
@@ -237,6 +369,7 @@ def check_quota_availability(
     *,
     ledger_lookback_sec: float = DEFAULT_LEDGER_LOOKBACK_SEC,
     now: float | None = None,
+    diag_logs_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Check whether Gemini.app Task quota is believed available without touching UI."""
     paths = get_paths()
@@ -249,18 +382,22 @@ def check_quota_availability(
         cleared_at = float(qstate.get("cleared_at") or 0.0)
         if qstate.get("exhausted"):
             expires_at = qstate.get("expires_at")
+            cooldown_until = qstate.get("cooldown_until")
             parsed_reset = parse_iso_timestamp(qstate.get("reset_at"))
-            effective_expiry = None
-            if isinstance(expires_at, (int, float)):
-                effective_expiry = float(expires_at)
+            cand_exps: list[float] = []
+            for v in (expires_at, cooldown_until):
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > 0:
+                    cand_exps.append(float(v))
+            effective_expiry: float | None = max(cand_exps) if cand_exps else None
             if parsed_reset is not None:
-                effective_expiry = parsed_reset
+                effective_expiry = max(effective_expiry, parsed_reset) if effective_expiry is not None else parsed_reset
             if effective_expiry is not None and ts < effective_expiry:
                 return {
                     "ok": True,
                     "action": "quota-check",
                     "available": False,
                     "source": "quota_state",
+                    "state_source": str(qstate.get("source") or "quota_state"),
                     "reason": qstate.get("reason") or "Gemini.app Task quota marked exhausted",
                     "reset_at": qstate.get("reset_at"),
                     "expires_at": effective_expiry,
@@ -268,7 +405,10 @@ def check_quota_availability(
                     "marked_at": qstate.get("marked_at"),
                 }
             # Expired: auto-clear persisted exhausted flag
-            save_quota_state(paths["quota_file"], {"version": 1, "exhausted": False, "cleared_at": ts})
+            save_quota_state(
+                paths["quota_file"],
+                {"version": 1, "exhausted": False, "cleared_at": ts, "expires_at": 0.0, "cooldown_until": 0.0},
+            )
             cleared_at = ts
 
         ledger = load_ledger(paths["ledger_file"])
@@ -293,6 +433,28 @@ def check_quota_availability(
                     "expires_at": closed_at + float(ledger_lookback_sec),
                     "remaining_sec": round((closed_at + float(ledger_lookback_sec)) - ts, 1),
                 }
+
+    eff_diag_dir: Path | None
+    if diag_logs_dir is not None:
+        eff_diag_dir = diag_logs_dir
+    elif os.environ.get("GEMINI_DIAG_LOGS_DIR", "").strip():
+        eff_diag_dir = Path(os.environ["GEMINI_DIAG_LOGS_DIR"].strip()).expanduser()
+    elif os.environ.get("GEMINI_DISPATCH_STATE_DIR", "").strip():
+        eff_diag_dir = None
+    else:
+        eff_diag_dir = _resolve_real_user_home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Logs"
+
+    if eff_diag_dir is not None:
+        diag_res = probe_gemini_diag_log_quota(logs_dir=eff_diag_dir, cleared_at=cleared_at, now=ts)
+        if diag_res and diag_res.get("limited"):
+            return {
+                "ok": True,
+                "action": "quota-check",
+                "available": False,
+                "source": "gemini_diag_log",
+                "reason": diag_res.get("reason") or "CheckModeFeatureQuota disabled",
+                "log_file": diag_res.get("log_file"),
+            }
 
     return {
         "ok": True,

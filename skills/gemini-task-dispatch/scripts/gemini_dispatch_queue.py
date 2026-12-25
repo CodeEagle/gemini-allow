@@ -2737,7 +2737,7 @@ def probe_quota_available() -> dict[str, Any]:
     qfile = state_dir_path() / "gemini-quota-state.json"
     qdata = read_json(qfile) or {}
     exhausted = bool(qdata.get("exhausted"))
-    until = float(qdata.get("cooldown_until") or 0)
+    until = max(float(qdata.get("cooldown_until") or 0), float(qdata.get("expires_at") or 0))
     if exhausted and until > time.time():
         return {"available": False, "source": str(qdata.get("source") or "quota_state_file")}
     return {"available": True, "source": "fallback_state_file"}
