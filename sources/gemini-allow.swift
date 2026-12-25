@@ -2873,7 +2873,11 @@ private let structRule1Patterns: [NSRegularExpression] = [
 ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive, .dotMatchesLineSeparators]) }
 
 private let structLocalSubjectPattern = #"(?:本机|本地|桌面端|Mac|工作区|工作目录|本地目录|本地文件夹|文件夹连接|Connected\s+Folder|local\s+(?:tools?|workspace|files?|terminal|shell|env(?:ironment)?|bridge|client|device)|仓库目录|文件系统|终端通道|终端工具|执行通道|执行环境|连接管道|工具连接|工具通道|客户端连接|本地桥接|执行桥接|本地设备|本地工具|云端\s*Linux\s*环境)"#
-private let structDisconnectedStatePattern = #"(?:未挂载|未连接|未绑定|未就绪|未接通|未在线|不在本机|没有挂载|没有连接|没有本地.{0,8}权限|已断开|仍断开|处于断开|刚断开|刚刚断开|休眠断开|断连|已离线|处于离线|通道离线|连接离线|设备离线|客户端离线|桥接离线|已脱落|脱落|已掉线|掉线|不可用|不可达|不可访问|无法访问|无法读写|无法直接访问|无法调用本地|无法执行本地|已关闭|已失效|已到期|已过期|已中断|纯云端|仅云端|云端模式|云端环境|路由到了云端|脱离本机|offline|disconnected|not\s+connected)"#
+private let structDisconnectedStatePattern = #"(?:未挂载|未连接|未绑定|未就绪|未接通|未在线|不在本机|没有挂载|没有连接|没有本地.{0,8}权限|已断开|仍断开|处于断开|刚断开|刚刚断开|休眠断开|流断开|连接断开|通道断开|桥接断开|出现.{0,6}断开|发生.{0,6}断开|断连|已离线|处于离线|通道离线|连接离线|设备离线|客户端离线|桥接离线|已脱落|脱落|已掉线|掉线|不可用|不可达|不可访问|无法访问|无法读写|无法直接访问|无法调用本地|无法执行本地|已关闭|已失效|已到期|已过期|已中断|纯云端|仅云端|云端模式|云端环境|路由到了云端|脱离本机|REMOTE_TOOL_DEVICE_UNREACHABLE|Client\s+stream\s+disconnected|device\s+unreachable|offline|disconnected|not\s+connected)"#
+private let structRemoteStreamDisconnectedRegex = try? NSRegularExpression(
+    pattern: #"(?:REMOTE_TOOL_DEVICE_UNREACHABLE|Client\s+stream\s+disconnected)"#,
+    options: [.caseInsensitive]
+)
 
 private let structDisconnectPairRegex1 = try? NSRegularExpression(
     pattern: "\(structLocalSubjectPattern).{0,32}\(structDisconnectedStatePattern)",
@@ -3003,6 +3007,28 @@ func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason:
             let clean = m.matched.replacingOccurrences(of: "\n", with: " ")
             return ("assistant:cta-reconnect | \(clean.prefix(48))", false)
         }
+    }
+
+    // 末尾最后 1~2 个非空行剥离空白及首尾 Markdown 粗体/反引号修饰后精确等于重连指令
+    let standaloneReconnectLines: Set<String> = [
+        "重新上线", "重连上线", "重新连接上线", "客户端重新连接", "reconnect client"
+    ]
+    let nonEmptyTailLines = tail400
+        .components(separatedBy: .newlines)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+    let mdTrimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*_`"))
+    for rawLine in nonEmptyTailLines.suffix(2).reversed() {
+        let stripped = rawLine.trimmingCharacters(in: mdTrimChars)
+        if standaloneReconnectLines.contains(stripped.lowercased()) {
+            return ("assistant:standalone-reconnect | \(stripped)", false)
+        }
+    }
+
+    if let streamDisc = firstRegexMatch(structRemoteStreamDisconnectedRegex, in: tail1200)
+        ?? firstRegexMatch(structRemoteStreamDisconnectedRegex, in: head900) {
+        let clean = streamDisc.matched.replacingOccurrences(of: "\n", with: " ")
+        return ("assistant:local-disconnect | \(clean.prefix(48))", false)
     }
 
     if firstRegexMatch(structHumanDecisionRegex, in: tail240) != nil {
@@ -10983,6 +11009,7 @@ var prevIgnoreQuotaLogged: Bool? = nil
 var lastQuotaStateResyncAt: Date = .distantPast
 var lastRemoteReconnectInspect: [String: Date] = [:]
 var remoteReconnectUnloadedRetry: [String: Int] = [:]
+var lastSeenReconnectSqlProgress: [String: (lastUpdatedTime: Double, maxMsgIdx: Int)] = [:]
 var lastAllowPressByConvId: [String: Date] = [:]
 var lastAnyAllowPressAt: Date = .distantPast
 var lastReconnectDiagLog: [String: Date] = [:]
@@ -11038,6 +11065,81 @@ func isReconnectInspectContentReady(
         return !latestAssistantText.isEmpty || textRowsChecked > 0
     }
     return !latestUserText.isEmpty || !latestAssistantText.isEmpty || textRowsChecked > 0
+}
+
+func computePostScrollRescanBudget(deadlineRemaining: TimeInterval) -> TimeInterval {
+    return max(1.6, min(2.2, deadlineRemaining))
+}
+
+func reconnectMaxUnloadedRetries(
+    prio: Int,
+    matchedTarget: Bool,
+    textRowsChecked: Int,
+    latestUserTextEmpty: Bool,
+    isStreaming: Bool,
+    hasDenyError: Bool
+) -> Int {
+    if matchedTarget && textRowsChecked == 0 && latestUserTextEmpty && !isStreaming && !hasDenyError {
+        return 6
+    }
+    return prio == 0 ? 4 : 2
+}
+
+func resetUnloadedRetryIfWatermarkAdvanced(
+    cid: String,
+    lastUpdatedTime: Double,
+    maxMsgIdx: Int,
+    lastProgress: inout [String: (lastUpdatedTime: Double, maxMsgIdx: Int)],
+    unloadedRetry: inout [String: Int]
+) -> Bool {
+    let cur = (lastUpdatedTime: lastUpdatedTime, maxMsgIdx: maxMsgIdx)
+    defer { lastProgress[cid] = cur }
+    guard let prev = lastProgress[cid] else { return false }
+    if cur.lastUpdatedTime > prev.lastUpdatedTime || cur.maxMsgIdx > prev.maxMsgIdx {
+        unloadedRetry.removeValue(forKey: cid)
+        return true
+    }
+    return false
+}
+
+func selectCrossWindowReconnectPriority(
+    rowInProgress: Bool,
+    isTerminalChat: Bool,
+    hasShortTurnEvent: Bool,
+    hasAssistWakeupEvent: Bool,
+    watermarkEligible: Bool,
+    hasBadge: Bool,
+    hasReconnectWatermark: Bool,
+    recentStreamDefer: Bool
+) -> Int? {
+    if rowInProgress {
+        return nil
+    }
+    if hasShortTurnEvent && !recentStreamDefer {
+        return 0
+    } else if hasAssistWakeupEvent && !recentStreamDefer {
+        return 0
+    } else if !isTerminalChat && watermarkEligible && !recentStreamDefer && (hasBadge || hasReconnectWatermark) {
+        return hasBadge ? 0 : 1
+    }
+    return nil
+}
+
+func isReconnectTargetAlreadySelectedInWindow(
+    targetCid: String,
+    targetRk: String,
+    selectedSidebarId: String?,
+    windowTitle: String
+) -> Bool {
+    if !targetCid.isEmpty, let selId = selectedSidebarId, selId == targetCid {
+        return true
+    }
+    let normWin = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+    let normTarget = targetRk.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !normTarget.isEmpty, !normWin.isEmpty, normWin != "Gemini", normWin == normTarget {
+        return true
+    }
+    return false
 }
 
 func logReconnectDiagThrottled(sessionKey: String, tag: String, prefixLabel: String, reason: String) {
@@ -12999,6 +13101,94 @@ func runEventsSelfTest() -> Bool {
             && !isReconnectInspectContentReady(matchedTarget: true, hasComposerInput: true, hasScrollToBottom: false, hasDenyError: false, latestUserText: "连接上了，请继续", latestAssistantText: "", textRowsChecked: 0, assistantReconnectReason: nil, expectsAssistantTurn: true)
             && isReconnectInspectContentReady(matchedTarget: true, hasComposerInput: true, hasScrollToBottom: false, hasDenyError: false, latestUserText: "连接上了，请继续", latestAssistantText: "Mac 客户端离线", textRowsChecked: 1, assistantReconnectReason: nil, expectsAssistantTurn: true),
         "E51 存在回到底部按钮或刚滚底未稳定或期望助手回合未出正文时绝不提前放行或清空 pending 重连状态"
+    )
+
+    let standaloneHit1 = matchAssistantReconnectCue("已完成本轮巡检并推进已过审轨道的归档与合流。\n\n重新上线", isRemoteSynced: false)
+    let standaloneHit2 = matchAssistantReconnectCue("当前状态已记录。\n**重新上线**\n", isRemoteSynced: false)
+    let standaloneHit3 = matchAssistantReconnectCue("请恢复连接\n`reconnect client`", isRemoteSynced: false)
+    let standaloneMetaBlock = matchAssistantReconnectCue("需求讨论：如果我发如下示例：\n\n重新上线", isRemoteSynced: false)
+    let standaloneQuotaBlock = matchAssistantReconnectCue("您已达到用量上限，请 2 小时后再试。\n\n重新上线", isRemoteSynced: false)
+    check(
+        (standaloneHit1.reason?.hasPrefix("assistant:standalone-reconnect |") ?? false) && !standaloneHit1.blockedByQuota
+            && (standaloneHit2.reason?.hasPrefix("assistant:standalone-reconnect |") ?? false)
+            && (standaloneHit3.reason?.hasPrefix("assistant:standalone-reconnect |") ?? false)
+            && standaloneMetaBlock.reason == nil && !standaloneMetaBlock.blockedByQuota
+            && standaloneQuotaBlock.reason == nil && standaloneQuotaBlock.blockedByQuota,
+        "E53 助手回复末尾独立行「重新上线」含 Markdown 修饰可命中，且元讨论与配额拦截生效"
+    )
+
+    let streamDiscHit1 = matchAssistantReconnectCue("实跑审查后段本地设备连接出现流断开（REMOTE_TOOL_DEVICE_UNREACHABLE）", isRemoteSynced: false)
+    let streamDiscHit2 = matchAssistantReconnectCue("Tool execution failed: Client stream disconnected during command", isRemoteSynced: false)
+    let streamDiscHit3 = matchAssistantReconnectCue("本地工具执行过程中出现连接断开，请恢复后继续。", isRemoteSynced: false)
+    let streamDiscMeta = matchAssistantReconnectCue("测试关键字：模拟日志里出现 REMOTE_TOOL_DEVICE_UNREACHABLE", isRemoteSynced: false)
+    check(
+        (streamDiscHit1.reason?.hasPrefix("assistant:local-disconnect |") ?? false)
+            && (streamDiscHit2.reason?.hasPrefix("assistant:local-disconnect |") ?? false)
+            && (streamDiscHit3.reason?.hasPrefix("assistant:local-disconnect |") ?? false)
+            && streamDiscMeta.reason == nil,
+        "E54 REMOTE_TOOL_DEVICE_UNREACHABLE / Client stream disconnected / 出现流断开准确识别并遵守元讨论排除"
+    )
+
+    check(
+        selectCrossWindowReconnectPriority(
+            rowInProgress: true,
+            isTerminalChat: false,
+            hasShortTurnEvent: true,
+            hasAssistWakeupEvent: true,
+            watermarkEligible: true,
+            hasBadge: true,
+            hasReconnectWatermark: true,
+            recentStreamDefer: false
+        ) == nil
+            && selectCrossWindowReconnectPriority(
+                rowInProgress: false,
+                isTerminalChat: false,
+                hasShortTurnEvent: true,
+                hasAssistWakeupEvent: false,
+                watermarkEligible: false,
+                hasBadge: false,
+                hasReconnectWatermark: false,
+                recentStreamDefer: false
+            ) == 0,
+        "E55 侧边栏处于 In progress 流式态时暂缓跨窗重连巡检，退出流式态后恢复 prio=0"
+    )
+
+    check(
+        isReconnectTargetAlreadySelectedInWindow(
+            targetCid: "cid-123",
+            targetRk: "[管理] Demo",
+            selectedSidebarId: "cid-123",
+            windowTitle: "Gemini"
+        )
+            && isReconnectTargetAlreadySelectedInWindow(
+                targetCid: "cid-123",
+                targetRk: "[管理] Demo",
+                selectedSidebarId: "cid-other",
+                windowTitle: "[管理] Demo"
+            )
+            && !isReconnectTargetAlreadySelectedInWindow(
+                targetCid: "cid-123",
+                targetRk: "[管理] Demo",
+                selectedSidebarId: "cid-other",
+                windowTitle: "Gemini"
+            ),
+        "E56 目标会话已在当前窗口选中时跳过冗余侧边栏 AXPress"
+    )
+
+    var testProgress: [String: (lastUpdatedTime: Double, maxMsgIdx: Int)] = [:]
+    var testUnloaded: [String: Int] = ["cid-long": 5]
+    let firstInit = resetUnloadedRetryIfWatermarkAdvanced(cid: "cid-long", lastUpdatedTime: 100, maxMsgIdx: 200, lastProgress: &testProgress, unloadedRetry: &testUnloaded)
+    let noAdv = resetUnloadedRetryIfWatermarkAdvanced(cid: "cid-long", lastUpdatedTime: 100, maxMsgIdx: 200, lastProgress: &testProgress, unloadedRetry: &testUnloaded)
+    let didAdv = resetUnloadedRetryIfWatermarkAdvanced(cid: "cid-long", lastUpdatedTime: 105, maxMsgIdx: 201, lastProgress: &testProgress, unloadedRetry: &testUnloaded)
+    check(
+        abs(computePostScrollRescanBudget(deadlineRemaining: -2.0) - 1.6) < 0.001
+            && abs(computePostScrollRescanBudget(deadlineRemaining: 0.2) - 1.6) < 0.001
+            && abs(computePostScrollRescanBudget(deadlineRemaining: 1.9) - 1.9) < 0.001
+            && abs(computePostScrollRescanBudget(deadlineRemaining: 5.0) - 2.2) < 0.001
+            && reconnectMaxUnloadedRetries(prio: 1, matchedTarget: true, textRowsChecked: 0, latestUserTextEmpty: true, isStreaming: false, hasDenyError: false) == 6
+            && reconnectMaxUnloadedRetries(prio: 1, matchedTarget: true, textRowsChecked: 2, latestUserTextEmpty: false, isStreaming: false, hasDenyError: false) == 2
+            && !firstInit && !noAdv && didAdv && testUnloaded["cid-long"] == nil,
+        "E57 SCROLL_BOTTOM 独立保底 postBudget(1.6..2.2s)、空文本至少 6 次重试及 SQLite 水位推进自动清零"
     )
 
     if failures.isEmpty {
@@ -15327,9 +15517,9 @@ func rescanAfterSwitch(
                 scrolledThisPass = true
                 let sErr = AXUIElementPerformAction(sb, "AXPress" as CFString)
                 log("  SCROLL_BOTTOM[\(tag)] -> \(sErr == .success ? "ok" : "err(\(sErr.rawValue))")")
-                Thread.sleep(forTimeInterval: 0.75)
+                Thread.sleep(forTimeInterval: 0.85)
                 if shouldYieldToDispatchOrStop() { return (nil, nil, false, true) }
-                let postBudget = min(1.5, max(0.35, deadline.timeIntervalSinceNow))
+                let postBudget = computePostScrollRescanBudget(deadlineRemaining: deadline.timeIntervalSinceNow)
                 rescan = scanWindow(nw, collectFlags: false, collectSelectionOnly: true, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: postBudget, stopOnFirstAllow: true)
             }
 
@@ -15497,6 +15687,15 @@ while true {
             lastBurstUntil = max(lastBurstUntil, loopNow.addingTimeInterval(6.0))
         }
         if remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled {
+            for (cid, wm) in metaObserver.watermarksBySidebarId {
+                _ = resetUnloadedRetryIfWatermarkAdvanced(
+                    cid: cid,
+                    lastUpdatedTime: wm.lastUpdatedTime,
+                    maxMsgIdx: wm.maxMsgIdx,
+                    lastProgress: &lastSeenReconnectSqlProgress,
+                    unloadedRetry: &remoteReconnectUnloadedRetry
+                )
+            }
             for cid in shortUserTurnIds {
                 let byteSize = metaObserver.watermarksBySidebarId[cid]?.latestShortUserByteSize
                     ?? metaObserver.watermarksBySidebarId[cid]?.latestByteSize ?? 0
@@ -16027,16 +16226,16 @@ while true {
                         let unloadCount = remoteReconnectUnloadedRetry[cid] ?? 0
                         let deferSec: TimeInterval = unloadCount > 0 ? (hasShortTurnEvent ? 10.0 : 20.0) : 2.5
                         let recentStreamDefer = lastInsp.map { now.timeIntervalSince($0) < deferSec } ?? false
-                        let prio: Int?
-                        if hasShortTurnEvent && !recentStreamDefer {
-                            prio = 0
-                        } else if hasAssistWakeupEvent && !recentStreamDefer {
-                            prio = 0
-                        } else if !isTerminalChat && !rowInProgress && watermarkEligible && !recentStreamDefer && (hasBadge || metaObserver.reconnectWatermarkToken(for: cid) != nil) {
-                            prio = hasBadge ? 0 : 1
-                        } else {
-                            prio = nil
-                        }
+                        let prio = selectCrossWindowReconnectPriority(
+                            rowInProgress: rowInProgress,
+                            isTerminalChat: isTerminalChat,
+                            hasShortTurnEvent: hasShortTurnEvent,
+                            hasAssistWakeupEvent: hasAssistWakeupEvent,
+                            watermarkEligible: watermarkEligible,
+                            hasBadge: hasBadge,
+                            hasReconnectWatermark: metaObserver.reconnectWatermarkToken(for: cid) != nil,
+                            recentStreamDefer: recentStreamDefer
+                        )
                         guard let p = prio else { continue }
                         let ts = lastInsp ?? .distantPast
                         if let cur = selectedReconnect {
@@ -16065,18 +16264,29 @@ while true {
                         }
                         lastCrossChatSwitchAt = Date()
                         lastTickHadAction = true
-                        log("RECONNECT 事件巡检 [\(target.name.prefix(50))] prio=\(target.prio)")
-                        let rjr = pressSidebarRowWithRelocate(target.el, sidebarId: target.cid, in: w, logLabel: "巡检")
-                        if rjr == .invalidUIElement {
-                            continue
+                        let curWinTitle = str(w, "AXTitle").replacingOccurrences(of: "\n", with: " ")
+                        let alreadySelected = isReconnectTargetAlreadySelectedInWindow(
+                            targetCid: target.cid,
+                            targetRk: target.rk,
+                            selectedSidebarId: scan.selectedSidebarId,
+                            windowTitle: curWinTitle
+                        )
+                        if alreadySelected {
+                            log("RECONNECT 事件巡检 [\(target.name.prefix(50))] prio=\(target.prio)（当前窗口已选中目标，跳过侧边栏 AXPress）")
+                        } else {
+                            log("RECONNECT 事件巡检 [\(target.name.prefix(50))] prio=\(target.prio)")
+                            let rjr = pressSidebarRowWithRelocate(target.el, sidebarId: target.cid, in: w, logLabel: "巡检")
+                            if rjr == .invalidUIElement {
+                                continue
+                            }
                         }
                         let (recWin, recRescan, recHitAllow, recAborted) = rescanAfterSwitch(
                             ax: ax,
                             fallbackWindow: w,
                             pid: pid,
                             tag: "重连巡检",
-                            delaysMs: [max(switchWaitMs, 650), 750, 1000, 1250],
-                            deadline: Date().addingTimeInterval(5.0),
+                            delaysMs: alreadySelected ? [150, 500, 900] : [max(switchWaitMs, 650), 750, 1000, 1250],
+                            deadline: Date().addingTimeInterval(7.5),
                             isRemoteSynced: metaObserver.remoteSyncedSidebarIds.contains(target.cid),
                             allowEarlyContinue: false,
                             stopOnContentLoaded: true
@@ -16098,6 +16308,10 @@ while true {
                         var streamingUserTriggeredReconnect = false
                         var didRestartApp = false
                         var hadTransientSendFail = false
+                        var recMatchedTarget = false
+                        var recTextRowsChecked = 0
+                        var recLatestUserTextEmpty = true
+                        var recHasDenyError = false
                         if !recHitAllow, let wr = recRescan, let ww = recWin {
                             stillStreamingRec = wr.isStreaming
                             if wr.isStreaming {
@@ -16114,6 +16328,10 @@ while true {
                                 selectedSidebarId: wr.selectedSidebarId,
                                 selectedSidebarTitle: wr.selectedSidebarTitle
                             )
+                            recMatchedTarget = matchedTarget
+                            recTextRowsChecked = wr.textRowsChecked
+                            recLatestUserTextEmpty = wr.latestUserText.isEmpty
+                            recHasDenyError = wr.hasDenyError
                             let expectsAssist = pendingAssistantReconnectConvIds.contains(target.cid) && !pendingRemoteReconnectConvIds.contains(target.cid)
                             loadedRec = isReconnectInspectContentReady(
                                 matchedTarget: matchedTarget,
@@ -16186,7 +16404,14 @@ while true {
                             let nextUnloaded = (remoteReconnectUnloadedRetry[target.cid] ?? 0) + 1
                             remoteReconnectUnloadedRetry[target.cid] = nextUnloaded
                             lastRemoteReconnectInspect[target.cid] = Date()
-                            let maxUnloaded = (target.prio == 0 ? 4 : 2)
+                            let maxUnloaded = reconnectMaxUnloadedRetries(
+                                prio: target.prio,
+                                matchedTarget: recMatchedTarget,
+                                textRowsChecked: recTextRowsChecked,
+                                latestUserTextEmpty: recLatestUserTextEmpty,
+                                isStreaming: stillStreamingRec,
+                                hasDenyError: recHasDenyError
+                            )
                             if nextUnloaded >= maxUnloaded {
                                 pendingRemoteReconnectConvIds.remove(target.cid)
                                 pendingRemoteReconnectSince.removeValue(forKey: target.cid)

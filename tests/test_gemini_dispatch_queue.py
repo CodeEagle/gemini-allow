@@ -7138,6 +7138,80 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                 self.assertFalse(q._should_bypass_idle_gate_for_native_ax(q.Options(backend="auto", min_idle=3.0, executor=lambda *a: (0, "{}"))))
 
 
+    def test_cmd_add_nonblocking_during_slow_drain(self):
+        import threading
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            proj_a = Path(tmp) / "proj_a"
+            proj_b = Path(tmp) / "proj_b"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            proj_a.mkdir(parents=True, exist_ok=True)
+            proj_b.mkdir(parents=True, exist_ok=True)
+            started = threading.Event()
+            release = threading.Event()
+
+            def slow_executor(*_args, **_kwargs):
+                started.set()
+                release.wait(timeout=3.0)
+                return 0, json.dumps({"ok": True, "conversation_id": "conv-slow-1"})
+
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}, clear=False), \
+                 mock.patch.object(q, "probe_gemini_running", return_value=True), \
+                 mock.patch.object(q, "probe_screen_locked", return_value=False), \
+                 mock.patch.object(q, "probe_idle_seconds", return_value=999.0):
+                rc1, resp1 = q.cmd_add(add_args(dir=str(proj_a), title="[进行中][P1]Slow Job", prompt="run slow"))
+                self.assertEqual(rc1, 0, resp1)
+
+                drain_res = {}
+                def run_drain():
+                    drain_res["out"] = q.drain(q.Options(use_guard=False, executor=slow_executor))
+
+                th = threading.Thread(target=run_drain, daemon=True)
+                th.start()
+                self.assertTrue(started.wait(timeout=2.0), "slow executor did not start")
+
+                t0 = time.monotonic()
+                rc2, resp2 = q.cmd_add(add_args(dir=str(proj_b), title="[进行中][P2]Fast Enqueue", prompt="fast enqueue"))
+                elapsed = time.monotonic() - t0
+                release.set()
+                th.join(timeout=5.0)
+
+                self.assertEqual(rc2, 0, resp2)
+                self.assertLess(elapsed, 0.5, f"cmd_add blocked during slow drain: {elapsed:.3f}s")
+                self.assertTrue((q.queue_root() / "drain.lock").exists())
+
+    def test_cmd_add_skips_mount_probe_when_native_ax_lock_busy(self):
+        import fcntl
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            proj = Path(tmp) / "proj"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            proj.mkdir(parents=True, exist_ok=True)
+            lock_path = state_dir / "native-ax.lock"
+
+            def slow_subproc(*_args, **_kwargs):
+                time.sleep(2.0)
+                raise AssertionError("should not invoke --authorized-folders when native-ax.lock is busy")
+
+            with open(lock_path, "a+") as fh:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    with mock.patch.dict(
+                        os.environ,
+                        {"GEMINI_DISPATCH_STATE_DIR": str(state_dir), "GEMINI_DISPATCH_MOUNT_CHECK": "1"},
+                        clear=False,
+                    ), mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/bin/true"), \
+                       mock.patch.object(q.subprocess, "run", side_effect=slow_subproc) as m_run:
+                        t0 = time.monotonic()
+                        rc, resp = q.cmd_add(add_args(dir=str(proj), title="[进行中][P3]Nonblock Mount", prompt="hello"))
+                        elapsed = time.monotonic() - t0
+                        self.assertEqual(rc, 0, resp)
+                        self.assertLess(elapsed, 0.5, f"cmd_add blocked on mount probe: {elapsed:.3f}s")
+                        m_run.assert_not_called()
+                finally:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 if __name__ == "__main__":
     unittest.main()
 

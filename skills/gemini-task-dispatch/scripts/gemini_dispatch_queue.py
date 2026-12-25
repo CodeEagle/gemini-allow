@@ -744,6 +744,54 @@ def worker_lock(root: Path):
         fh.close()
 
 
+@contextlib.contextmanager
+def drain_lock(root: Path):
+    """Dedicated single-drain consumer mutex (non-blocking). Keeps queue_lock strictly millisecond-short."""
+    ensure_dirs(root)
+    fh = open(root / "drain.lock", "a+")
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except OSError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        fh.close()
+
+
+def _is_flock_busy(lock_path: Path) -> bool:
+    if not lock_path.exists():
+        return False
+    try:
+        with open(lock_path, "a+") as fh:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return True
+            with contextlib.suppress(OSError):
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            return False
+    except OSError:
+        return False
+
+
+def _is_native_ax_or_queue_busy(root: Optional[Path] = None) -> bool:
+    qroot = root or queue_root()
+    candidates = [
+        qroot.parent / "native-ax.lock",
+        _default_state_dir() / "native-ax.lock",
+        Path("/tmp/gemini-allow-native-ax.lock"),
+        qroot / "drain.lock",
+        qroot / "worker.lock",
+    ]
+    return any(_is_flock_busy(p) for p in candidates)
+
+
 def job_file(root: Path, state: str, job_id: str) -> Path:
     return root / state / f"{job_id}.json"
 
@@ -879,7 +927,11 @@ def resolve_gemini_allow_bin() -> Optional[str]:
     return None
 
 
-def resolve_authorized_folders(timeout_s: float = 1.5) -> Optional[dict[str, Any]]:
+def resolve_authorized_folders(
+    timeout_s: float = 1.5,
+    skip_if_busy: bool = False,
+    root: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
     raw_override = (os.environ.get("GEMINI_DISPATCH_AUTHORIZED_FOLDERS_JSON") or "").strip()
     if raw_override:
         try:
@@ -891,6 +943,9 @@ def resolve_authorized_folders(timeout_s: float = 1.5) -> Optional[dict[str, Any
             return None
     if os.environ.get("GEMINI_DISPATCH_MOUNT_CHECK", "1") == "0":
         return None
+    if skip_if_busy and _is_native_ax_or_queue_busy(root):
+        return None
+    timeout_s = min(max(0.2, float(timeout_s)), 1.5)
     bin_path = resolve_gemini_allow_bin()
     if not bin_path:
         return None
@@ -924,8 +979,14 @@ def _is_under_root(target_norm: str, root_norm: str) -> bool:
 def check_dirs_mount_coverage(
     dirs: list[str],
     auth_info: Optional[dict[str, Any]] = None,
+    skip_if_busy: bool = False,
+    root: Optional[Path] = None,
 ) -> dict[str, Any]:
-    info = auth_info if auth_info is not None else resolve_authorized_folders()
+    info = auth_info if auth_info is not None else resolve_authorized_folders(
+        timeout_s=1.5,
+        skip_if_busy=skip_if_busy,
+        root=root,
+    )
     if not info:
         return {
             "checked": False,
@@ -4040,10 +4101,10 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         home_norm = norm_dir(str(_real_user_home()))
         if home_norm not in pending_dirs:
             pending_dirs = [home_norm] + pending_dirs
-    mount_check = check_dirs_mount_coverage(pending_dirs)
     require_auth = bool(getattr(args, "require_authorized", False)) or (
         os.environ.get("GEMINI_DISPATCH_REQUIRE_AUTHORIZED", "0") == "1"
     )
+    mount_check = check_dirs_mount_coverage(pending_dirs, skip_if_busy=not require_auth, root=root)
     if mount_check.get("checked") and mount_check.get("uncovered_dirs"):
         uncovered = mount_check["uncovered_dirs"]
         if require_auth:
@@ -4066,6 +4127,7 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     review_chain_id = ""
     review_chain_path_str = ""
+    precomputed_base_commit = (_git_head_commit(directory) or _git_head_commit(raw_directory)) if eff_review_model else ""
 
     with queue_lock(root):
         if not args.force:
@@ -4098,7 +4160,7 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             if cfile.exists() and not args.force:
                 return 2, {"ok": False, "action": "add", "error": f"review chain already exists: {review_chain_id}"}
             project, base_title = _parse_project_and_base_title(title)
-            base_commit = _git_head_commit(directory) or _git_head_commit(raw_directory)
+            base_commit = precomputed_base_commit
             dispatched_prompt = _append_exec_review_protocol(
                 original_prompt=prompt,
                 chain_id=review_chain_id,
@@ -9948,13 +10010,15 @@ def fail_or_retry(root: Path, job: dict[str, Any], src: str, reason: str) -> str
     if job["attempts"] >= int(job.get("max_attempts", DEFAULT_MAX_ATTEMPTS)):
         job["finished_at"] = time.time()
         job["failure"] = reason
-        move_job(root, job, src, "failed")
-        cleanup_sidecars(root, job["id"])
+        with queue_lock(root):
+            move_job(root, job, src, "failed")
+            cleanup_sidecars(root, job["id"])
         log(f"QUEUE failed {job['id']} attempts={job['attempts']} reason={reason}")
         return "failed"
     job["not_before"] = time.time() + backoff_seconds(job["attempts"])
-    move_job(root, job, src, "pending")
-    cleanup_sidecars(root, job["id"])
+    with queue_lock(root):
+        move_job(root, job, src, "pending")
+        cleanup_sidecars(root, job["id"])
     log(f"QUEUE retry-later {job['id']} attempts={job['attempts']} reason={reason}")
     return "retry"
 
@@ -12650,8 +12714,8 @@ def drain(opts: Options) -> dict[str, Any]:
         "blocked_by": [],
     }
     reconciled_attempted = False
-    with worker_lock(root) as acquired:
-        if not acquired:
+    with drain_lock(root) as drain_acquired, worker_lock(root) as acquired:
+        if not drain_acquired or not acquired:
             summary["skipped"] = "worker_busy"
             return summary
         summary["recovered"] = recover_orphans(root)
