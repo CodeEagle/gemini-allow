@@ -6931,6 +6931,23 @@ func isSafeAuthorizedParentCoverageAX(
     return isMountPath(targetCanon, under: parentCanon)
 }
 
+func resolvePreferredAuthorizedMountTargetAX(
+    targetFolder: String,
+    authorizedFolders: Set<String>
+) -> String {
+    let rawCanon = canonicalizeMountPath(targetFolder)
+    guard !rawCanon.isEmpty else { return rawCanon }
+    let normalizedAuth = Set(authorizedFolders.map { canonicalizeMountPath($0) }.filter { !$0.isEmpty })
+    if normalizedAuth.contains(rawCanon) {
+        return rawCanon
+    }
+    if let bestParent = findBestAuthorizedMount(targetPath: rawCanon, authorizedRoots: Array(normalizedAuth)),
+       isSafeAuthorizedParentCoverageAX(parentPath: bestParent, targetFolder: rawCanon, authorizedFolders: normalizedAuth) {
+        return canonicalizeMountPath(bestParent)
+    }
+    return rawCanon
+}
+
 func matchesEllipsizedFolderPathAX(
     pattern: String,
     fullPath: String,
@@ -8033,7 +8050,7 @@ func attachSingleFolderAX(
     }
 
     let geminiPID = app.processIdentifier
-    let folderCanon = canonicalizeMountPath(folder)
+    let folderCanon = resolvePreferredAuthorizedMountTargetAX(targetFolder: folder, authorizedFolders: authorizedFolders)
     let folderBase = URL(fileURLWithPath: folderCanon).lastPathComponent
     let homeCanon = canonicalizeMountPath(home)
     let homeBase = URL(fileURLWithPath: homeCanon).lastPathComponent
@@ -8571,7 +8588,10 @@ func attachSingleFolderAX(
 
     func applySearchFilterIfNeeded(_ baseInspected: FolderMenuInspectResult) -> FolderMenuInspectResult {
         var cur = baseInspected
-        if cur.exactItem == nil, let sf = cur.searchField, !folderBase.isEmpty {
+        let hasSafeParent = cur.parentCandidates.contains {
+            isSafeAuthorizedParentCoverageAX(parentPath: $0.path, targetFolder: folderCanon, authorizedFolders: authorizedFolders)
+        }
+        if cur.exactItem == nil, !hasSafeParent, let sf = cur.searchField, !folderBase.isEmpty {
             var matchedSearchRes: FolderMenuInspectResult? = tryFilterMenuWithSearch(folderBase, initialField: sf)
             if (matchedSearchRes?.exactItem == nil) && !homeCanon.isEmpty && folderCanon == homeCanon {
                 let activeSf = matchedSearchRes?.searchField ?? inspectOpenFolderMenu()?.searchField ?? sf
@@ -13699,6 +13719,22 @@ func runHealthAndMountSelfTest() -> Bool {
             && rRel == refNow.addingTimeInterval(2.5 * 3600)
             && rNil == nil,
         "H94 parseQuotaResetDate 精确解析中英文限额横幅与相对冷却时间"
+    )
+
+    // H95: resolvePreferredAuthorizedMountTargetAX 对未注册子 worktree 自动收敛到最长已授权安全父目录，避免无效搜索与 -25202/needs_focus 卡死
+    let authSetH95: Set<String> = [
+        "/Users/lincoln.law",
+        "/Volumes/ORICO",
+        "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono"
+    ]
+    let mExact = resolvePreferredAuthorizedMountTargetAX(targetFolder: "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono", authorizedFolders: authSetH95)
+    let mWorktree = resolvePreferredAuthorizedMountTargetAX(targetFolder: "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono/.codex-worktrees/pocketfun-parity-controller-wave", authorizedFolders: authSetH95)
+    let mUnrelated = resolvePreferredAuthorizedMountTargetAX(targetFolder: "/Volumes/OtherDisk/SomeRepo", authorizedFolders: authSetH95)
+    check(
+        mExact == "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono"
+            && mWorktree == "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono"
+            && mUnrelated == "/Volumes/OtherDisk/SomeRepo",
+        "H95 未注册子 worktree 自动收敛到已授权安全父目录，精确目录与未覆盖目录保持不变"
     )
 
     if failures.isEmpty {
