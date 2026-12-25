@@ -2899,6 +2899,8 @@ func matchStructuralError(_ txt: String, isRemoteSynced: Bool) -> (reason: Strin
 private let assistantReconnectCtaPatterns: [NSRegularExpression] = [
     #"(?:请|直接|只需|只要|可以|可|麻烦|需要|先|回桌面端|在(?:手机|桌面端|电脑端|本机|Mac\s*端)).{0,24}(?:回复|发送|输入|回一句|发一句|发一个|打一句|说一句|敲).{0,16}(?:「|“|"|'|『|【|\*|`| ){0,3}(?:重新上线|重连上线|重新连接上线|客户端重新连接|客户端重连|客户端上线|重新连接客户端|恢复本机连接|恢复本地连接|连上本机|连接本机|本机上线|桌面端上线|reconnect\s*client)"#,
     #"(?:回复|发送|输入|回一句|发一句|发一个)\s*[「“"'『【*`]{1,2}\s*(?:重新上线|重连上线|重新连接上线|客户端重新连接|客户端重连|客户端上线|重新连接|恢复本机连接|恢复本地连接|连上本机|reconnect\s*client)\s*[」”"'』】*`]{1,2}"#,
+    #"(?<![不无别])(?:发|回)\s*[「“"'『【*`]{1,2}\s*(?:重新上线|重连上线|重新连接上线|客户端重连|客户端上线)\s*[」”"'』】*`]{1,2}"#,
+    #"(?<![不无别])(?:请|请先|麻烦|需要|需要你|先|帮忙)(?:(?!不要|不用|无需|不必|请勿|别).){0,14}(?:重新上线|重连上线|重新连接上线|重新连接本机|恢复本机连接|恢复本地连接)"#,
     #"(?:请|直接|只需|只要|可以|可|麻烦|需要|先).{0,24}(?:在|切回|回到|于)?(?:桌面端|电脑端|本机|Mac\s*端|本地\s*Gemini).{0,20}(?:发送|回复|发一句|发一条|回一句|输入).{0,16}(?:任意消息|一条消息|消息|内容|继续|重新上线)"#,
     #"(?:send|reply|type).{0,24}(?:from your Mac|on desktop|in the desktop app|to\s+reconnect|reconnect\s*client)"#
 ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive, .dotMatchesLineSeparators]) }
@@ -10671,13 +10673,50 @@ func isRecentAllowSelfEcho(
     byConv: [String: Date] = lastAllowPressByConvId,
     lastAny: Date = lastAnyAllowPressAt
 ) -> Bool {
-    if let ts = byConv[sidebarId], now.timeIntervalSince(ts) <= 25.0, byteSize <= 320 {
+    if let ts = byConv[sidebarId], now.timeIntervalSince(ts) <= 25.0, (188...197).contains(byteSize) {
         return true
     }
-    if now.timeIntervalSince(lastAny) <= 10.0, (188...204).contains(byteSize) {
+    if now.timeIntervalSince(lastAny) <= 10.0, (188...197).contains(byteSize) {
         return true
     }
     return false
+}
+
+func shouldStopRescanOnContentLoaded(
+    hasComposerInput: Bool,
+    hasScrollToBottom: Bool,
+    hasErrorOrReconnect: Bool,
+    isStreaming: Bool,
+    hasDenyError: Bool,
+    textRowsChecked: Int,
+    latestUserTextEmpty: Bool,
+    didScrollThisPass: Bool
+) -> Bool {
+    guard hasComposerInput, !hasScrollToBottom else { return false }
+    if hasErrorOrReconnect || isStreaming || hasDenyError { return true }
+    if didScrollThisPass { return false }
+    return textRowsChecked > 0 || !latestUserTextEmpty
+}
+
+func isReconnectInspectContentReady(
+    matchedTarget: Bool,
+    hasComposerInput: Bool,
+    hasScrollToBottom: Bool,
+    hasDenyError: Bool,
+    latestUserText: String,
+    latestAssistantText: String,
+    textRowsChecked: Int,
+    assistantReconnectReason: String?,
+    expectsAssistantTurn: Bool
+) -> Bool {
+    guard matchedTarget else { return false }
+    if hasDenyError { return true }
+    guard hasComposerInput, !hasScrollToBottom else { return false }
+    if assistantReconnectReason != nil { return true }
+    if expectsAssistantTurn {
+        return !latestAssistantText.isEmpty || textRowsChecked > 0
+    }
+    return !latestUserText.isEmpty || !latestAssistantText.isEmpty || textRowsChecked > 0
 }
 
 func logReconnectDiagThrottled(sessionKey: String, tag: String, prefixLabel: String, reason: String) {
@@ -10874,10 +10913,12 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
         if lastHandledAssistantReconnectSig[sessionKey] != sig {
             lastHandledAssistantReconnectSig[sessionKey] = sig
         }
+        logReconnectDiagThrottled(sessionKey: sessionKey, tag: tag, prefixLabel: "ASSISTANT_RECONNECT", reason: "reason=\(reason) skip=bootBaseline(idx=\(knownMsgIdx)<=boot=\(bootIdx))")
         return .suppressed("bootBaseline")
     }
 
     if lastHandledAssistantReconnectSig[sessionKey] == sig {
+        logReconnectDiagThrottled(sessionKey: sessionKey, tag: tag, prefixLabel: "ASSISTANT_RECONNECT", reason: "reason=\(reason) skip=dupSig(\(knownMsgIdx))")
         return .suppressed("dupSig")
     }
 
@@ -10888,9 +10929,12 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
             || now.timeIntervalSince(att.lastTime) >= 600.0
         priorCount = hadInterveningTurns ? 0 : att.count
         if assistantReconnectMaxConsecutive > 0 && priorCount >= assistantReconnectMaxConsecutive {
+            logReconnectDiagThrottled(sessionKey: sessionKey, tag: tag, prefixLabel: "ASSISTANT_RECONNECT", reason: "reason=\(reason) skip=maxConsecutive(\(priorCount)/\(assistantReconnectMaxConsecutive))")
             return .suppressed("maxConsecutive")
         }
         if now.timeIntervalSince(att.lastTime) < TimeInterval(assistantReconnectCooldownSec) {
+            let rem = max(1, Int(TimeInterval(assistantReconnectCooldownSec) - now.timeIntervalSince(att.lastTime)))
+            logReconnectDiagThrottled(sessionKey: sessionKey, tag: tag, prefixLabel: "ASSISTANT_RECONNECT", reason: "reason=\(reason) skip=cooldown(\(rem)s)")
             return .suppressed("cooldown")
         }
     }
@@ -11349,7 +11393,7 @@ func tryDeliverPendingRestartReply(ax: AXUIElement, window: AXUIElement, scan: W
         }
         if shouldYieldToDispatchOrStop() { return false }
         _ = AXUIElementPerformAction(match.0, "AXPress" as CFString)
-        let (swWin, swScan, _) = rescanAfterSwitch(
+        let (swWin, swScan, _, swAborted) = rescanAfterSwitch(
             ax: ax,
             fallbackWindow: window,
             pid: pid,
@@ -11360,7 +11404,7 @@ func tryDeliverPendingRestartReply(ax: AXUIElement, window: AXUIElement, scan: W
             allowEarlyContinue: false,
             stopOnContentLoaded: true
         )
-        guard let ww = swWin, let wr = swScan else { return false }
+        guard !swAborted, let ww = swWin, let wr = swScan else { return false }
         targetWin = ww
         targetScan = wr
     }
@@ -12059,7 +12103,24 @@ func runEventsSelfTest() -> Bool {
             && normalizeSessionKey("Gemini – [管理] PocketFun 底层, in progress") == "[管理] PocketFun 底层"
             && isRecentAllowSelfEcho(sidebarId: uuidSid, byteSize: 193, now: t0.addingTimeInterval(4), byConv: [:], lastAny: t0)
             && !isRecentAllowSelfEcho(sidebarId: uuidSid, byteSize: 24, now: t0.addingTimeInterval(4), byConv: [:], lastAny: t0),
-        "E49 兼容 Gemini 1.159.5 小写 ', pinned' / ', in progress' 后缀及 188..204B Allow 自回声过滤"
+        "E49 兼容 Gemini 1.159.5 小写 ', pinned' / ', in progress' 后缀及 188..197B Allow 自回声过滤"
+    )
+    check(
+        isRecentAllowSelfEcho(sidebarId: robinSid, byteSize: 192, now: t0.addingTimeInterval(2), byConv: [robinSid: t0], lastAny: t0)
+            && isRecentAllowSelfEcho(sidebarId: robinSid, byteSize: 193, now: t0.addingTimeInterval(2), byConv: [robinSid: t0], lastAny: t0)
+            && isRecentAllowSelfEcho(sidebarId: robinSid, byteSize: 194, now: t0.addingTimeInterval(2), byConv: [robinSid: t0], lastAny: t0)
+            && !isRecentAllowSelfEcho(sidebarId: robinSid, byteSize: 200, now: t0.addingTimeInterval(2), byConv: [robinSid: t0], lastAny: .distantPast)
+            && !isRecentAllowSelfEcho(sidebarId: uuidSid, byteSize: 200, now: t0.addingTimeInterval(2), byConv: [:], lastAny: t0),
+        "E50 精确收敛 Allow 自回声区间到 188..197B，绝不吞掉 200B 的「重新上线」与「连接上了」短指令"
+    )
+    check(
+        !shouldStopRescanOnContentLoaded(hasComposerInput: true, hasScrollToBottom: true, hasErrorOrReconnect: false, isStreaming: false, hasDenyError: false, textRowsChecked: 3, latestUserTextEmpty: false, didScrollThisPass: false)
+            && !shouldStopRescanOnContentLoaded(hasComposerInput: true, hasScrollToBottom: false, hasErrorOrReconnect: false, isStreaming: false, hasDenyError: false, textRowsChecked: 3, latestUserTextEmpty: false, didScrollThisPass: true)
+            && shouldStopRescanOnContentLoaded(hasComposerInput: true, hasScrollToBottom: false, hasErrorOrReconnect: false, isStreaming: false, hasDenyError: false, textRowsChecked: 1, latestUserTextEmpty: false, didScrollThisPass: false)
+            && !isReconnectInspectContentReady(matchedTarget: true, hasComposerInput: true, hasScrollToBottom: true, hasDenyError: false, latestUserText: "连接上了", latestAssistantText: "请继续", textRowsChecked: 1, assistantReconnectReason: nil, expectsAssistantTurn: true)
+            && !isReconnectInspectContentReady(matchedTarget: true, hasComposerInput: true, hasScrollToBottom: false, hasDenyError: false, latestUserText: "连接上了，请继续", latestAssistantText: "", textRowsChecked: 0, assistantReconnectReason: nil, expectsAssistantTurn: true)
+            && isReconnectInspectContentReady(matchedTarget: true, hasComposerInput: true, hasScrollToBottom: false, hasDenyError: false, latestUserText: "连接上了，请继续", latestAssistantText: "Mac 客户端离线", textRowsChecked: 1, assistantReconnectReason: nil, expectsAssistantTurn: true),
+        "E51 存在回到底部按钮或刚滚底未稳定或期望助手回合未出正文时绝不提前放行或清空 pending 重连状态"
     )
 
     if failures.isEmpty {
@@ -12665,6 +12726,21 @@ func runHealthAndMountSelfTest() -> Bool {
             && !shouldAutoRelaunchAfterCrash(enabled: true, hasSeenRunning: false, latestCrashAgeSec: 10.0, recentRelaunchCount: 0, timeSinceLastRelaunch: 999.0)
             && !shouldAutoRelaunchAfterCrash(enabled: false, hasSeenRunning: true, latestCrashAgeSec: 10.0, recentRelaunchCount: 0, timeSinceLastRelaunch: 999.0),
         "H88 Gemini 崩溃自动拉起严格校验真实崩溃转储时效(<90s)、手动退出放行与 30 分钟熔断上限"
+    )
+    let h89Hit1 = matchAssistantReconnectCue("当前本机离线，请重新上线", isRemoteSynced: false)
+    let h89Hit2 = matchAssistantReconnectCue("请发「重新上线」恢复", isRemoteSynced: false)
+    let h89Neg1 = matchAssistantReconnectCue("无需重新上线", isRemoteSynced: false)
+    let h89Neg2 = matchAssistantReconnectCue("不要重新上线", isRemoteSynced: false)
+    let h89Neg3 = matchAssistantReconnectCue("不需要重新上线", isRemoteSynced: false)
+    let h89Neg4 = matchAssistantReconnectCue("请不要重新上线", isRemoteSynced: false)
+    check(
+        h89Hit1.reason != nil && !h89Hit1.blockedByQuota
+            && h89Hit2.reason != nil && !h89Hit2.blockedByQuota
+            && h89Neg1.reason == nil && !h89Neg1.blockedByQuota
+            && h89Neg2.reason == nil && !h89Neg2.blockedByQuota
+            && h89Neg3.reason == nil && !h89Neg3.blockedByQuota
+            && h89Neg4.reason == nil && !h89Neg4.blockedByQuota,
+        "H89 直接「请重新上线」与「发『重新上线』」CTA 精确命中且严格拒绝否定句"
     )
 
     if failures.isEmpty {
@@ -14190,21 +14266,22 @@ func rescanAfterSwitch(
     isRemoteSynced: Bool = false,
     allowEarlyContinue: Bool,
     stopOnContentLoaded: Bool
-) -> (window: AXUIElement?, scan: WindowScan?, hitAllow: Bool) {
+) -> (window: AXUIElement?, scan: WindowScan?, hitAllow: Bool, abortedByYield: Bool) {
     AXUIElementSetMessagingTimeout(ax, 0.6)
     defer { AXUIElementSetMessagingTimeout(ax, 0.35) }
     var lastScan: WindowScan? = nil
     var lastWin: AXUIElement? = nil
-    var didAutoScroll = false
+    var autoScrollCount = 0
 
     for (passIdx, delayMs) in delaysMs.enumerated() {
-        if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
+        if shouldYieldToDispatchOrStop() { return (nil, nil, false, true) }
         let remaining = deadline.timeIntervalSinceNow
         if remaining <= 0 { break }
         Thread.sleep(forTimeInterval: min(TimeInterval(delayMs) / 1000.0, remaining))
-        if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
+        if shouldYieldToDispatchOrStop() { return (nil, nil, false, true) }
         if Date() >= deadline { break }
 
+        var scrolledThisPass = false
         var candidateWins: [AXUIElement] = [fallbackWindow]
         if let winsNow = attr(ax, "AXWindows") as? [AXUIElement] {
             for cand in winsNow where !CFEqual(cand, fallbackWindow) {
@@ -14212,20 +14289,21 @@ func rescanAfterSwitch(
             }
         }
         for (winIdx, nw) in candidateWins.enumerated() {
-            if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
+            if shouldYieldToDispatchOrStop() { return (nil, nil, false, true) }
             let budget = min(1.5, max(0.35, deadline.timeIntervalSinceNow))
             var rescan = scanWindow(nw, collectFlags: false, collectSelectionOnly: true, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: budget, stopOnFirstAllow: true)
             if rescan.isSettingsWindow { continue }
             if winIdx > 0 && lastWin != nil { break }
 
-            if rescan.allowButtons.isEmpty && rescan.errorReason == nil && !rescan.isStreaming && !didAutoScroll,
+            if rescan.allowButtons.isEmpty && rescan.errorReason == nil && rescan.assistantReconnectReason == nil && !rescan.isStreaming && autoScrollCount < 2,
                let sb = rescan.scrollToBottomButton {
-                if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
-                didAutoScroll = true
+                if shouldYieldToDispatchOrStop() { return (nil, nil, false, true) }
+                autoScrollCount += 1
+                scrolledThisPass = true
                 let sErr = AXUIElementPerformAction(sb, "AXPress" as CFString)
                 log("  SCROLL_BOTTOM[\(tag)] -> \(sErr == .success ? "ok" : "err(\(sErr.rawValue))")")
-                Thread.sleep(forTimeInterval: 0.65)
-                if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
+                Thread.sleep(forTimeInterval: 0.75)
+                if shouldYieldToDispatchOrStop() { return (nil, nil, false, true) }
                 let postBudget = min(1.5, max(0.35, deadline.timeIntervalSinceNow))
                 rescan = scanWindow(nw, collectFlags: false, collectSelectionOnly: true, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: postBudget, stopOnFirstAllow: true)
             }
@@ -14234,9 +14312,9 @@ func rescanAfterSwitch(
                 lastScan = rescan
                 lastWin = nw
             }
-            if shouldYieldToDispatchOrStop() { return (lastWin, lastScan, false) }
+            if shouldYieldToDispatchOrStop() { return (nil, nil, false, true) }
             if pressButtons(rescan.allowButtons, pid: pid, tag: tag) {
-                return (nw, rescan, true)
+                return (nw, rescan, true, false)
             }
             if winIdx == 0 && rescan.visited > 2 {
                 break
@@ -14245,14 +14323,23 @@ func rescanAfterSwitch(
 
         if let lr = lastScan {
             if allowEarlyContinue && passIdx >= 1 && lr.errorReason != nil && !lr.isStreaming && !lr.hasDenyError {
-                return (lastWin, lr, false)
+                return (lastWin, lr, false, false)
             }
-            if stopOnContentLoaded && lr.composerInput != nil && (lr.errorReason != nil || lr.assistantReconnectReason != nil || lr.isStreaming || lr.hasDenyError || lr.textRowsChecked > 0 || !lr.latestUserText.isEmpty) {
-                return (lastWin, lr, false)
+            if stopOnContentLoaded && shouldStopRescanOnContentLoaded(
+                hasComposerInput: lr.composerInput != nil,
+                hasScrollToBottom: lr.scrollToBottomButton != nil,
+                hasErrorOrReconnect: lr.errorReason != nil || lr.assistantReconnectReason != nil,
+                isStreaming: lr.isStreaming,
+                hasDenyError: lr.hasDenyError,
+                textRowsChecked: lr.textRowsChecked,
+                latestUserTextEmpty: lr.latestUserText.isEmpty,
+                didScrollThisPass: scrolledThisPass
+            ) {
+                return (lastWin, lr, false, false)
             }
         }
     }
-    return (lastWin, lastScan, false)
+    return (lastWin, lastScan, false, false)
 }
 
 var lastSweepTime: Date = .distantPast
@@ -14720,7 +14807,7 @@ while true {
                             || pendingAssistantReconnectConvIds.contains($0)
                             || metaObserver.shouldInspectForReconnect(sidebarId: $0, hasUnreadBadge: false, lastInspectedWatermark: inspectedReconnectWatermark[$0])
                         } ?? false
-                        if hasPendingRec && scan.latestUserText.isEmpty && scan.latestAssistantText.isEmpty, let sb = scan.scrollToBottomButton {
+                        if hasPendingRec, let sb = scan.scrollToBottomButton {
                             let sErr = AXUIElementPerformAction(sb, "AXPress" as CFString)
                             log("  SCROLL_BOTTOM[当前重连] -> \(sErr == .success ? "ok" : "err(\(sErr.rawValue))")")
                             if let sid = curSid {
@@ -14736,7 +14823,7 @@ while true {
                                     inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
                                 }
                             }
-                            Thread.sleep(forTimeInterval: 0.35)
+                            Thread.sleep(forTimeInterval: 0.65)
                             continue
                         }
                         let userRecOutcome: ReconnectAttemptOutcome = (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(curKey))
@@ -14748,7 +14835,19 @@ while true {
                         let didReconnectNow = userRecOutcome.didSend || assistRecOutcome.didSend
                         let hadTransientFail = userRecOutcome.isTransientFailure || assistRecOutcome.isTransientFailure
                         if let sid = curSid {
-                            if !hadTransientFail && (didReconnectNow || !scan.latestUserText.isEmpty || !scan.latestAssistantText.isEmpty) {
+                            let expectsAssist = pendingAssistantReconnectConvIds.contains(sid) && !pendingRemoteReconnectConvIds.contains(sid)
+                            let curReady = isReconnectInspectContentReady(
+                                matchedTarget: true,
+                                hasComposerInput: scan.composerInput != nil,
+                                hasScrollToBottom: scan.scrollToBottomButton != nil,
+                                hasDenyError: scan.hasDenyError,
+                                latestUserText: scan.latestUserText,
+                                latestAssistantText: scan.latestAssistantText,
+                                textRowsChecked: scan.textRowsChecked,
+                                assistantReconnectReason: scan.assistantReconnectReason,
+                                expectsAssistantTurn: expectsAssist
+                            )
+                            if !hadTransientFail && (didReconnectNow || curReady) {
                                 pendingRemoteReconnectConvIds.remove(sid)
                                 pendingRemoteReconnectSince.removeValue(forKey: sid)
                                 pendingAssistantReconnectConvIds.remove(sid)
@@ -14900,7 +14999,7 @@ while true {
                         if rjr == .invalidUIElement {
                             continue
                         }
-                        let (recWin, recRescan, recHitAllow) = rescanAfterSwitch(
+                        let (recWin, recRescan, recHitAllow, recAborted) = rescanAfterSwitch(
                             ax: ax,
                             fallbackWindow: w,
                             pid: pid,
@@ -14911,6 +15010,9 @@ while true {
                             allowEarlyContinue: false,
                             stopOnContentLoaded: true
                         )
+                        if recAborted {
+                            break
+                        }
                         var loadedRec = recHitAllow
                         if recHitAllow {
                             let pressedAt = Date()
@@ -14941,8 +15043,22 @@ while true {
                                 selectedSidebarId: wr.selectedSidebarId,
                                 selectedSidebarTitle: wr.selectedSidebarTitle
                             )
-                            loadedRec = matchedTarget && ((wr.composerInput != nil && (!wr.latestUserText.isEmpty || !wr.latestAssistantText.isEmpty || wr.assistantReconnectReason != nil)) || wr.hasDenyError)
-                            log("  重连巡检结果 [\(wt.prefix(40))] matched=\(matchedTarget) streaming=\(wr.isStreaming) deny=\(wr.hasDenyError) latestUser=[\(wr.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] assistCue=[\(wr.assistantReconnectReason ?? "none")] input=\(wr.composerInput != nil)")
+                            let expectsAssist = pendingAssistantReconnectConvIds.contains(target.cid) && !pendingRemoteReconnectConvIds.contains(target.cid)
+                            loadedRec = isReconnectInspectContentReady(
+                                matchedTarget: matchedTarget,
+                                hasComposerInput: wr.composerInput != nil,
+                                hasScrollToBottom: wr.scrollToBottomButton != nil,
+                                hasDenyError: wr.hasDenyError,
+                                latestUserText: wr.latestUserText,
+                                latestAssistantText: wr.latestAssistantText,
+                                textRowsChecked: wr.textRowsChecked,
+                                assistantReconnectReason: wr.assistantReconnectReason,
+                                expectsAssistantTurn: expectsAssist
+                            )
+                            let assistTailDbg = (wr.assistantReconnectReason == nil && !wr.latestAssistantText.isEmpty)
+                                ? " assistTail=[\(wr.latestAssistantText.replacingOccurrences(of: "\n", with: " ").suffix(50))]"
+                                : ""
+                            log("  重连巡检结果 [\(wt.prefix(40))] matched=\(matchedTarget) streaming=\(wr.isStreaming) deny=\(wr.hasDenyError) latestUser=[\(wr.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] assistCue=[\(wr.assistantReconnectReason ?? "none")] input=\(wr.composerInput != nil) scrollBtn=\(wr.scrollToBottomButton != nil) textRows=\(wr.textRowsChecked)\(assistTailDbg)")
                             if !matchedTarget {
                                 log("  重连巡检切窗未命中目标：当前=[\(wt.prefix(40))] selSid=\(wr.selectedSidebarId ?? "nil") 目标=[\(target.name.prefix(40))] cid=\(target.cid.prefix(24))，跳过发送并保留 pending 重试")
                             } else if !wr.isStreaming {
@@ -15072,7 +15188,7 @@ while true {
                     let jumpStart = Date()
                     let jumpDeadline = jumpStart.addingTimeInterval(4.2)
                     let waitDelaysMs: [Int] = [max(switchWaitMs, 450), 500, 750, 950]
-                    let (lastWin, lastScan, hitAfterJump) = rescanAfterSwitch(
+                    let (lastWin, lastScan, hitAfterJump, jumpAborted) = rescanAfterSwitch(
                         ax: ax,
                         fallbackWindow: w,
                         pid: pid,
@@ -15083,6 +15199,9 @@ while true {
                         allowEarlyContinue: true,
                         stopOnContentLoaded: false
                     )
+                    if jumpAborted {
+                        break
+                    }
 
                     if hitAfterJump {
                         let pressedAt = Date()
@@ -15178,7 +15297,7 @@ while true {
                         log("LIMIT 恢复巡检 [\(t.name.prefix(50))]\(limitStalled[t.ck] != nil ? "（停滞）" : "")")
                         let rjr = AXUIElementPerformAction(t.el, "AXPress" as CFString)
                         log("  巡检 AXPress -> \(rjr == .success ? "ok" : "err(\(rjr.rawValue))")")
-                        let (rw, rr, rHitAllow) = rescanAfterSwitch(
+                        let (rw, rr, rHitAllow, rAborted) = rescanAfterSwitch(
                             ax: ax,
                             fallbackWindow: w,
                             pid: pid,
@@ -15189,6 +15308,9 @@ while true {
                             allowEarlyContinue: false,
                             stopOnContentLoaded: true
                         )
+                        if rAborted {
+                            break
+                        }
                         var loaded = rHitAllow
                         if !rHitAllow, let wr = rr, let ww = rw {
                             loaded = (wr.composerInput != nil && wr.textRowsChecked > 0) || wr.isStreaming || wr.errorReason != nil || wr.hasDenyError
@@ -15256,7 +15378,7 @@ while true {
                         log("AUTO 巡检 [\(target.name.prefix(50))]")
                         let ajr = AXUIElementPerformAction(target.el, "AXPress" as CFString)
                         log("  巡检 AXPress -> \(ajr == .success ? "ok" : "err(\(ajr.rawValue))")")
-                        let (autoWin, autoRescan, autoHitAllow) = rescanAfterSwitch(
+                        let (autoWin, autoRescan, autoHitAllow, autoAborted) = rescanAfterSwitch(
                             ax: ax,
                             fallbackWindow: w,
                             pid: pid,
@@ -15267,6 +15389,9 @@ while true {
                             allowEarlyContinue: false,
                             stopOnContentLoaded: true
                         )
+                        if autoAborted {
+                            break
+                        }
                         var loadedAuto = autoHitAllow
                         if autoHitAllow {
                             continueAttempts.removeValue(forKey: "auto|" + target.ak)
@@ -15372,7 +15497,7 @@ while true {
 
                 let watchDeadline = Date().addingTimeInterval(5.0)
                 let watchDelays: [Int] = [max(switchWaitMs, 650), 750, 1000, 1250]
-                let (watchWin, watchRescan, watchHitAllow) = rescanAfterSwitch(
+                let (watchWin, watchRescan, watchHitAllow, watchAborted) = rescanAfterSwitch(
                     ax: ax,
                     fallbackWindow: w,
                     pid: pid,
@@ -15383,6 +15508,9 @@ while true {
                     allowEarlyContinue: false,
                     stopOnContentLoaded: true
                 )
+                if watchAborted {
+                    break
+                }
 
                 var loadedEnough = watchHitAllow
                 if watchHitAllow {
