@@ -268,6 +268,15 @@ def _with_tracker_state_dir():
             os.environ["GEMINI_DISPATCH_STATE_DIR"] = prev
 
 
+def _sync_task_board_silently() -> None:
+    """Best-effort refresh of local TASKS.md and tasks-board.json without interrupting queue flow."""
+    if tracker is None or not hasattr(tracker, "sync_task_board"):
+        return
+    with contextlib.suppress(Exception):
+        with _with_tracker_state_dir():
+            tracker.sync_task_board(state_dir_path())
+
+
 def skill_md_path() -> Path:
     local_candidate = SCRIPT_DIR.parent / "SKILL.md"
     if local_candidate.exists():
@@ -3379,14 +3388,46 @@ def eligible_jobs(
     active_model_blocks = load_active_model_blocks(now=now)
     ready: list[dict[str, Any]] = []
     skipped: dict[str, str] = {}
-    pending = sorted(
-        list_jobs(root, "pending"),
-        key=lambda j: (
-            JOB_KIND_PRIORITY_TIER.get(job_kind(j), 1),
+    pending_raw = list_jobs(root, "pending")
+    pending_by_id = {str(j.get("id") or ""): j for j in pending_raw if j.get("id")}
+    dispatch_dep_ids: set[str] = set()
+    dep_frontier = [
+        dep
+        for j in pending_raw
+        if job_kind(j) == "dispatch"
+        for dep in _clean_depends_on(j.get("depends_on"))
+    ]
+    while dep_frontier:
+        dep_id = dep_frontier.pop()
+        if not dep_id or dep_id in dispatch_dep_ids:
+            continue
+        dispatch_dep_ids.add(dep_id)
+        dep_job = pending_by_id.get(dep_id)
+        if dep_job:
+            for next_dep in _clean_depends_on(dep_job.get("depends_on")):
+                if next_dep and next_dep not in dispatch_dep_ids:
+                    dep_frontier.append(next_dep)
+
+    def _pending_sort_key(j: dict[str, Any]) -> tuple[int, int, int, float]:
+        kind = job_kind(j)
+        jid = str(j.get("id") or "")
+        if kind == "dispatch":
+            tier, sub_tier = 0, 0
+        elif jid in dispatch_dep_ids:
+            tier, sub_tier = 0, 1
+        elif kind == "rename":
+            is_periodic_reconcile = str(j.get("owner") or "").strip() == "sidebar-reconcile"
+            tier, sub_tier = 1, (1 if is_periodic_reconcile else 0)
+        else:
+            tier, sub_tier = JOB_KIND_PRIORITY_TIER.get(kind, 2), 0
+        return (
+            tier,
+            sub_tier,
             -int(j.get("priority", 0)),
             float(j.get("created_at", 0)),
-        ),
-    )
+        )
+
+    pending = sorted(pending_raw, key=_pending_sort_key)
     for job in pending:
         jid = job["id"]
         kind = job_kind(job)
@@ -4004,11 +4045,14 @@ def reconcile_sidebar_titles(
 
 def cmd_reconcile_sidebar(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     root = queue_root()
+    dry_run = bool(getattr(args, "dry_run", False))
     res = reconcile_sidebar_titles(
         root,
-        dry_run=bool(getattr(args, "dry_run", False)),
+        dry_run=dry_run,
         max_jobs=int(getattr(args, "max_jobs", 20) or 20),
     )
+    if not dry_run:
+        _sync_task_board_silently()
     return (0 if res.get("ok") else 1), res
 
 
@@ -4514,6 +4558,7 @@ def cmd_add(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         resp["max_review_rounds"] = max_review_rounds
         resp["keep_review_history"] = keep_review_history
         resp["review_chain_file"] = review_chain_path_str
+    _sync_task_board_silently()
     return 0, resp
 
 
@@ -4604,6 +4649,7 @@ def cmd_rename(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         write_json_atomic(job_file(root, "pending", job_id), job)
         position = len(list_jobs(root, "pending"))
     log(f"QUEUE rename-add {job_id} target={conv_id or match_title!r} title={title!r} position={position}")
+    _sync_task_board_silently()
     return 0, {"ok": True, "action": "rename", "kind": "rename", "duplicate": False, "id": job_id, "position": position}
 
 
@@ -4756,6 +4802,7 @@ def cmd_delete(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         write_json_atomic(job_file(root, "pending", job_id), job)
         position = len(list_jobs(root, "pending"))
     log(f"QUEUE delete-add {job_id} target={target_desc!r} position={position}")
+    _sync_task_board_silently()
     return 0, {"ok": True, "action": "delete", "kind": "delete", "duplicate": False, "id": job_id, "position": position}
 
 
@@ -5124,6 +5171,7 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             }
             write_json_atomic(state_file, paused_state)
             log(f"QUEUE relay-paused {track} W{wave} reason={pause_reason} rename={rename_job_id}")
+            _sync_task_board_silently()
             return 0, {
                 "ok": True,
                 "action": "relay",
@@ -5240,6 +5288,7 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         f"QUEUE relay {track} W{wave}->W{wave + 1} model={eff_relay_model or '-'} closed={closed_tracker_ids} "
         f"rename={rename_job_id} delete={delete_job_ids} next={next_job_id}"
     )
+    _sync_task_board_silently()
     return 0, {
         "ok": True,
         "action": "relay",
@@ -5931,6 +5980,7 @@ def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
     if phase == "rework":
         out_res["feedback_file"] = str(canonical_fb_path)
+    _sync_task_board_silently()
     return 0, out_res
 
 
@@ -6006,6 +6056,7 @@ def cmd_cancel(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         add_history(job, "cancelled", args.reason or "")
         move_job(root, job, state, "failed")
     log(f"QUEUE cancel {args.id} reason={args.reason!r}")
+    _sync_task_board_silently()
     return 0, {"ok": True, "action": "cancel", "id": args.id}
 
 
@@ -6028,6 +6079,7 @@ def cmd_retry(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         add_history(job, "retried", state)
         move_job(root, job, state, "pending")
     log(f"QUEUE retry {args.id} from={state}")
+    _sync_task_board_silently()
     return 0, {"ok": True, "action": "retry", "id": args.id}
 
 
@@ -13161,6 +13213,16 @@ def drain(opts: Options) -> dict[str, Any]:
                 if umbrella_guard_id is not None and opts.executor is None:
                     cur_db_mtime = _latest_chatstore_mtime()
                     held_s = max(0.0, time.time() - umbrella_guard_acquired_at)
+                    # Background rename/delete mutates ChatStore itself; refresh the baseline
+                    # instead of misclassifying our own write as external chatstore_activity
+                    # (including when delete yields to a higher-priority dispatch job).
+                    if job_kind(job) in ("rename", "delete") and outcome.get("outcome") in (
+                        "renamed",
+                        "deleted",
+                        "yielded",
+                    ):
+                        if cur_db_mtime > 0:
+                            umbrella_guard_db_mtime = cur_db_mtime
                     yield_reason = ""
                     if umbrella_guard_db_mtime > 0 and cur_db_mtime > umbrella_guard_db_mtime:
                         yield_reason = "chatstore_activity"
@@ -13242,6 +13304,8 @@ def cmd_drain(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     summary = drain(opts)
     if summary["processed"] or summary["recovered"]:
         log(f"QUEUE drain {json.dumps(summary, ensure_ascii=False)}")
+    if not opts.dry_run:
+        _sync_task_board_silently()
     return 0, summary
 
 

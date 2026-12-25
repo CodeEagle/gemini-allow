@@ -360,6 +360,8 @@ def save_ledger(ledger_file: Path, ledger: dict[str, Any]) -> None:
         with contextlib.suppress(OSError):
             tmp_path.unlink()
         raise
+    with contextlib.suppress(Exception):
+        sync_task_board(ledger_file.parent)
 
 
 def parse_title_status(title: str) -> str | None:
@@ -1401,6 +1403,721 @@ def cmd_reopen(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     return 0, {"ok": True, "action": "reopen", "task": task}
 
 
+BOARD_PROJECT_RE = re.compile(
+    r"^\[(?:进行中|待开始|已完成|已完结|阻塞|已废弃)\](?:\[(?:Review|Relay|Fix-R\d+)\])?\[([^\]]+)\](.+)$"
+)
+
+
+def _atomic_write_text(path: Path, content: str, *, mode: int = 0o644) -> None:
+    """Atomically write UTF-8 text via tempfile.mkstemp + fsync + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        with contextlib.suppress(OSError):
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
+def _read_json_safe(path: Path) -> dict[str, Any] | None:
+    """Read a JSON object from disk with read-only fault tolerance."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _coerce_ts(value: Any) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str):
+        parsed = parse_iso_timestamp(value)
+        if parsed is not None:
+            return parsed
+        with contextlib.suppress(ValueError):
+            return float(value)
+    return 0.0
+
+
+def _format_board_ts(ts: Any) -> str:
+    val = _coerce_ts(ts)
+    if val <= 0.0:
+        return "-"
+    try:
+        return datetime.fromtimestamp(val).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return "-"
+
+
+def _md_cell(value: Any, max_len: int = 120) -> str:
+    text = str(value if value is not None else "").replace("\r\n", " ").replace("\n", " ").replace("\r", " ").strip()
+    text = re.sub(r"\s+", " ", text)
+    if not text:
+        return "-"
+    if max_len > 3 and len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text.replace("|", "\\|")
+
+
+def _extract_project_and_title(title: str, explicit_project: str = "") -> tuple[str, str]:
+    raw = str(title or "").strip()
+    proj = str(explicit_project or "").strip()
+    if not proj and raw:
+        m = BOARD_PROJECT_RE.match(raw)
+        if m:
+            proj = m.group(1).strip()
+        else:
+            m2 = re.match(r"^\[[^\]]+\]\[([^\]]+)\](.+)$", raw)
+            if m2:
+                proj = m2.group(1).strip()
+            else:
+                m3 = re.search(r"\[([^\]]+)\]", raw)
+                if m3 and m3.group(1) not in ALL_STATUSES:
+                    proj = m3.group(1).strip()
+    return (proj or "-"), (raw or "-")
+
+
+def _format_dir_branch(directory: str, branch: str) -> str:
+    d = str(directory or "").strip()
+    b = str(branch or "").strip()
+    real_home = str(_resolve_real_user_home())
+    if d and real_home and (d == real_home or d.startswith(real_home + "/")):
+        d = "~" + d[len(real_home):]
+    if d and b:
+        return f"`{d}` (`{b}`)"
+    if d:
+        return f"`{d}`"
+    if b:
+        return f"`{b}`"
+    return "-"
+
+
+def _extract_chain_latest_summary(chain: dict[str, Any]) -> str:
+    rounds = chain.get("rounds")
+    if isinstance(rounds, list):
+        for rnd in reversed(rounds):
+            if not isinstance(rnd, dict):
+                continue
+            for key in ("review_summary", "submit_summary", "summary"):
+                val = str(rnd.get(key) or "").strip()
+                if val:
+                    return val
+    for key in ("summary", "review_summary", "submit_summary"):
+        val = str(chain.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
+def _resolve_board_markdown_targets(state_dir: Path, markdown_paths: list[str | Path] | None) -> list[Path]:
+    if markdown_paths is not None:
+        targets: list[Path] = []
+        seen: set[Path] = set()
+        for p in markdown_paths:
+            cand = Path(p).expanduser()
+            res = cand.resolve()
+            if res not in seen:
+                seen.add(res)
+                targets.append(cand)
+        return targets
+
+    targets = [state_dir / "TASKS.md"]
+    seen = {targets[0].resolve()}
+    real_home = _resolve_real_user_home()
+    default_real_state = (real_home / ".local" / "state" / "gemini-dispatch").resolve()
+    is_default_real = state_dir.resolve() == default_real_state
+
+    env_mirror = os.environ.get("GEMINI_TASK_BOARD_MIRROR")
+    if env_mirror is not None:
+        cleaned = env_mirror.strip()
+        if cleaned and cleaned.lower() not in ("0", "false", "no", "off", "none"):
+            mirror_p = Path(cleaned).expanduser()
+            if mirror_p.resolve() not in seen:
+                targets.append(mirror_p)
+                seen.add(mirror_p.resolve())
+    elif is_default_real:
+        mirror_p = real_home / "tasks" / "TASKS.md"
+        if mirror_p.resolve() not in seen:
+            targets.append(mirror_p)
+            seen.add(mirror_p.resolve())
+    return targets
+
+
+def _render_task_board_markdown(board: dict[str, Any]) -> str:
+    s = board["summary"]
+    in_prog = board["in_progress"]
+    completed = board["completed"]
+    blocked_grp = board["blocked_and_failed"]
+    all_tasks = board["all_tasks"]
+
+    lines: list[str] = [
+        "# 本地任务看板 (Gemini Dispatch Task Board)",
+        "",
+        "> 自动聚合自 `gemini-dispatched-tasks.json`、`dispatch-queue/pending`、`dispatch-queue/failed` 与 `review-chains`。",
+        "",
+        "## 总览统计",
+        "",
+        "| 指标 | 数量 |",
+        "| --- | ---: |",
+        f"| 更新时间 | {board['updated_at_local']} |",
+        f"| 所有任务总数 | {s['total_all_tasks']} |",
+        f"| 进行中任务（执行中） | {s['in_progress_count']} |",
+        f"| 队列排队待派发（业务 dispatch） | {s['pending_dispatch_count']} |",
+        f"| 后台整理排队（rename / delete） | {s['pending_housekeeping_count']} |",
+        f"| 活跃审查链（executing / reviewing） | {s['active_review_chains_count']} |",
+        f"| 已完成 / 已完结任务 | {s['completed_count']} |",
+        f"| 已过审审查链（approved） | {s['approved_review_chains_count']} |",
+        f"| 阻塞 / 已废弃任务 | {s['blocked_or_deprecated_count']} |",
+        f"| 派发失败待排查队列项 | {s['failed_queue_count']} |",
+        "",
+        "## 进行中的任务",
+        "",
+        f"### ① 正在执行的任务（{len(in_prog['running_tasks'])}）",
+        "",
+    ]
+
+    if in_prog["running_tasks"]:
+        lines.append("| 状态 | 项目 | 任务标题 | 会话 ID | 目录 / 分支 | 更新时间 |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
+        for t in in_prog["running_tasks"]:
+            lines.append(
+                f"| {_md_cell(t['status'], 16)} | {_md_cell(t['project'], 32)} | {_md_cell(t['title'], 96)} | "
+                f"`{_md_cell(t['conversation_id'] or t['id'], 32)}` | "
+                f"{_format_dir_branch(t['worktree'], t['branch'])} | {_format_board_ts(t['updated_at'])} |"
+            )
+    else:
+        lines.append("_当前无正在执行的任务。_")
+
+    lines.extend([
+        "",
+        f"### ② 队列排队待派发的业务任务（{len(in_prog['pending_dispatch'])}）",
+        "",
+    ])
+    if in_prog["pending_dispatch"]:
+        lines.append("| 优先级 | 项目 | 任务标题 | 队列 ID | 模型 / 依赖 | 目录 / 分支 | 入队时间 |")
+        lines.append("| ---: | --- | --- | --- | --- | --- | --- |")
+        for j in in_prog["pending_dispatch"]:
+            meta_parts: list[str] = []
+            if j.get("model"):
+                meta_parts.append(str(j["model"]))
+            if j.get("depends_on"):
+                meta_parts.append("dep:" + ",".join(j["depends_on"]))
+            meta_str = " / ".join(meta_parts) if meta_parts else "-"
+            lines.append(
+                f"| {j['priority']} | {_md_cell(j['project'], 32)} | {_md_cell(j['title'], 96)} | "
+                f"`{_md_cell(j['id'], 32)}` | {_md_cell(meta_str, 48)} | "
+                f"{_format_dir_branch(j['dir'], j['branch'])} | {_format_board_ts(j['created_at'])} |"
+            )
+    else:
+        lines.append("_当前无排队待派发的业务任务。_")
+
+    hk_list = in_prog["pending_housekeeping"]
+    if hk_list:
+        hk_rename = sum(1 for x in hk_list if x["kind"] == "rename")
+        hk_delete = sum(1 for x in hk_list if x["kind"] == "delete")
+        lines.extend([
+            "",
+            f"> 后台整理排队项（非业务派发）：共 **{len(hk_list)}** 条（`rename`: {hk_rename}，`delete`: {hk_delete}）。",
+        ])
+
+    lines.extend([
+        "",
+        f"### ③ 活跃审查链进度（{len(in_prog['active_review_chains'])}）",
+        "",
+    ])
+    if in_prog["active_review_chains"]:
+        lines.append("| 链状态 | 轮次 | 项目 | 任务标题 | 分支 / 目录 | 最新审查摘要 | 更新时间 |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for rc in in_prog["active_review_chains"]:
+            round_lbl = f"R{rc['round']}/{rc['max_review_rounds']}"
+            lines.append(
+                f"| {_md_cell(rc['status'], 20)} | {round_lbl} | {_md_cell(rc['project'], 32)} | "
+                f"{_md_cell(rc['title'], 88)} | {_format_dir_branch(rc['dir'], rc['branch'])} | "
+                f"{_md_cell(rc['latest_summary'], 80)} | {_format_board_ts(rc['updated_at'])} |"
+            )
+    else:
+        lines.append("_当前无活跃审查链。_")
+
+    lines.extend([
+        "",
+        "## 已完成的任务",
+        "",
+        f"### ① 已过审（approved）审查链（{len(completed['approved_review_chains'])}）",
+        "",
+    ])
+    if completed["approved_review_chains"]:
+        lines.append("| 轮次 | 项目 | 任务标题 | 分支 / 目录 | 最新审查摘要 | 过审时间 |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
+        for rc in completed["approved_review_chains"]:
+            round_lbl = f"R{rc['round']}/{rc['max_review_rounds']}"
+            lines.append(
+                f"| {round_lbl} | {_md_cell(rc['project'], 32)} | {_md_cell(rc['title'], 88)} | "
+                f"{_format_dir_branch(rc['dir'], rc['branch'])} | "
+                f"{_md_cell(rc['latest_summary'], 80)} | {_format_board_ts(rc['completed_at'] or rc['updated_at'])} |"
+            )
+    else:
+        lines.append("_暂无已过审审查链。_")
+
+    lines.extend([
+        "",
+        f"### ② 已完成 / 已完结任务记录（{len(completed['completed_tasks'])}）",
+        "",
+    ])
+    if completed["completed_tasks"]:
+        lines.append("| 状态 | 项目 | 任务标题 | 会话 ID | 目录 / 分支 | 摘要 | 完成时间 |")
+        lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+        for t in completed["completed_tasks"]:
+            lines.append(
+                f"| {_md_cell(t['status'], 16)} | {_md_cell(t['project'], 32)} | {_md_cell(t['title'], 88)} | "
+                f"`{_md_cell(t['conversation_id'] or t['id'], 32)}` | "
+                f"{_format_dir_branch(t['worktree'], t['branch'])} | "
+                f"{_md_cell(t['summary'], 72)} | {_format_board_ts(t['closed_at'] or t['updated_at'])} |"
+            )
+    else:
+        lines.append("_暂无已完成任务记录。_")
+
+    lines.extend([
+        "",
+        "## 阻塞与异常任务",
+        "",
+    ])
+    has_anomalies = bool(
+        blocked_grp["blocked_tasks"]
+        or blocked_grp["blocked_review_chains"]
+        or blocked_grp["failed_queue_jobs"]
+    )
+    if not has_anomalies:
+        lines.append("_当前无阻塞会话或失败队列项。_")
+    else:
+        if blocked_grp["blocked_tasks"]:
+            lines.append(f"### 阻塞会话（{len(blocked_grp['blocked_tasks'])}）")
+            lines.append("")
+            lines.append("| 状态 | 项目 | 任务标题 | 会话 ID | 目录 / 分支 | 原因 / 摘要 | 更新时间 |")
+            lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+            for t in blocked_grp["blocked_tasks"]:
+                lines.append(
+                    f"| {_md_cell(t['status'], 16)} | {_md_cell(t['project'], 32)} | {_md_cell(t['title'], 88)} | "
+                    f"`{_md_cell(t['conversation_id'] or t['id'], 32)}` | "
+                    f"{_format_dir_branch(t['worktree'], t['branch'])} | "
+                    f"{_md_cell(t['summary'], 72)} | {_format_board_ts(t['updated_at'])} |"
+                )
+            lines.append("")
+        if blocked_grp["blocked_review_chains"]:
+            lines.append(f"### 阻塞审查链（{len(blocked_grp['blocked_review_chains'])}）")
+            lines.append("")
+            lines.append("| 链状态 | 轮次 | 项目 | 任务标题 | 分支 / 目录 | 最新摘要 | 更新时间 |")
+            lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+            for rc in blocked_grp["blocked_review_chains"]:
+                round_lbl = f"R{rc['round']}/{rc['max_review_rounds']}"
+                lines.append(
+                    f"| {_md_cell(rc['status'], 24)} | {round_lbl} | {_md_cell(rc['project'], 32)} | "
+                    f"{_md_cell(rc['title'], 88)} | {_format_dir_branch(rc['dir'], rc['branch'])} | "
+                    f"{_md_cell(rc['latest_summary'], 80)} | {_format_board_ts(rc['updated_at'])} |"
+                )
+            lines.append("")
+        if blocked_grp["failed_queue_jobs"]:
+            total_failed = len(blocked_grp["failed_queue_jobs"])
+            shown_failed = blocked_grp["failed_queue_jobs"][:30]
+            lines.append(f"### 最近失败队列项（展示最新 {len(shown_failed)} / 共 {total_failed} 条）")
+            lines.append("")
+            lines.append("| 类型 | 项目 | 任务标题 | 队列 ID | 失败原因 | 目录 / 分支 | 时间 |")
+            lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+            for fj in shown_failed:
+                lines.append(
+                    f"| {_md_cell(fj['kind'], 16)} | {_md_cell(fj['project'], 32)} | {_md_cell(fj['title'], 80)} | "
+                    f"`{_md_cell(fj['id'], 32)}` | {_md_cell(fj['error'], 80)} | "
+                    f"{_format_dir_branch(fj['dir'], fj['branch'])} | {_format_board_ts(fj['failed_at'])} |"
+                )
+            lines.append("")
+
+    lines.extend([
+        "## 所有任务全量清单",
+        "",
+        f"共 **{len(all_tasks)}** 条任务记录（含执行中、排队待派发、审查链及历史终态记录）：",
+        "",
+    ])
+    if all_tasks:
+        lines.append("| 状态 | 项目 | 标题 | 阶段 / 来源 | 目录 / 分支 | 更新时间 |")
+        lines.append("| --- | --- | --- | --- | --- | --- |")
+        for row in all_tasks:
+            lines.append(
+                f"| {_md_cell(row['status'], 20)} | {_md_cell(row['project'], 32)} | {_md_cell(row['title'], 96)} | "
+                f"{_md_cell(row['stage_source'], 36)} | {_format_dir_branch(row['dir'], row['branch'])} | "
+                f"{_format_board_ts(row['updated_at'])} |"
+            )
+    else:
+        lines.append("_暂无任务记录。_")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def sync_task_board(
+    state_dir: str | Path | None = None,
+    *,
+    markdown_paths: list[str | Path] | None = None,
+    json_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Aggregate local task state (ledger, dispatch-queue, review-chains) and atomically write TASKS.md & tasks-board.json."""
+    sdir = Path(state_dir).expanduser() if state_dir is not None else get_paths()["state_dir"]
+    now = time.time()
+    now_local = datetime.fromtimestamp(now).astimezone().strftime("%Y-%m-%d %H:%M:%S %z")
+
+    # 1. Read ledger (read-only, fault-tolerant)
+    ledger = load_ledger(sdir / "gemini-dispatched-tasks.json")
+    running_tasks: list[dict[str, Any]] = []
+    completed_tasks: list[dict[str, Any]] = []
+    blocked_tasks: list[dict[str, Any]] = []
+    deprecated_tasks: list[dict[str, Any]] = []
+
+    for t in ledger.get("tasks", []):
+        if not isinstance(t, dict):
+            continue
+        tid = str(t.get("id") or "").strip()
+        cid = str(t.get("conversation_id") or "").strip()
+        raw_title = str(t.get("title") or t.get("last_sidebar_title") or tid or cid).strip()
+        proj, clean_title = _extract_project_and_title(raw_title)
+        status = str(t.get("status") or ("已完成" if t.get("closed") else "进行中")).strip()
+        closed = bool(t.get("closed"))
+        wt = str(t.get("worktree") or "").strip()
+        git_branch = ""
+        if isinstance(t.get("last_git"), dict):
+            git_branch = str(t["last_git"].get("branch") or "").strip()
+        branch = str(t.get("branch") or git_branch).strip()
+        updated_at = _coerce_ts(t.get("updated_at") or t.get("closed_at") or t.get("created_at"))
+        closed_at = _coerce_ts(t.get("closed_at"))
+        summary_txt = str(t.get("close_summary") or t.get("notes") or "").strip()
+
+        rec = {
+            "id": tid,
+            "conversation_id": cid,
+            "status": status,
+            "closed": closed,
+            "project": proj,
+            "title": clean_title,
+            "worktree": wt,
+            "branch": branch,
+            "owner": str(t.get("owner") or "").strip(),
+            "summary": summary_txt,
+            "created_at": _coerce_ts(t.get("created_at")),
+            "updated_at": updated_at,
+            "closed_at": closed_at,
+        }
+        if not closed and status in ACTIVE_STATUSES:
+            running_tasks.append(rec)
+        elif status == "阻塞":
+            blocked_tasks.append(rec)
+        elif status == "已废弃":
+            deprecated_tasks.append(rec)
+        elif closed or status in ("已完成", "已完结"):
+            completed_tasks.append(rec)
+        else:
+            running_tasks.append(rec)
+
+    running_tasks.sort(key=lambda x: x["updated_at"], reverse=True)
+    completed_tasks.sort(key=lambda x: (x["closed_at"] or x["updated_at"]), reverse=True)
+    blocked_tasks.sort(key=lambda x: x["updated_at"], reverse=True)
+    deprecated_tasks.sort(key=lambda x: (x["closed_at"] or x["updated_at"]), reverse=True)
+
+    # 2. Read dispatch-queue/pending/*.json (read-only, fault-tolerant)
+    queue_base = sdir / "dispatch-queue"
+    env_qdir = (os.environ.get("GEMINI_DISPATCH_QUEUE_DIR") or os.environ.get("GEMINI_QUEUE_DIR") or "").strip()
+    if env_qdir and not queue_base.is_dir():
+        cand_q = Path(env_qdir).expanduser()
+        if cand_q.is_dir() and (sdir.resolve() == get_paths()["state_dir"].resolve() or str(cand_q.resolve()).startswith(str(sdir.resolve()) + os.sep)):
+            queue_base = cand_q
+    pending_dispatch: list[dict[str, Any]] = []
+    pending_housekeeping: list[dict[str, Any]] = []
+    pending_dir = queue_base / "pending"
+    if pending_dir.is_dir():
+        for p in sorted(pending_dir.glob("*.json")):
+            job = _read_json_safe(p)
+            if not job:
+                continue
+            kind = str(job.get("kind") or "dispatch").strip().lower()
+            if kind not in ("dispatch", "rename", "delete"):
+                kind = "dispatch"
+            jid = str(job.get("id") or p.stem).strip()
+            raw_title = str(job.get("title") or job.get("match_title") or jid).strip()
+            proj, clean_title = _extract_project_and_title(raw_title, str(job.get("project") or ""))
+            deps = [str(d).strip() for d in (job.get("depends_on") or []) if str(d).strip()] if isinstance(job.get("depends_on"), list) else []
+            rec = {
+                "id": jid,
+                "kind": kind,
+                "project": proj,
+                "title": clean_title,
+                "priority": int(job.get("priority") or 0) if not isinstance(job.get("priority"), bool) else 0,
+                "urgent": bool(job.get("urgent")),
+                "model": str(job.get("model") or "").strip(),
+                "dir": str(job.get("dir") or "").strip(),
+                "branch": str(job.get("branch") or "").strip(),
+                "depends_on": deps,
+                "review_chain_id": str(job.get("review_chain_id") or "").strip(),
+                "created_at": _coerce_ts(job.get("created_at")),
+                "updated_at": _coerce_ts(job.get("updated_at") or job.get("created_at")),
+            }
+            if kind == "dispatch":
+                pending_dispatch.append(rec)
+            else:
+                pending_housekeeping.append(rec)
+    pending_dispatch.sort(key=lambda x: (-x["priority"], x["created_at"]))
+    pending_housekeeping.sort(key=lambda x: (-x["priority"], x["created_at"]))
+
+    # 3. Read dispatch-queue/failed/*.json (read-only, fault-tolerant)
+    failed_queue_jobs: list[dict[str, Any]] = []
+    failed_dir = queue_base / "failed"
+    if failed_dir.is_dir():
+        for p in sorted(failed_dir.glob("*.json")):
+            job = _read_json_safe(p)
+            if not job:
+                continue
+            kind = str(job.get("kind") or "dispatch").strip().lower()
+            jid = str(job.get("id") or p.stem).strip()
+            raw_title = str(job.get("title") or job.get("match_title") or jid).strip()
+            proj, clean_title = _extract_project_and_title(raw_title, str(job.get("project") or ""))
+            err_txt = str(job.get("failure") or job.get("error") or job.get("last_error") or "").strip()
+            if not err_txt and isinstance(job.get("history"), list) and job["history"]:
+                last_h = job["history"][-1]
+                if isinstance(last_h, dict):
+                    err_txt = str(last_h.get("detail") or last_h.get("event") or "").strip()
+            failed_at = _coerce_ts(
+                job.get("failed_at")
+                or job.get("finished_at")
+                or job.get("updated_at")
+                or job.get("created_at")
+            )
+            if failed_at <= 0.0:
+                with contextlib.suppress(OSError):
+                    failed_at = p.stat().st_mtime
+            failed_queue_jobs.append({
+                "id": jid,
+                "kind": kind,
+                "project": proj,
+                "title": clean_title,
+                "dir": str(job.get("dir") or "").strip(),
+                "branch": str(job.get("branch") or "").strip(),
+                "error": err_txt or "failed",
+                "failed_at": failed_at,
+            })
+    failed_queue_jobs.sort(key=lambda x: x["failed_at"], reverse=True)
+
+    # 4. Read review-chains/*.json (read-only, fault-tolerant)
+    active_review_chains: list[dict[str, Any]] = []
+    approved_review_chains: list[dict[str, Any]] = []
+    blocked_review_chains: list[dict[str, Any]] = []
+    rc_dir = sdir / "review-chains"
+    if rc_dir.is_dir():
+        for p in sorted(rc_dir.glob("*.json")):
+            chain = _read_json_safe(p)
+            if not chain or not chain.get("chain_id"):
+                continue
+            rc_status = str(chain.get("status") or "executing").strip().lower()
+            raw_title = str(chain.get("base_title") or chain.get("active_title") or chain.get("initial_title") or chain["chain_id"]).strip()
+            proj, clean_title = _extract_project_and_title(raw_title, str(chain.get("project") or ""))
+            rc_rec = {
+                "chain_id": str(chain["chain_id"]).strip(),
+                "status": rc_status,
+                "round": int(chain.get("round") or 1),
+                "max_review_rounds": int(chain.get("max_review_rounds") or 3),
+                "project": proj,
+                "title": clean_title,
+                "active_title": str(chain.get("active_title") or clean_title).strip(),
+                "dir": str(chain.get("dir") or "").strip(),
+                "branch": str(chain.get("branch") or "").strip(),
+                "exec_model": str(chain.get("exec_model") or "").strip(),
+                "review_model": str(chain.get("review_model") or "").strip(),
+                "latest_summary": _extract_chain_latest_summary(chain),
+                "created_at": _coerce_ts(chain.get("created_at")),
+                "updated_at": _coerce_ts(chain.get("updated_at") or chain.get("created_at")),
+                "completed_at": _coerce_ts(chain.get("approved_at") or chain.get("blocked_at") or chain.get("updated_at")),
+            }
+            if rc_status == "approved":
+                approved_review_chains.append(rc_rec)
+            elif rc_status in ("blocked", "blocked_max_rounds"):
+                blocked_review_chains.append(rc_rec)
+            else:
+                active_review_chains.append(rc_rec)
+    active_review_chains.sort(key=lambda x: x["updated_at"], reverse=True)
+    approved_review_chains.sort(key=lambda x: (x["completed_at"] or x["updated_at"]), reverse=True)
+    blocked_review_chains.sort(key=lambda x: x["updated_at"], reverse=True)
+
+    # 5. Build unified all-tasks index
+    all_tasks: list[dict[str, Any]] = []
+    for t in running_tasks:
+        all_tasks.append({
+            "status": t["status"],
+            "project": t["project"],
+            "title": t["title"],
+            "stage_source": "ledger:执行中",
+            "dir": t["worktree"],
+            "branch": t["branch"],
+            "updated_at": t["updated_at"],
+            "id": t["conversation_id"] or t["id"],
+            "_order": 0,
+        })
+    for j in pending_dispatch:
+        all_tasks.append({
+            "status": "排队中",
+            "project": j["project"],
+            "title": j["title"],
+            "stage_source": f"queue:pending(p={j['priority']})",
+            "dir": j["dir"],
+            "branch": j["branch"],
+            "updated_at": j["updated_at"],
+            "id": j["id"],
+            "_order": 1,
+        })
+    for rc in active_review_chains:
+        all_tasks.append({
+            "status": "审查中" if rc["status"] == "reviewing" else "审查链执行中",
+            "project": rc["project"],
+            "title": rc["title"],
+            "stage_source": f"review-chain:R{rc['round']}/{rc['max_review_rounds']}({rc['status']})",
+            "dir": rc["dir"],
+            "branch": rc["branch"],
+            "updated_at": rc["updated_at"],
+            "id": rc["chain_id"],
+            "_order": 2,
+        })
+    for t in blocked_tasks:
+        all_tasks.append({
+            "status": t["status"],
+            "project": t["project"],
+            "title": t["title"],
+            "stage_source": "ledger:阻塞",
+            "dir": t["worktree"],
+            "branch": t["branch"],
+            "updated_at": t["updated_at"],
+            "id": t["conversation_id"] or t["id"],
+            "_order": 3,
+        })
+    for rc in blocked_review_chains:
+        all_tasks.append({
+            "status": "阻塞",
+            "project": rc["project"],
+            "title": rc["title"],
+            "stage_source": f"review-chain:R{rc['round']}/{rc['max_review_rounds']}({rc['status']})",
+            "dir": rc["dir"],
+            "branch": rc["branch"],
+            "updated_at": rc["updated_at"],
+            "id": rc["chain_id"],
+            "_order": 3,
+        })
+    for rc in approved_review_chains:
+        all_tasks.append({
+            "status": "已过审",
+            "project": rc["project"],
+            "title": rc["title"],
+            "stage_source": f"review-chain:R{rc['round']}/{rc['max_review_rounds']}(approved)",
+            "dir": rc["dir"],
+            "branch": rc["branch"],
+            "updated_at": rc["completed_at"] or rc["updated_at"],
+            "id": rc["chain_id"],
+            "_order": 4,
+        })
+    for t in completed_tasks:
+        all_tasks.append({
+            "status": t["status"],
+            "project": t["project"],
+            "title": t["title"],
+            "stage_source": "ledger:已完成",
+            "dir": t["worktree"],
+            "branch": t["branch"],
+            "updated_at": t["closed_at"] or t["updated_at"],
+            "id": t["conversation_id"] or t["id"],
+            "_order": 5,
+        })
+    for t in deprecated_tasks:
+        all_tasks.append({
+            "status": t["status"],
+            "project": t["project"],
+            "title": t["title"],
+            "stage_source": "ledger:已废弃",
+            "dir": t["worktree"],
+            "branch": t["branch"],
+            "updated_at": t["closed_at"] or t["updated_at"],
+            "id": t["conversation_id"] or t["id"],
+            "_order": 6,
+        })
+    all_tasks.sort(key=lambda x: (x["_order"], -x["updated_at"]))
+    for row in all_tasks:
+        row.pop("_order", None)
+
+    summary = {
+        "total_all_tasks": len(all_tasks),
+        "in_progress_count": len(running_tasks),
+        "pending_dispatch_count": len(pending_dispatch),
+        "pending_housekeeping_count": len(pending_housekeeping),
+        "active_review_chains_count": len(active_review_chains),
+        "completed_count": len(completed_tasks),
+        "approved_review_chains_count": len(approved_review_chains),
+        "blocked_count": len(blocked_tasks) + len(blocked_review_chains),
+        "deprecated_count": len(deprecated_tasks),
+        "blocked_or_deprecated_count": len(blocked_tasks) + len(blocked_review_chains) + len(deprecated_tasks),
+        "failed_queue_count": len(failed_queue_jobs),
+    }
+    board_data: dict[str, Any] = {
+        "version": 1,
+        "updated_at": now,
+        "updated_at_local": now_local,
+        "state_dir": str(sdir),
+        "summary": summary,
+        "in_progress": {
+            "running_tasks": running_tasks,
+            "pending_dispatch": pending_dispatch,
+            "pending_housekeeping": pending_housekeeping,
+            "active_review_chains": active_review_chains,
+        },
+        "completed": {
+            "approved_review_chains": approved_review_chains,
+            "completed_tasks": completed_tasks,
+        },
+        "blocked_and_failed": {
+            "blocked_tasks": blocked_tasks,
+            "blocked_review_chains": blocked_review_chains,
+            "deprecated_tasks": deprecated_tasks,
+            "failed_queue_jobs": failed_queue_jobs,
+        },
+        "all_tasks": all_tasks,
+    }
+
+    md_text = _render_task_board_markdown(board_data)
+    md_targets = _resolve_board_markdown_targets(sdir, markdown_paths)
+    written_md: list[str] = []
+    for mp in md_targets:
+        _atomic_write_text(mp, md_text)
+        written_md.append(str(mp))
+
+    json_target = Path(json_path).expanduser() if json_path is not None else (sdir / "tasks-board.json")
+    _atomic_write_text(json_target, json.dumps(board_data, ensure_ascii=False, indent=2) + "\n")
+
+    return {
+        "ok": True,
+        "action": "board",
+        "state_dir": str(sdir),
+        "markdown_paths": written_md,
+        "json_path": str(json_target),
+        "summary": summary,
+    }
+
+
+def cmd_board(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    """CLI handler for `board`."""
+    paths = get_paths()
+    md_paths = [args.output] if getattr(args, "output", None) else None
+    json_out = getattr(args, "json_output", None) or None
+    res = sync_task_board(paths["state_dir"], markdown_paths=md_paths, json_path=json_out)
+    return 0, res
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the CLI argument parser."""
     parser = argparse.ArgumentParser(
@@ -1459,6 +2176,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_reopen.add_argument("--status", default="进行中", choices=list(ACTIVE_STATUSES), help="Active status.")
     p_reopen.add_argument("--notes", default="", help="Optional reopen reason.")
 
+    p_board = sub.add_parser("board", help="Aggregate local task sources and atomically write TASKS.md and tasks-board.json.")
+    p_board.add_argument("--output", help="Override Markdown output path (default: <state_dir>/TASKS.md + real-user mirror).")
+    p_board.add_argument("--json-output", help="Override JSON output path (default: <state_dir>/tasks-board.json).")
+
     return parser
 
 
@@ -1472,6 +2193,7 @@ def main(argv: list[str] | None = None) -> int:
         "patrol": cmd_patrol,
         "close": cmd_close,
         "reopen": cmd_reopen,
+        "board": cmd_board,
     }
     exit_code, result = handlers[args.subcommand](args)
     print(json.dumps(result, ensure_ascii=False))

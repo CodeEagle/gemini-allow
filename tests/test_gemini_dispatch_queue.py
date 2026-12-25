@@ -7290,6 +7290,336 @@ class WorktreeBusyFixTests(unittest.TestCase):
         self.assertEqual(chain["dir"], q.norm_dir(str(new_repo)))
         self.assertEqual(chain.get("exec_lock_key"), "")
 
+    def test_rename_and_delete_batch_do_not_trigger_chatstore_activity_cooldown(self) -> None:
+        parser = q.build_parser()
+        stop_file = Path(self.tmp.name) / "stop.flag"
+        guard_calls: list[str] = []
+
+        class FakeGuard:
+            @staticmethod
+            def cmd_begin(_ns):
+                guard_calls.append("begin")
+                stop_file.write_text("1", encoding="utf-8")
+
+            @staticmethod
+            def cmd_heartbeat(_ns):
+                guard_calls.append("hb")
+
+            @staticmethod
+            def cmd_end(_ns):
+                guard_calls.append("end")
+                stop_file.unlink(missing_ok=True)
+
+        for i in range(5):
+            rc, out = q.cmd_rename(
+                parser.parse_args(
+                    [
+                        "rename",
+                        "--conversation-id",
+                        f"c_ren_{i}",
+                        "--title",
+                        f"[已完成][Demo]批量改名{i}",
+                        "--owner",
+                        "test",
+                    ]
+                )
+            )
+            self.assertEqual(rc, 0, out)
+        for i in range(5):
+            rc, out = q.cmd_delete(
+                parser.parse_args(
+                    [
+                        "delete",
+                        "--conversation-id",
+                        f"c_del_{i}",
+                        "--owner",
+                        "test",
+                    ]
+                )
+            )
+            self.assertEqual(rc, 0, out)
+
+        mtime_counter = [100.0]
+
+        def fake_mtime() -> float:
+            mtime_counter[0] += 1.0
+            return mtime_counter[0]
+
+        def fake_native_rename(job, opts):
+            return 0, json.dumps({"status": "renamed", "conversation_id": job.get("conversation_id", "")})
+
+        def fake_native_delete(job, opts):
+            return 0, json.dumps({"status": "deleted", "deleted": [{"conversation_id": job.get("conversation_id", "")}]})
+
+        with (
+            mock.patch.object(q, "guard", FakeGuard),
+            mock.patch.object(q, "probe_screen_locked", return_value=False),
+            mock.patch.object(q, "probe_gemini_running", return_value=True),
+            mock.patch.object(q, "probe_idle_seconds", return_value=120.0),
+            mock.patch.object(q, "probe_quota_available", return_value={"available": True}),
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "native_ax_rename_executor", side_effect=fake_native_rename),
+            mock.patch.object(q, "native_ax_delete_executor", side_effect=fake_native_delete),
+            mock.patch.object(q, "_latest_chatstore_mtime", side_effect=fake_mtime),
+            mock.patch.object(q, "UMBRELLA_GUARD_MAX_HOLD_SEC", 300.0),
+        ):
+            summary = q.drain(q.Options(max_jobs=15, use_guard=True, use_agent_display=False, backend="native-ax"))
+            self.assertEqual(len(summary["processed"]), 10, summary)
+            self.assertFalse(summary.get("yielded_for_gemini_allow"))
+            self.assertFalse(q.guard_yield_until_path().exists())
+            self.assertEqual(len(q.list_jobs(self.root, "pending")), 0)
+
+        # Max-hold cap must still trigger guard-yield even for rename jobs
+        rc_extra, _ = q.cmd_rename(
+            parser.parse_args(
+                [
+                    "rename",
+                    "--conversation-id",
+                    "c_ren_cap",
+                    "--title",
+                    "[已完成][Demo]超时保护测试",
+                    "--owner",
+                    "test",
+                ]
+            )
+        )
+        self.assertEqual(rc_extra, 0)
+        with (
+            mock.patch.object(q, "guard", FakeGuard),
+            mock.patch.object(q, "probe_screen_locked", return_value=False),
+            mock.patch.object(q, "probe_gemini_running", return_value=True),
+            mock.patch.object(q, "probe_idle_seconds", return_value=120.0),
+            mock.patch.object(q, "probe_quota_available", return_value={"available": True}),
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "native_ax_rename_executor", side_effect=fake_native_rename),
+            mock.patch.object(q, "_latest_chatstore_mtime", side_effect=fake_mtime),
+            mock.patch.object(q, "UMBRELLA_GUARD_MAX_HOLD_SEC", 0.0),
+        ):
+            summary_cap = q.drain(q.Options(max_jobs=5, use_guard=True, use_agent_display=False, backend="native-ax"))
+            self.assertEqual(len(summary_cap["processed"]), 1, summary_cap)
+            self.assertTrue(summary_cap.get("yielded_for_gemini_allow"))
+
+    def test_delete_yielded_refreshes_chatstore_baseline_and_runs_dispatch_without_cooldown(self) -> None:
+        parser = q.build_parser()
+        proj_dir = Path(self.tmp.name) / "repo_yield_deadlock"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        stop_file = Path(self.tmp.name) / "stop_deadlock.flag"
+
+        class FakeGuard:
+            @staticmethod
+            def cmd_begin(_ns):
+                stop_file.write_text("1", encoding="utf-8")
+                return {"ok": True}
+
+            @staticmethod
+            def cmd_heartbeat(_ns):
+                pass
+
+            @staticmethod
+            def cmd_end(_ns):
+                stop_file.unlink(missing_ok=True)
+
+        rc_del, del_out = q.cmd_delete(
+            parser.parse_args(
+                [
+                    "delete",
+                    "--prefix",
+                    "[已完成][Demo]",
+                    "--owner",
+                    "auto-cleanup",
+                ]
+            )
+        )
+        self.assertEqual(rc_del, 0, del_out)
+
+        cur_mtime = [200.0]
+        added_dispatch_id: list[str] = []
+
+        def fake_native_delete(job, opts):
+            # Simulate deleting 1 chat (advances ChatStore mtime) while a new high-priority dispatch arrives
+            cur_mtime[0] = 205.0
+            rc_d, d_out = q.cmd_add(
+                parser.parse_args(
+                    [
+                        "add",
+                        "--title",
+                        "[进行中][Demo]高优业务任务",
+                        "--dir",
+                        str(proj_dir),
+                        "--prompt",
+                        "implement feature",
+                        "--priority",
+                        "10",
+                        "--owner",
+                        "test",
+                        "--no-home",
+                        "--no-cleanup-terminal",
+                    ]
+                )
+            )
+            self.assertEqual(rc_d, 0, d_out)
+            added_dispatch_id.append(d_out["id"])
+            return 0, json.dumps(
+                {
+                    "status": "yielded",
+                    "deleted": [{"title": "[已完成][Demo]旧会话1"}],
+                    "detail": f"higher_priority_dispatch_ready:{d_out['id']}",
+                }
+            )
+
+        def fake_native_dispatch(job, pfile, opts):
+            return 0, json.dumps({"status": "dispatched", "conversation_id": "c_high_prio_1", "renamed": True})
+
+        with (
+            mock.patch.object(q, "guard", FakeGuard),
+            mock.patch.object(q, "probe_screen_locked", return_value=False),
+            mock.patch.object(q, "probe_gemini_running", return_value=True),
+            mock.patch.object(q, "probe_idle_seconds", return_value=120.0),
+            mock.patch.object(q, "probe_quota_available", return_value={"available": True}),
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "native_ax_delete_executor", side_effect=fake_native_delete),
+            mock.patch.object(q, "native_ax_dispatch_executor", side_effect=fake_native_dispatch),
+            mock.patch.object(q, "_latest_chatstore_mtime", side_effect=lambda: cur_mtime[0]),
+            mock.patch.object(q, "UMBRELLA_GUARD_MAX_HOLD_SEC", 300.0),
+        ):
+            summary = q.drain(q.Options(max_jobs=2, use_guard=True, use_agent_display=False, backend="native-ax"))
+
+        self.assertFalse(summary.get("yielded_for_gemini_allow"), summary)
+        self.assertFalse(q.guard_yield_until_path().exists())
+        self.assertEqual(len(summary["processed"]), 2, summary)
+        self.assertEqual(summary["processed"][0]["kind"], "delete")
+        self.assertEqual(summary["processed"][0]["outcome"], "yielded")
+        self.assertEqual(summary["processed"][1].get("kind", "dispatch"), "dispatch")
+        self.assertEqual(summary["processed"][1]["outcome"], "dispatched")
+        self.assertEqual(summary["processed"][1]["id"], added_dispatch_id[0])
+
+    def test_queue_priority_dispatch_and_its_depends_on_beat_periodic_rename_and_delete(self) -> None:
+        wt1 = Path(self.tmp.name) / "wt_prio_1"
+        wt2 = Path(self.tmp.name) / "wt_prio_2"
+        wt1.mkdir(parents=True, exist_ok=True)
+        wt2.mkdir(parents=True, exist_ok=True)
+
+        now = time.time()
+        jobs = [
+            {
+                "id": "q_del_bg",
+                "kind": "delete",
+                "match_title": "[已完成][Demo]旧会话",
+                "priority": 99,
+                "created_at": now - 500,
+                "depends_on": [],
+                "history": [],
+            },
+            {
+                "id": "q_ren_periodic",
+                "kind": "rename",
+                "conversation_id": "c_p",
+                "title": "[已完成][Demo]定期对账改名",
+                "owner": "sidebar-reconcile",
+                "priority": 50,
+                "created_at": now - 400,
+                "depends_on": [],
+                "history": [],
+            },
+            {
+                "id": "q_ren_normal",
+                "kind": "rename",
+                "conversation_id": "c_n",
+                "title": "[已完成][Demo]普通改名",
+                "owner": "manual",
+                "priority": 10,
+                "created_at": now - 300,
+                "depends_on": [],
+                "history": [],
+            },
+            {
+                "id": "q_ren_dep",
+                "kind": "rename",
+                "conversation_id": "c_dep",
+                "title": "[已完成][Demo]前置依赖改名",
+                "owner": "review",
+                "priority": 0,
+                "created_at": now - 10,
+                "depends_on": [],
+                "history": [],
+            },
+            {
+                "id": "q_disp_waiting",
+                "kind": "dispatch",
+                "title": "[进行中][Demo]依赖前置改名的业务任务",
+                "dir": str(wt1),
+                "prompt": "work1",
+                "priority": 0,
+                "created_at": now - 5,
+                "depends_on": ["q_ren_dep"],
+                "history": [],
+            },
+            {
+                "id": "q_disp_ready",
+                "kind": "dispatch",
+                "title": "[进行中][Demo]就绪业务任务",
+                "dir": str(wt2),
+                "prompt": "work2",
+                "priority": 0,
+                "created_at": now,
+                "depends_on": [],
+                "history": [],
+            },
+        ]
+        for j in jobs:
+            q.write_json_atomic(q.job_file(self.root, "pending", j["id"]), j)
+
+        ready, skipped = q.eligible_jobs(self.root, q.Options(max_open=10), set())
+        ready_ids = [j["id"] for j in ready]
+        self.assertEqual(
+            ready_ids,
+            ["q_disp_ready", "q_ren_dep", "q_ren_normal", "q_ren_periodic", "q_del_bg"],
+            f"skipped={skipped}",
+        )
+        self.assertEqual(skipped.get("q_disp_waiting"), "waiting_for:q_ren_dep")
+
+    def test_queue_mutations_auto_sync_task_board(self) -> None:
+        parser = q.build_parser()
+        proj_dir = Path(self.tmp.name) / "repo_board_hook"
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        state_dir = q.state_dir_path()
+        board_md = state_dir / "TASKS.md"
+        board_json = state_dir / "tasks-board.json"
+
+        rc_add, add_out = q.cmd_add(
+            parser.parse_args(
+                [
+                    "add",
+                    "--title",
+                    "[进行中][Demo]看板自动刷新任务",
+                    "--dir",
+                    str(proj_dir),
+                    "--prompt",
+                    "run task",
+                    "--owner",
+                    "test",
+                    "--no-home",
+                    "--no-cleanup-terminal",
+                ]
+            )
+        )
+        self.assertEqual(rc_add, 0, add_out)
+        self.assertTrue(board_md.exists())
+        self.assertTrue(board_json.exists())
+        self.assertIn("看板自动刷新任务", board_md.read_text(encoding="utf-8"))
+
+        rc_cancel, _ = q.cmd_cancel(argparse.Namespace(id=add_out["id"], reason="test_cancel"))
+        self.assertEqual(rc_cancel, 0)
+        data_after_cancel = json.loads(board_json.read_text(encoding="utf-8"))
+        self.assertEqual(data_after_cancel["summary"]["pending_dispatch_count"], 0)
+        self.assertEqual(data_after_cancel["summary"]["failed_queue_count"], 1)
+
+        rc_retry, _ = q.cmd_retry(argparse.Namespace(id=add_out["id"], force=False))
+        self.assertEqual(rc_retry, 0)
+        data_after_retry = json.loads(board_json.read_text(encoding="utf-8"))
+        self.assertEqual(data_after_retry["summary"]["pending_dispatch_count"], 1)
+        self.assertEqual(data_after_retry["summary"]["failed_queue_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

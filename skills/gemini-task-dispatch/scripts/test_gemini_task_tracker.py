@@ -667,6 +667,252 @@ class LockKeyAndStaleReconcileTests(unittest.TestCase):
         self.assertEqual(reconciled[0]["status"], "已完成")
         self.assertIn("db_title_terminal", reconciled[0].get("reason", ""))
 
+    def test_sync_task_board_aggregates_all_sources_and_isolates_mirror(self):
+        from unittest import mock
+        import gemini_task_tracker as tracker
+
+        state_dir = Path(self.tmp.name)
+        (state_dir / "dispatch-queue" / "pending").mkdir(parents=True, exist_ok=True)
+        (state_dir / "dispatch-queue" / "failed").mkdir(parents=True, exist_ok=True)
+        (state_dir / "review-chains").mkdir(parents=True, exist_ok=True)
+
+        ledger = {
+            "version": 1,
+            "tasks": [
+                {
+                    "id": "c_run_1",
+                    "conversation_id": "c_run_1",
+                    "title": "[进行中][gemini-allow]开发任务看板",
+                    "status": "进行中",
+                    "closed": False,
+                    "worktree": "/Users/lincoln.law/tasks/gemini-allow-task-board",
+                    "branch": "feat/local-task-board",
+                    "updated_at": 1798160000.0,
+                },
+                {
+                    "id": "c_done_old",
+                    "conversation_id": "c_done_old",
+                    "title": "[已完成][TryJoy]旧已完成任务",
+                    "status": "已完成",
+                    "closed": True,
+                    "worktree": "/tmp/wt_old",
+                    "updated_at": 1798100000.0,
+                },
+                {
+                    "id": "c_done_new",
+                    "conversation_id": "c_done_new",
+                    "title": "[已完结][TryJoy]新已完结任务",
+                    "status": "已完结",
+                    "closed": True,
+                    "worktree": "/tmp/wt_new",
+                    "updated_at": 1798150000.0,
+                },
+                {
+                    "id": "c_blk_1",
+                    "conversation_id": "c_blk_1",
+                    "title": "[阻塞][Pocket]等待外部密钥",
+                    "status": "阻塞",
+                    "closed": False,
+                    "worktree": "/tmp/wt_blk",
+                    "updated_at": 1798140000.0,
+                },
+                {
+                    "id": "c_dep_1",
+                    "conversation_id": "c_dep_1",
+                    "title": "[已废弃][Demo]已废弃实验",
+                    "status": "已废弃",
+                    "closed": True,
+                    "worktree": "/tmp/wt_dep",
+                    "updated_at": 1798120000.0,
+                },
+            ],
+        }
+        (state_dir / "gemini-dispatched-tasks.json").write_text(
+            json.dumps(ledger, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+
+        (state_dir / "dispatch-queue" / "pending" / "q_disp_1.json").write_text(
+            json.dumps(
+                {
+                    "id": "q_disp_1",
+                    "kind": "dispatch",
+                    "title": "[进行中][gemini-allow]排队业务任务",
+                    "dir": "/tmp/wt_q1",
+                    "priority": 10,
+                    "created_at": 1798161000.0,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (state_dir / "dispatch-queue" / "pending" / "q_ren_1.json").write_text(
+            json.dumps(
+                {
+                    "id": "q_ren_1",
+                    "kind": "rename",
+                    "title": "[已完成][Demo]后台改名",
+                    "created_at": 1798161010.0,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (state_dir / "dispatch-queue" / "pending" / "q_del_1.json").write_text(
+            json.dumps(
+                {
+                    "id": "q_del_1",
+                    "kind": "delete",
+                    "match_title": "[已废弃][Demo]后台删除",
+                    "created_at": 1798161020.0,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        # Corrupted pending file must not crash aggregation
+        (state_dir / "dispatch-queue" / "pending" / "q_broken.json").write_text(
+            "{not valid json", encoding="utf-8"
+        )
+
+        (state_dir / "dispatch-queue" / "failed" / "q_fail_1.json").write_text(
+            json.dumps(
+                {
+                    "id": "q_fail_1",
+                    "kind": "dispatch",
+                    "title": "[进行中][Demo]派发失败项",
+                    "dir": "/tmp/wt_fail",
+                    "failure": "timeout waiting for focus",
+                    "finished_at": 1798160500.0,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (state_dir / "dispatch-queue" / "failed" / "q_fail_broken.json").write_text(
+            "[]", encoding="utf-8"
+        )
+
+        (state_dir / "review-chains" / "rc_active_1.json").write_text(
+            json.dumps(
+                {
+                    "chain_id": "rc_active_1",
+                    "status": "reviewing",
+                    "round": 2,
+                    "max_review_rounds": 3,
+                    "project": "gemini-allow",
+                    "base_title": "本地任务看板",
+                    "dir": "/Users/lincoln.law/tasks/gemini-allow-task-board",
+                    "branch": "feat/local-task-board",
+                    "updated_at": 1798162000.0,
+                    "rounds": [
+                        {"round": 1, "phase": "rework", "summary": "R1 需补单测"},
+                        {"round": 2, "phase": "submit", "summary": "R2 单测全绿送审"},
+                    ],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        (state_dir / "review-chains" / "rc_approved_1.json").write_text(
+            json.dumps(
+                {
+                    "chain_id": "rc_approved_1",
+                    "status": "approved",
+                    "round": 1,
+                    "max_review_rounds": 3,
+                    "project": "TryJoy",
+                    "base_title": "音频模块验收",
+                    "dir": "/tmp/wt_audio",
+                    "branch": "feat/audio-ok",
+                    "updated_at": 1798155000.0,
+                    "rounds": [{"round": 1, "phase": "approve", "summary": "CARBON R1 一次过审"}],
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+
+        env = dict(self.env)
+        env.pop("GEMINI_TASK_BOARD_MIRROR", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            res = tracker.sync_task_board(state_dir)
+
+        self.assertTrue(res["ok"])
+        md_path = state_dir / "TASKS.md"
+        js_path = state_dir / "tasks-board.json"
+        self.assertTrue(md_path.exists())
+        self.assertTrue(js_path.exists())
+        # Strict test isolation: custom temp dir must NEVER mirror to real /Users/lincoln.law/tasks/TASKS.md
+        self.assertEqual(res["markdown_paths"], [str(md_path)])
+
+        board_json = json.loads(js_path.read_text(encoding="utf-8"))
+        summary = board_json["summary"]
+        self.assertEqual(summary["in_progress_count"], 1)
+        self.assertEqual(summary["pending_dispatch_count"], 1)
+        self.assertEqual(summary["pending_housekeeping_count"], 2)
+        self.assertEqual(summary["active_review_chains_count"], 1)
+        self.assertEqual(summary["approved_review_chains_count"], 1)
+        self.assertEqual(summary["completed_count"], 2)
+        self.assertEqual(summary["blocked_count"], 1)
+        self.assertEqual(summary["deprecated_count"], 1)
+        self.assertEqual(summary["failed_queue_count"], 1)
+
+        md_text = md_path.read_text(encoding="utf-8")
+        for heading in (
+            "## 总览统计",
+            "## 进行中的任务",
+            "## 已完成的任务",
+            "## 阻塞与异常任务",
+            "## 所有任务全量清单",
+        ):
+            self.assertIn(heading, md_text)
+        self.assertIn("开发任务看板", md_text)
+        self.assertIn("排队业务任务", md_text)
+        self.assertIn("R2/3", md_text)
+        self.assertIn("R2 单测全绿送审", md_text)
+        self.assertIn("CARBON R1 一次过审", md_text)
+        self.assertIn("等待外部密钥", md_text)
+        self.assertIn("timeout waiting for focus", md_text)
+        # Completed sessions must be reverse chronological (newer before older)
+        self.assertLess(md_text.index("新已完结任务"), md_text.index("旧已完成任务"))
+
+    def test_sync_task_board_env_mirror_and_cli_board(self):
+        import argparse
+        from unittest import mock
+        import gemini_task_tracker as tracker
+
+        state_dir = Path(self.tmp.name)
+        mirror_md = state_dir / "mirror" / "TASKS.md"
+        custom_md = state_dir / "custom" / "BOARD.md"
+        custom_js = state_dir / "custom" / "board.json"
+
+        env = dict(self.env)
+        env["GEMINI_TASK_BOARD_MIRROR"] = str(mirror_md)
+        with mock.patch.dict(os.environ, env, clear=True):
+            tracker.register_task_entry(
+                conversation_id="c_auto_hook_1",
+                title="[进行中][gemini-allow]保存账本自动刷新看板",
+                worktree="/tmp/wt_auto_hook",
+                owner="test",
+            )
+            # save_ledger() auto-hook must have created state TASKS.md, tasks-board.json, and env mirror
+            self.assertTrue((state_dir / "TASKS.md").exists())
+            self.assertTrue((state_dir / "tasks-board.json").exists())
+            self.assertTrue(mirror_md.exists())
+            self.assertIn("保存账本自动刷新看板", mirror_md.read_text(encoding="utf-8"))
+
+            rc, res = tracker.cmd_board(
+                argparse.Namespace(
+                    output=str(custom_md),
+                    json_output=str(custom_js),
+                )
+            )
+        self.assertEqual(rc, 0, res)
+        self.assertTrue(res["ok"])
+        self.assertTrue(custom_md.exists())
+        self.assertTrue(custom_js.exists())
+        self.assertIn("保存账本自动刷新看板", custom_md.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
