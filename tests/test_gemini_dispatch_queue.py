@@ -6422,7 +6422,10 @@ class TestGemini1159FolderDialogCompatibility(unittest.TestCase):
         self.assertTrue(expected.issubset(q.PRIMARY_ALLOW_PERMISSION_LABELS_LOWER))
 
     def test_swift_dialog_guards_and_selftest_present(self):
-        swift_path = Path(__file__).resolve().parent.parent / "sources" / "gemini-allow.swift"
+        swift_path = next(
+            (p / "sources" / "gemini-allow.swift" for p in Path(__file__).resolve().parents if (p / "sources" / "gemini-allow.swift").exists()),
+            Path(__file__).resolve().parent.parent / "sources" / "gemini-allow.swift",
+        )
         src = swift_path.read_text(encoding="utf-8")
         self.assertIn("func evaluateFolderOrPermissionDialogAX(", src)
         self.assertIn("isModalDialogWindowRoleAX(role: role, subrole: subrole)", src)
@@ -7080,6 +7083,212 @@ class WorktreeBusyFixTests(unittest.TestCase):
         self.assertEqual(summary["reconciled"][0]["conversation_id"], "c_zombie_wt")
         self.assertEqual(len(summary["processed"]), 1)
         self.assertEqual(summary["processed"][0]["outcome"], "dispatched")
+
+    def test_latest_chatstore_mtime_handles_permission_error_and_env_override(self) -> None:
+        cache_base = Path(self.tmp.name) / "chatstore_env"
+        u0 = cache_base / "user0"
+        u0.mkdir(parents=True, exist_ok=True)
+        store = u0 / "ChatInfo2.store"
+        store.write_text("x", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GEMINI_CACHE_BASE": str(cache_base)}):
+            mt = q._latest_chatstore_mtime()
+        self.assertGreater(mt, 0.0)
+
+        with mock.patch.object(Path, "is_dir", side_effect=PermissionError(1, "Operation not permitted")):
+            self.assertEqual(q._latest_chatstore_mtime(), 0.0)
+
+    def test_review_task_on_non_shared_repo_does_not_block_normal_exec_job(self) -> None:
+        normal_repo = Path(self.tmp.name) / "normal_non_shared_repo"
+        normal_repo.mkdir(parents=True, exist_ok=True)
+        q.tracker.register_task_entry(
+            conversation_id="c_rev_only",
+            title="[进行中][Review][Normal]R1 审查",
+            worktree=str(normal_repo),
+            owner="review:rc_non_shared",
+            lock_key="review:rc_non_shared",
+        )
+        exec_job = self._add("[进行中][Normal]普通开发任务", str(normal_repo), "normal exec")
+        _, open_dirs = q.open_task_worktrees()
+        ready, skipped = q.eligible_jobs(self.root, q.Options(ignore_runtime_config=True), open_dirs)
+        self.assertEqual([j["id"] for j in ready], [exec_job["id"]])
+        self.assertEqual(skipped, {})
+
+    def test_extract_concrete_worktree_stops_at_cjk_punctuation_and_skips_prohibited(self) -> None:
+        base = "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono"
+        p1 = f"请在独立 worktree {base}/.codex-worktrees/arena2d-bridge（基于 origin/main）进行开发"
+        self.assertEqual(
+            q._extract_concrete_worktree_path(base, [], p1),
+            q.norm_dir(f"{base}/.codex-worktrees/arena2d-bridge"),
+        )
+        p2 = (
+            f"严禁修改 {base}/.codex-worktrees/wt-other，"
+            f"请在独立工作树 {base}/.codex-worktrees/wt-target 开发"
+        )
+        self.assertEqual(
+            q._extract_concrete_worktree_path(base, [], p2),
+            q.norm_dir(f"{base}/.codex-worktrees/wt-target"),
+        )
+        p3 = (
+            f"请勿在 {base}/.codex-worktrees/wt-forbidden 中改动代码；"
+            f"目标工作树为 {base}/.codex-worktrees/wt-real。"
+        )
+        self.assertEqual(
+            q._extract_concrete_worktree_path(base, [], p3),
+            q.norm_dir(f"{base}/.codex-worktrees/wt-real"),
+        )
+
+    def test_drain_triggers_worktree_busy_reconcile_and_logs_even_with_ready_rename_job(self) -> None:
+        repo = Path(self.tmp.name) / "repo_with_rename"
+        repo.mkdir(parents=True, exist_ok=True)
+        q.tracker.register_task_entry(
+            conversation_id="c_busy_holder",
+            title="[进行中][Demo]占锁任务",
+            worktree=str(repo),
+            owner="test",
+        )
+        self._add("[进行中][Demo]被阻塞派发", str(repo), "blocked dispatch")
+        parser = q.build_parser()
+        rc_rn, _ = q.cmd_rename(
+            parser.parse_args(["rename", "--conversation-id", "c_other_rn", "--title", "[已完成][Demo]重命名"])
+        )
+        self.assertEqual(rc_rn, 0)
+
+        reconcile_calls: list[dict] = []
+
+        def fake_reconcile(root=None, **kwargs):
+            reconcile_calls.append(kwargs)
+            return {}
+
+        def fake_exec(job, prompt_path, opts):
+            return 0, json.dumps({"ok": True, "renamed": True})
+
+        with mock.patch.object(q, "_reconcile_tracker_slots", side_effect=fake_reconcile), \
+             mock.patch.object(q, "probe_gemini_running", return_value=True), \
+             mock.patch.object(q, "probe_screen_locked", return_value=False), \
+             mock.patch.object(q, "probe_quota_available", return_value={"available": True, "source": "test"}), \
+             mock.patch.object(q, "probe_idle_seconds", return_value=999.0):
+            summary = q.drain(q.Options(max_open=10, min_idle=0.0, max_jobs=1, use_guard=False, executor=fake_exec))
+
+        self.assertEqual(len(reconcile_calls), 1)
+        self.assertEqual(reconcile_calls[0].get("reason_tag"), "worktree_busy")
+        self.assertEqual(reconcile_calls[0].get("holder_ids"), {"c_busy_holder"})
+        self.assertEqual(len(summary["processed"]), 1)
+        self.assertEqual(summary["processed"][0]["kind"], "rename")
+        log_txt = q.mirror_log_path().read_text(encoding="utf-8")
+        self.assertIn("QUEUE drain skipped worktree_busy=", log_txt)
+        self.assertIn("c_busy_holder", log_txt)
+
+    def test_reconcile_tracker_slots_runs_sidebar_ax_even_after_sqlite_reconciles_other_task(self) -> None:
+        repo = Path(self.tmp.name) / "repo_ax_after_sqlite"
+        repo.mkdir(parents=True, exist_ok=True)
+        q.tracker.register_task_entry(
+            conversation_id="c_holder_sidebar",
+            title="[进行中][Demo]侧栏已完成占锁",
+            worktree=str(repo),
+            owner="test",
+        )
+        fake_patrol_res = {
+            "reconciled_tasks": [
+                {
+                    "id": "t_other",
+                    "conversation_id": "c_other_stale",
+                    "title": "[进行中][Demo]无关僵尸",
+                    "status": "已废弃",
+                }
+            ]
+        }
+        fake_sb = {
+            "ok": True,
+            "rows": {
+                "c_holder_sidebar": {
+                    "title_status": "已完成",
+                    "ui_state": "idle",
+                }
+            },
+        }
+        with mock.patch.object(q.tracker, "cmd_patrol", return_value=(0, fake_patrol_res)), \
+             mock.patch.object(q.tracker, "probe_sidebar_native_ax", return_value=fake_sb) as m_sb:
+            res = q._reconcile_tracker_slots(
+                self.root,
+                stale_sec=1800.0,
+                reason_tag="worktree_busy",
+                allow_sidebar_ax=True,
+                holder_ids={"c_holder_sidebar"},
+            )
+        m_sb.assert_called_once()
+        reconciled_cids = {r["conversation_id"] for r in res.get("reconciled_tasks", [])}
+        self.assertIn("c_holder_sidebar", reconciled_cids)
+
+    def test_legacy_shared_ledger_entry_backfills_concrete_worktree_from_queue_notes(self) -> None:
+        parser = q.build_parser()
+        q.cmd_config(parser.parse_args(["config", "--add-shared-monorepo-dir", str(self.monorepo)]))
+        wt_a = f"{q.norm_dir(str(self.monorepo))}/.codex-worktrees/wt-legacy-a"
+        wt_b = f"{q.norm_dir(str(self.monorepo))}/.codex-worktrees/wt-legacy-b"
+        orig_job = self._add("[进行中][TryJoy]旧任务A", str(self.monorepo), f"Work in {wt_a}")
+        q.job_file(self.root, "pending", orig_job["id"]).rename(q.job_file(self.root, "done", orig_job["id"]))
+        q.tracker.register_task_entry(
+            conversation_id="c_legacy_a",
+            title="[进行中][TryJoy]旧任务A",
+            worktree=str(self.monorepo),
+            branch="",
+            owner="test",
+            notes=f"queue:{orig_job['id']}",
+        )
+        same_wt_job = self._add("[进行中][TryJoy]冲突任务A2", str(self.monorepo), f"Also in {wt_a}")
+        diff_wt_job = self._add("[进行中][TryJoy]并发任务B", str(self.monorepo), f"Work in {wt_b}")
+        _, open_dirs = q.open_task_worktrees()
+        ready, skipped = q.eligible_jobs(self.root, q.Options(), open_dirs)
+        self.assertEqual([j["id"] for j in ready], [diff_wt_job["id"]])
+        self.assertIn(same_wt_job["id"], skipped)
+        self.assertTrue(skipped[same_wt_job["id"]].startswith("worktree_busy(c_legacy_a:"))
+
+    def test_cmd_review_dir_override_recomputes_exec_lock_key(self) -> None:
+        old_wt = self.monorepo / ".codex-worktrees" / "wt-old"
+        new_repo = Path(self.tmp.name) / "new_override_repo"
+        self._init_git_repo(old_wt)
+        self._init_git_repo(new_repo)
+
+        parser = q.build_parser()
+        rc_add, add_out = q.cmd_add(
+            parser.parse_args(
+                [
+                    "add",
+                    "--title",
+                    "[进行中][TryJoy]目录切换测试",
+                    "--dir",
+                    str(old_wt),
+                    "--prompt",
+                    "implement in old_wt",
+                    "--review-model",
+                    "carbon",
+                ]
+            )
+        )
+        self.assertEqual(rc_add, 0, add_out)
+        chain_id = add_out["review_chain_id"]
+        rc_sub, sub_out = q.cmd_review(
+            parser.parse_args(
+                [
+                    "review",
+                    "--chain-id",
+                    chain_id,
+                    "--phase",
+                    "submit",
+                    "--dir",
+                    str(new_repo),
+                    "--current-conv-id",
+                    "c_exec_old",
+                    "--summary",
+                    "switched to new_repo",
+                    "--delay-sec",
+                    "0",
+                ]
+            )
+        )
+        self.assertEqual(rc_sub, 0, sub_out)
+        chain = q.read_json(q.review_chain_file_path(chain_id))
+        self.assertEqual(chain["dir"], q.norm_dir(str(new_repo)))
+        self.assertEqual(chain.get("exec_lock_key"), "")
 
 
 if __name__ == "__main__":

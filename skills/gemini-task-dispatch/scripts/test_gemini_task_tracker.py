@@ -609,6 +609,64 @@ class LockKeyAndStaleReconcileTests(unittest.TestCase):
             self.assertEqual(ledger["tasks"][0]["lock_key"], entry["lock_key"])
             self.assertTrue(ledger["tasks"][0]["allow_concurrent_dir"])
 
+    def test_probe_local_db_reads_ztitle_for_db_title_terminal_reconcile(self) -> None:
+        import argparse
+        import sqlite3
+        import time
+        from unittest import mock
+        import gemini_task_tracker as tracker
+
+        cache_base = Path(self.tmp.name) / "cache"
+        u0 = cache_base / "user0"
+        u0.mkdir(parents=True, exist_ok=True)
+        logs_dir = Path(self.tmp.name) / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(u0 / "ChatInfo2.store")
+        conn.execute(
+            "CREATE TABLE ZCHATINFOSTOREDMODEL "
+            "(ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZLASTUPDATEDTIME REAL, ZTITLE TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE ZCHATMESSAGESTOREDMODEL "
+            "(ZCHATUUID TEXT, ZMESSAGEINDEX INTEGER, ZISUSERTURN INTEGER, ZCREATEDTIME REAL, ZBYTESIZE INTEGER, ZHASTASKARTIFACTS INTEGER)"
+        )
+        now_cd = time.time() - 978307200.0
+        conn.execute(
+            "INSERT INTO ZCHATINFOSTOREDMODEL VALUES (?, ?, ?, ?)",
+            ("c_db_title_1", "r_db_title_1", now_cd, "[已完成][Demo]数据库终态标题"),
+        )
+        conn.execute(
+            "INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES (?, ?, ?, ?, ?, ?)",
+            ("c_db_title_1", 2, 0, now_cd, 512, 0),
+        )
+        conn.commit()
+        conn.close()
+
+        env = dict(self.env)
+        env["GEMINI_CACHE_BASE"] = str(cache_base)
+        env["GEMINI_DIAG_LOGS_DIR"] = str(logs_dir)
+        with mock.patch.dict(os.environ, env):
+            tracker.register_task_entry(
+                conversation_id="c_db_title_1",
+                title="[进行中][Demo]数据库终态标题",
+                worktree="/tmp/demo",
+                owner="test",
+            )
+            rc, res = tracker.cmd_patrol(
+                argparse.Namespace(
+                    fixture=None,
+                    no_ui=True,
+                    auto_reconcile=True,
+                    stale_sec=14400.0,
+                )
+            )
+        self.assertEqual(rc, 0, res)
+        reconciled = res.get("reconciled_tasks") or []
+        self.assertEqual(len(reconciled), 1)
+        self.assertEqual(reconciled[0]["conversation_id"], "c_db_title_1")
+        self.assertEqual(reconciled[0]["status"], "已完成")
+        self.assertIn("db_title_terminal", reconciled[0].get("reason", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

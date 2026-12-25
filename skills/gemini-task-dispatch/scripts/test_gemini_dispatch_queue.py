@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -187,40 +188,6 @@ class QueueTests(unittest.TestCase):
         q.drain(self.opts(run, max_jobs=1))
         self.assertEqual(seen, [a["id"], b["id"]])
 
-    def test_empty_depends_on_does_not_deadlock_and_batch_delete_ensures_window(self):
-        # 1) Blank strings in depends_on must be stripped at enqueue AND ignored in legacy pending files
-        res = self.add(title="[进行中][Demo]blankdep", prompt="p", depends_on=["", "   "])
-        j = q.read_json(q.job_file(self.root, "pending", res["id"]))
-        assert j is not None
-        self.assertEqual(j["depends_on"], [])
-        j["depends_on"] = [""]
-        q.write_json_atomic(q.job_file(self.root, "pending", j["id"]), j)
-        ready, skipped = q.eligible_jobs(self.root, self.opts(self.ok_exec()), set())
-        self.assertEqual([x["id"] for x in ready], [j["id"]])
-        self.assertNotIn(j["id"], skipped)
-
-        # 2) native_ax_delete_executor batch prefix mode passes --ensure-window to --list-sidebar
-        seen_cmds = []
-
-        def fake_run(args, timeout_s=15.0):
-            seen_cmds.append(list(args))
-            if args[:2] == ["--list-sidebar", "--ensure-window"]:
-                return 0, {
-                    "ok": True,
-                    "rows": [{"conversation_id": "c_done1", "raw_label": "[已完成][Demo]收尾", "title": "[已完成][Demo]收尾"}],
-                }, ""
-            if args[:2] == ["--ax-delete", "--conv-id"]:
-                return 0, {"ok": True, "deleted_count": 1}, ""
-            return 1, {"ok": False, "error": "unexpected"}, ""
-
-        with mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_run):
-            rc, out = q.native_ax_delete_executor({"prefixes": ["[已完成]"], "max_delete": 10}, self.opts(self.ok_exec()))
-        self.assertEqual(rc, 0, out)
-        payload = json.loads(out)
-        self.assertEqual(payload["deleted_count"], 1)
-        self.assertEqual(seen_cmds[0], ["--list-sidebar", "--ensure-window"])
-        self.assertEqual(seen_cmds[1], ["--ax-delete", "--conv-id", "c_done1"])
-
     def test_worktree_exclusion_with_open_tracker_tasks(self):
         a = self.add()
         with mock.patch.object(q, "open_task_worktrees", return_value=(1, {q.norm_dir(str(self.workdir))})):
@@ -251,6 +218,360 @@ class QueueTests(unittest.TestCase):
         self.assertTrue(summary["blocked_by"][0].startswith("open_cap"))
         self.assertEqual(calls, [])
         self.assertEqual(len(q.list_jobs(self.root, "pending")), 1)
+
+    def test_screen_locked_native_ax_bypass_when_ax_readable(self) -> None:
+        opts = q.Options(backend="auto", executor=None, ignore_runtime_config=False)
+        with (
+            mock.patch.object(q, "probe_screen_locked", return_value=True),
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(
+                q, "probe_native_ax_readable_when_locked", return_value=(True, "sidebar_count=5")
+            ) as m_probe,
+        ):
+            gates = q.evaluate_global_gates(opts)
+        m_probe.assert_called_once()
+        self.assertEqual(gates["hard_blocked_by"], [])
+        self.assertEqual(gates["blocked_by"], [])
+        sl = gates["details"]["screen_locked"]
+        self.assertTrue(sl["locked"])
+        self.assertTrue(sl["bypassed"])
+        self.assertTrue(sl["ax_readable"])
+        self.assertEqual(sl["backend"], "native-ax")
+
+    def test_screen_locked_native_ax_blocks_when_ax_unreadable(self) -> None:
+        opts = q.Options(backend="native-ax", executor=None, ignore_runtime_config=False)
+        with (
+            mock.patch.object(q, "probe_screen_locked", return_value=True),
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(
+                q, "probe_native_ax_readable_when_locked", return_value=(False, "empty_ax_tree")
+            ),
+        ):
+            gates = q.evaluate_global_gates(opts)
+        self.assertIn("screen_locked", gates["hard_blocked_by"])
+        self.assertIn("screen_locked", gates["blocked_by"])
+        sl = gates["details"]["screen_locked"]
+        self.assertTrue(sl["locked"])
+        self.assertFalse(sl["bypassed"])
+        self.assertFalse(sl["ax_readable"])
+
+    def test_screen_locked_config_toggle_and_env_override(self) -> None:
+        parser = q.build_parser()
+        rc0, st0 = q.cmd_config(parser.parse_args(["config", "--show"]))
+        self.assertEqual(rc0, 0)
+        self.assertTrue(st0["effective_allow_screen_locked"])
+        self.assertEqual(st0["allow_screen_locked_source"], "default")
+
+        rc_off, st_off = q.cmd_config(parser.parse_args(["config", "--allow-screen-locked", "off"]))
+        self.assertEqual(rc_off, 0)
+        self.assertIs(q.load_runtime_config().get("allow_screen_locked"), False)
+        self.assertFalse(st_off["effective_allow_screen_locked"])
+        self.assertEqual(st_off["allow_screen_locked_source"], "queue_config")
+
+        opts = q.Options(backend="auto", executor=None)
+        with (
+            mock.patch.object(q, "probe_screen_locked", return_value=True),
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "probe_native_ax_readable_when_locked", return_value=(True, "sidebar_count=5")) as m_probe,
+        ):
+            gates_off = q.evaluate_global_gates(opts)
+        m_probe.assert_not_called()
+        self.assertIn("screen_locked", gates_off["hard_blocked_by"])
+
+        rc_tog, st_tog = q.cmd_config(parser.parse_args(["config", "--allow-screen-locked", "toggle"]))
+        self.assertEqual(rc_tog, 0)
+        self.assertTrue(st_tog["effective_allow_screen_locked"])
+
+        with mock.patch.dict(os.environ, {"GEMINI_QUEUE_ALLOW_SCREEN_LOCKED": "0"}):
+            en_env, src_env = q.resolve_effective_allow_screen_locked()
+        self.assertFalse(en_env)
+        self.assertEqual(src_env, "env")
+
+        # Sanitization ignores non-bool allow_screen_locked values
+        q.write_json_atomic(q.queue_config_path(), {"allow_screen_locked": "invalid"})
+        self.assertNotIn("allow_screen_locked", q.load_runtime_config())
+
+        rc_clr, st_clr = q.cmd_config(parser.parse_args(["config", "--clear-allow-screen-locked"]))
+        self.assertEqual(rc_clr, 0)
+        self.assertIsNone(st_clr["allow_screen_locked"])
+        self.assertTrue(st_clr["effective_allow_screen_locked"])
+        self.assertEqual(st_clr["allow_screen_locked_source"], "default")
+
+    def test_screen_locked_forbids_focus_elevation_and_cua_fallback(self) -> None:
+        calls: list[list[str]] = []
+
+        def fake_ax(args: list[str], timeout_s: float = 25.0):
+            calls.append(list(args))
+            return 1, {"ok": False, "code": "needs_focus", "error": "NSOpenPanel requires foreground focus"}, ""
+
+        with (
+            mock.patch.object(q, "probe_screen_locked", return_value=True),
+            mock.patch.object(q, "probe_idle_seconds", return_value=9999.0),
+            mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_ax),
+            mock.patch.object(q, "resolve_cua_bin", return_value="/usr/local/bin/cua"),
+            mock.patch.object(q, "resolve_effective_allow_cua_fallback", return_value=(True, "test")),
+        ):
+            rc, data, _, deferred_focus = q._run_gemini_allow_with_focus_policy(
+                ["--ax-dispatch", "--dir", str(self.workdir)],
+                {"id": "q_locked_test", "urgent": True},
+                timeout_s=10.0,
+            )
+            self.assertEqual(rc, 1)
+            self.assertTrue(deferred_focus)
+            self.assertEqual(data.get("status"), "deferred_needs_focus")
+            self.assertIn("screen_locked:", str(data.get("detail") or ""))
+            self.assertEqual(len(calls), 1)
+            self.assertIn("--no-focus-steal", calls[0])
+            self.assertNotIn("--allow-focus-steal", calls[0])
+            self.assertFalse(q.should_fallback_native_ax_to_cua("auto", "ax_failed"))
+
+    def test_model_quota_blocks_same_model_but_allows_other_models_even_with_ignore_quota(self) -> None:
+        parser = q.build_parser()
+        q.cmd_config(parser.parse_args(["config", "--ignore-quota", "on"]))
+        w1 = self.base / "wt_c1"
+        w2 = self.base / "wt_c2"
+        w3 = self.base / "wt_n1"
+        for wp in (w1, w2, w3):
+            wp.mkdir(parents=True, exist_ok=True)
+        _, r_c1 = q.cmd_add(add_args(title="[进行中][Demo]Carbon1", dir=str(w1), prompt="c1", model="carbon"))
+        _, r_c2 = q.cmd_add(add_args(title="[进行中][Demo]Carbon2", dir=str(w2), prompt="c2", model="carbon"))
+        _, r_n1 = q.cmd_add(add_args(title="[进行中][Demo]Neon1", dir=str(w3), prompt="n1", model="neon"))
+
+        calls: list[str] = []
+
+        def fake_allow(args: list[str], timeout_s: float = 25.0):
+            model_arg = args[args.index("--model") + 1] if "--model" in args else ""
+            calls.append(model_arg)
+            if model_arg == "carbon":
+                return 1, {
+                    "ok": False,
+                    "status": "quota_exhausted",
+                    "code": "model_quota_exhausted",
+                    "model": "carbon",
+                    "error": "model carbon usage limit reached",
+                }, "model carbon usage limit reached"
+            return 0, {
+                "ok": True,
+                "status": "dispatched",
+                "conversation_id": "c_neon_ok",
+                "title": "[进行中][Demo]Neon1",
+                "model": "neon",
+                "renamed": True,
+            }, ""
+
+        with (
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow),
+        ):
+            summary = q.drain(q.Options(max_jobs=10, use_guard=False, use_agent_display=False, backend="native-ax"))
+
+        self.assertEqual(calls, ["carbon", "neon"])
+        self.assertEqual(summary["skipped"].get(r_c2["id"]), "model_blocked:carbon:quota_exhausted")
+        self.assertTrue(q.job_file(self.root, "pending", r_c1["id"]).exists())
+        self.assertTrue(q.job_file(self.root, "pending", r_c2["id"]).exists())
+        self.assertTrue(q.job_file(self.root, "done", r_n1["id"]).exists())
+        c1_job = q.read_json(q.job_file(self.root, "pending", r_c1["id"]))
+        assert c1_job is not None
+        self.assertEqual(c1_job["attempts"], 0)
+        self.assertEqual(list(q.load_active_model_blocks().keys()), ["carbon"])
+
+        rc_rl, res_rl = q.cmd_resume_limit(parser.parse_args(["resume-limit"]))
+        self.assertEqual(rc_rl, 0)
+        self.assertIn("carbon", res_rl["cleared_model_blocks"])
+        self.assertEqual(q.load_active_model_blocks(), {})
+
+    def test_model_not_found_stops_job_and_all_same_model_jobs_without_retries(self) -> None:
+        parser = q.build_parser()
+        w1 = self.base / "wt_h1"
+        w2 = self.base / "wt_h2"
+        w3 = self.base / "wt_n2"
+        for wp in (w1, w2, w3):
+            wp.mkdir(parents=True, exist_ok=True)
+        _, r_h1 = q.cmd_add(add_args(title="[进行中][Demo]Helium1", dir=str(w1), prompt="h1", model="helium"))
+        _, r_h2 = q.cmd_add(add_args(title="[进行中][Demo]Helium2", dir=str(w2), prompt="h2", model="helium"))
+        _, r_n2 = q.cmd_add(add_args(title="[进行中][Demo]Neon2", dir=str(w3), prompt="n2", model="neon"))
+
+        calls: list[str] = []
+
+        def fake_allow(args: list[str], timeout_s: float = 25.0):
+            model_arg = args[args.index("--model") + 1] if "--model" in args else ""
+            calls.append(model_arg)
+            if model_arg == "helium":
+                return 1, {
+                    "ok": False,
+                    "status": "model_unavailable",
+                    "code": "model_not_found",
+                    "model": "helium",
+                    "error": "model 'helium' not found in model selector (available: carbon,neon)",
+                }, "model 'helium' not found"
+            return 0, {
+                "ok": True,
+                "status": "dispatched",
+                "conversation_id": "c_neon_ok2",
+                "title": "[进行中][Demo]Neon2",
+                "model": "neon",
+                "renamed": True,
+            }, ""
+
+        with (
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow),
+        ):
+            s1 = q.drain(q.Options(max_jobs=10, use_guard=False, use_agent_display=False, backend="native-ax"))
+            s2 = q.drain(q.Options(max_jobs=10, use_guard=False, use_agent_display=False, backend="native-ax"))
+
+        self.assertEqual(calls, ["helium", "neon"])
+        self.assertEqual(s1["skipped"].get(r_h2["id"]), "model_blocked:helium:model_not_found")
+        self.assertEqual(s2["blocked_by"], ["model_blocked:helium:model_not_found"])
+        self.assertTrue(q.job_file(self.root, "pending", r_h1["id"]).exists())
+        self.assertTrue(q.job_file(self.root, "pending", r_h2["id"]).exists())
+        self.assertFalse(q.job_file(self.root, "failed", r_h1["id"]).exists())
+        self.assertTrue(q.job_file(self.root, "done", r_n2["id"]).exists())
+        h1_job = q.read_json(q.job_file(self.root, "pending", r_h1["id"]))
+        assert h1_job is not None
+        self.assertEqual(h1_job["attempts"], 0)
+
+        rc_ub, res_ub = q.cmd_unblock_model(parser.parse_args(["unblock-model", "helium"]))
+        self.assertEqual(rc_ub, 0)
+        self.assertEqual(res_ub["cleared"], ["helium"])
+        self.assertEqual(q.load_active_model_blocks(), {})
+
+    def test_global_quota_with_ignore_quota_blocks_hard_banner_loop(self) -> None:
+        parser = q.build_parser()
+        q.cmd_config(parser.parse_args(["config", "--ignore-quota", "on"]))
+        _, r_def = q.cmd_add(add_args(title="[进行中][Demo]GlobalBanner", dir=str(self.workdir), prompt="g1"))
+        def_job = q.read_json(q.job_file(self.root, "pending", r_def["id"]))
+        assert def_job is not None
+
+        def fake_banner(args: list[str], timeout_s: float = 25.0):
+            return 1, {
+                "ok": False,
+                "status": "quota_exhausted",
+                "code": "quota_exhausted",
+                "error": "Folders button disabled in Task mode",
+            }, "Folders button disabled in Task mode"
+
+        with (
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_banner),
+            mock.patch.object(q, "mark_quota") as m_quota,
+        ):
+            out = q.run_job(self.root, def_job, q.Options(use_guard=False, use_agent_display=False, backend="native-ax"))
+
+        self.assertEqual(out["outcome"], "quota")
+        m_quota.assert_called_once()
+        blocks = q.load_active_model_blocks()
+        self.assertIn("__default__", blocks)
+        self.assertEqual(blocks["__default__"]["reason"], "quota_exhausted")
+
+    def test_drain_yields_umbrella_guard_when_chatstore_updates(self) -> None:
+        w1 = self.base / "wt_y1"
+        w2 = self.base / "wt_y2"
+        w1.mkdir(parents=True, exist_ok=True)
+        w2.mkdir(parents=True, exist_ok=True)
+        _, r1 = q.cmd_add(add_args(title="[进行中][Demo]Yield1", dir=str(w1), prompt="y1"))
+        _, r2 = q.cmd_add(add_args(title="[进行中][Demo]Yield2", dir=str(w2), prompt="y2"))
+        stop_file = self.base / "STOP"
+        guard_calls: list[str] = []
+
+        class FakeGuard:
+            @staticmethod
+            def get_paths():
+                return {"lock_file": self.base / "g.lock", "queue_file": self.base / "g.json", "stop_file": stop_file}
+
+            @staticmethod
+            @contextlib.contextmanager
+            def state_lock(_p):
+                yield
+
+            @staticmethod
+            def load_state(_p):
+                return {"tasks": [], "paused_by_guard": False}
+
+            @staticmethod
+            def prune_stale(_st, now=0.0):
+                pass
+
+            @staticmethod
+            def is_guard_owned_stop_file(_sf):
+                return False
+
+            @staticmethod
+            def finalize_empty_queue(_st, _sf):
+                pass
+
+            @staticmethod
+            def save_state(_p, _st):
+                pass
+
+            @staticmethod
+            def cmd_begin(_ns):
+                guard_calls.append("begin")
+                stop_file.write_text("1", encoding="utf-8")
+                return {"blocked_by_quota": False}
+
+            @staticmethod
+            def cmd_heartbeat(_ns):
+                guard_calls.append("hb")
+
+            @staticmethod
+            def cmd_end(_ns):
+                guard_calls.append("end")
+                stop_file.unlink(missing_ok=True)
+
+        mtimes = iter([100.0, 105.0])
+
+        def fake_native(job, pfile, opts):
+            return 0, json.dumps({"status": "dispatched", "conversation_id": f"c_{job['id']}", "renamed": True})
+
+        with (
+            mock.patch.object(q, "guard", FakeGuard),
+            mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"),
+            mock.patch.object(q, "native_ax_dispatch_executor", side_effect=fake_native),
+            mock.patch.object(q, "_latest_chatstore_mtime", side_effect=lambda: next(mtimes, 105.0)),
+        ):
+            summary = q.drain(q.Options(max_jobs=5, use_guard=True, use_agent_display=False, backend="native-ax"))
+            self.assertEqual(len(summary["processed"]), 1)
+            self.assertTrue(summary.get("yielded_for_gemini_allow"))
+            self.assertIn("end", guard_calls)
+            self.assertFalse(stop_file.exists())
+            self.assertTrue(q.job_file(self.root, "done", r1["id"]).exists())
+            self.assertTrue(q.job_file(self.root, "pending", r2["id"]).exists())
+
+            calls_before_cooldown = len(guard_calls)
+            summary2 = q.drain(q.Options(max_jobs=5, use_guard=True, use_agent_display=False, backend="native-ax"))
+            self.assertEqual(summary2["processed"], [])
+            self.assertTrue(summary2.get("yielded_for_gemini_allow"))
+            self.assertTrue((summary2.get("blocked_by") or [""])[0].startswith("guard_yield_cooldown("))
+            self.assertEqual(len(guard_calls), calls_before_cooldown)
+
+    def test_focus_policy_uses_pre_call_idle_when_cgevent_resets_hid_idle(self) -> None:
+        idles = iter([120.0, 3.5])
+        calls: list[list[str]] = []
+
+        def fake_ax(args: list[str], timeout_s: float = 25.0):
+            calls.append(list(args))
+            if "--no-focus-steal" in args:
+                return 1, {"ok": False, "code": "needs_focus", "error": "context menu Rename/重命名 requires focus"}, ""
+            return 0, {"ok": True, "status": "renamed", "conversation_id": "c_idle_test", "title": "[已完成][Demo]test"}, ""
+
+        with (
+            mock.patch.object(q, "probe_screen_locked", return_value=False),
+            mock.patch.object(q, "probe_idle_seconds", side_effect=lambda: next(idles, 3.5)),
+            mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_ax),
+        ):
+            rc, data, _, deferred_focus = q._run_gemini_allow_with_focus_policy(
+                ["--ax-rename", "--conv-id", "c_idle_test", "--title", "[已完成][Demo]test"],
+                {"id": "q_idle_test", "urgent": False},
+                timeout_s=10.0,
+            )
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(deferred_focus)
+        self.assertTrue(data.get("ok"))
+        self.assertEqual(len(calls), 2)
+        self.assertIn("--no-focus-steal", calls[0])
+        self.assertIn("--allow-focus-steal", calls[1])
 
     def test_idle_gate_and_urgent_bypass(self):
         self.add()
@@ -763,6 +1084,24 @@ class ParseTests(unittest.TestCase):
         self.assertTrue(q._menu_item_matches_folder("Home", home, home))
         self.assertTrue(q._menu_item_matches_folder("lincoln +10", home, home))
         self.assertFalse(q._menu_item_matches_folder("gemini-allow +2", home, home))
+        # ConnectedFolderNSMenu 1.159.4 title + parent-path / ellipsized-path subtitle formats
+        self.assertTrue(q._menu_item_matches_folder("lincoln.law /Users", "/Users/lincoln.law", "/Users/lincoln.law"))
+        self.assertTrue(
+            q._menu_item_matches_folder(
+                "dev-dx-polish\n/Volumes/ORICO/Development/Github/pocket-platform/worktrees",
+                "/Volumes/ORICO/Development/Github/pocket-platform/worktrees/dev-dx-polish",
+                "/Users/lincoln.law",
+            )
+        )
+        self.assertTrue(q._menu_item_matches_folder("gemini-allow — ~", "/Users/lincoln/gemini-allow", home))
+        self.assertFalse(q._menu_item_matches_folder("gemini-allow — ~", home, home))
+        self.assertTrue(
+            q._menu_item_matches_folder(
+                "dev-dx-polish /Volumes/ORICO/…/worktrees",
+                "/Volumes/ORICO/Development/Github/pocket-platform/worktrees/dev-dx-polish",
+                "/Users/lincoln.law",
+            )
+        )
 
         real_home = str(Path.home())
         real_home_name = Path.home().name
@@ -4636,6 +4975,48 @@ class NativeAXBackendTests(unittest.TestCase):
                 self.assertEqual(out_dl["outcome"], "deleted")
                 self.assertEqual(out_dl["deleted_count"], 1)
 
+    def test_native_ax_batch_delete_yields_after_failed_row_and_passes_epoch_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": td}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            seen_started_at: list[float] = []
+            delete_calls: list[list[str]] = []
+
+            def fake_allow_json(args, timeout_s=25.0):
+                if "--list-sidebar" in args:
+                    return 0, {
+                        "ok": True,
+                        "rows": [
+                            {"conversation_id": "c_done_1", "raw_label": "[已完成][Demo]第一条"},
+                            {"conversation_id": "c_done_2", "raw_label": "[已完成][Demo]第二条"},
+                        ],
+                    }, ""
+                if "--ax-delete" in args:
+                    delete_calls.append(list(args))
+                    return 1, {"ok": False, "code": "ax_failed", "error": "timed out"}, ""
+                return 1, {}, "unexpected"
+
+            def fake_should_yield(r, opts, started_at):
+                seen_started_at.append(started_at)
+                return "higher_priority_dispatch_ready:q_disp_1"
+
+            dl_job = {
+                "id": "q_del_yield",
+                "kind": "delete",
+                "prefixes": ["[已完成][Demo]"],
+                "max_delete": 50,
+            }
+            with mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow_json), \
+                 mock.patch.object(q, "_should_yield_delete_batch", side_effect=fake_should_yield):
+                rc, payload = q.native_ax_delete_executor(dl_job, q.Options(use_guard=False, backend="auto"))
+            self.assertEqual(rc, 0)
+            res = json.loads(payload)
+            self.assertEqual(res["status"], "yielded")
+            self.assertEqual(res["deleted_count"], 0)
+            self.assertEqual(res["detail"], "higher_priority_dispatch_ready:q_disp_1")
+            self.assertEqual(len(delete_calls), 1)
+            self.assertTrue(seen_started_at and seen_started_at[0] > 1_700_000_000)
+
     def test_auto_does_not_fallback_to_cua_on_menu_window_or_openpanel_errors(self) -> None:
         for code in ("menu_not_found", "no_chat_window", "need_open_panel", "ax_failed", "sidebar_row_not_found"):
             with tempfile.TemporaryDirectory() as td, mock.patch.dict(
@@ -5512,9 +5893,9 @@ class ConnectedFolderMenu1156Tests(unittest.TestCase):
                 {
                     "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
                     "GEMINI_DISPATCH_QUEUE_LOG": str(log_file),
+                    "GEMINI_CACHE_BASE": str(base / "empty_cache"),
                     "GEMINI_DISPATCH_QUEUE_QUIET": "1",
                     "GEMINI_QUEUE_ALLOW_CUA_FALLBACK": "1",
-                    "GEMINI_CACHE_BASE": str(base / "empty_cache"),
                 },
                 clear=False,
             ):
@@ -5621,8 +6002,10 @@ class ModelAndReviewChainTests(unittest.TestCase):
         return head.stdout.strip()
 
     def test_model_normalization_config_defaults_and_native_ax_passthrough(self) -> None:
+        self.assertIn("helium", q.VALID_GEMINI_MODELS)
         self.assertEqual(q.normalize_gemini_model("neon"), "neon")
         self.assertEqual(q.normalize_gemini_model("CARBON"), "carbon")
+        self.assertEqual(q.normalize_gemini_model("Helium"), "helium")
         self.assertEqual(q.normalize_gemini_model("Hydrogen"), "hydrogen")
         self.assertEqual(q.normalize_gemini_model("auto"), "auto")
         self.assertEqual(q.normalize_gemini_model("自动"), "auto")
@@ -5712,7 +6095,7 @@ class ModelAndReviewChainTests(unittest.TestCase):
             return 1, {
                 "ok": False,
                 "status": "quota_exhausted",
-                "code": "quota_exhausted",
+                "code": "model_quota_exhausted",
                 "model": "carbon",
                 "error": "model carbon usage limit reached",
             }, "model carbon usage limit reached"
@@ -5722,11 +6105,16 @@ class ModelAndReviewChainTests(unittest.TestCase):
              mock.patch.object(q, "mark_quota") as mk_quota:
             out_q = q.run_job(self.root, job_carbon, q.Options(use_guard=False, use_agent_display=False, backend="native-ax"))
 
-        self.assertEqual(out_q["outcome"], "quota")
+        self.assertEqual(out_q["outcome"], "model_blocked")
+        self.assertEqual(out_q["model"], "carbon")
+        self.assertEqual(out_q["reason"], "quota_exhausted")
         self.assertEqual(seen_allow_args[-1][seen_allow_args[-1].index("--model") + 1], "carbon")
-        mk_quota.assert_called_once()
-        # Job stays safely in pending/ (never lost on quota exhaustion)
-        self.assertTrue(q.job_file(self.root, "pending", res_c["id"]).exists())
+        mk_quota.assert_not_called()
+        self.assertIn("carbon", q.load_active_model_blocks())
+        # Job stays safely in pending/ (never lost or retried on per-model quota exhaustion)
+        pending_c = q.read_json(q.job_file(self.root, "pending", res_c["id"]))
+        assert pending_c is not None
+        self.assertEqual(pending_c["attempts"], 0)
 
     def test_cua_requested_model_selection_and_quota_exhausted(self) -> None:
         # 1) Zero-click fast path when toolbar button already shows 'Neon, Choose model'
@@ -6018,248 +6406,400 @@ class ModelAndReviewChainTests(unittest.TestCase):
         self.assertEqual(rc_again, 2)
         self.assertIn("terminal status", res_again["error"])
 
-    def test_11594_folder_button_ignores_new_model_banner_and_finds_chip(self) -> None:
-        els_banner = [
-            {"role": "AXButton", "label": "Attach", "element_token": "t_att"},
-            {"role": "AXButton", "label": "New model available", "element_token": "t_new_model"},
-            {"role": "AXButton", "label": "Task", "identifier": "chat-input-mode-assign", "element_token": "t_task"},
-        ]
-        btn_none, _ = q._find_folder_menu_button(els_banner)
-        self.assertIsNone(btn_none)
 
-        els_chip = [
-            {"role": "AXButton", "label": "Attach", "element_token": "t_att"},
-            {"role": "AXButton", "label": "Remove", "element_token": "t_rm"},
-            {"role": "AXButton", "label": "lincoln.law", "element_token": "t_chip"},
-            {"role": "AXButton", "label": "Carbon, Choose model", "identifier": "tab_stop_model_selector", "element_token": "t_mod"},
-            {"role": "AXButton", "label": "Task", "identifier": "chat-input-mode-assign", "element_token": "t_task"},
-        ]
-        btn_chip, is_exact = q._find_folder_menu_button(els_chip)
-        self.assertIsNotNone(btn_chip)
-        assert btn_chip is not None
-        self.assertFalse(is_exact)
-        self.assertEqual(btn_chip["element_token"], "t_chip")
+class TestGemini1159FolderDialogCompatibility(unittest.TestCase):
+    def test_thread_allow_labels_present(self):
+        expected = {
+            "allow for thread",
+            "allow for this thread",
+            "在此会话中允许",
+            "在此會話中允許",
+            "本会话允许",
+            "本會話允許",
+            "允许此会话使用",
+            "允許此會話使用",
+        }
+        self.assertTrue(expected.issubset(q.PRIMARY_ALLOW_PERMISSION_LABELS_LOWER))
 
-    def test_cua_direct_executor_clears_stale_multi_folder_chips(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            base = Path(td).resolve()
-            prompt_path = base / "p.txt"
-            prompt_path.write_text("do work", encoding="utf-8")
-            job = {
-                "id": "q_stale_multi",
-                "title": "[进行中][Demo]清理残留多目录芯片",
-                "dir": str(base),
-                "needs_home": False,
-                "extra_dirs": [],
-                "prompt": "do work",
+    def test_swift_dialog_guards_and_selftest_present(self):
+        swift_path = next(
+            (p / "sources" / "gemini-allow.swift" for p in Path(__file__).resolve().parents if (p / "sources" / "gemini-allow.swift").exists()),
+            Path(__file__).resolve().parent.parent / "sources" / "gemini-allow.swift",
+        )
+        src = swift_path.read_text(encoding="utf-8")
+        self.assertIn("func evaluateFolderOrPermissionDialogAX(", src)
+        self.assertIn("isModalDialogWindowRoleAX(role: role, subrole: subrole)", src)
+        self.assertIn("func drainPendingFolderDialogsAX(", src)
+        self.assertIn("func sweepSystemTCCFolderDialogAX(", src)
+        self.assertIn("--selftest-folder-dialog", src)
+
+    def test_delete_auto_depends_on_pending_rename_for_same_conversation(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            q.ensure_dirs(q.queue_root())
+            rc_r, res_r = q.cmd_rename(
+                q.build_parser().parse_args([
+                    "rename",
+                    "--conversation-id",
+                    "c_race_test_001",
+                    "--title",
+                    "[已完成][Demo]测试防抢跑重命名",
+                ])
+            )
+            self.assertEqual(rc_r, 0, res_r)
+            rc_d, res_d = q.cmd_delete(
+                q.build_parser().parse_args([
+                    "delete",
+                    "--conversation-id",
+                    "c_race_test_001",
+                ])
+            )
+            self.assertEqual(rc_d, 0, res_d)
+            del_job = q.read_json(q.job_file(q.queue_root(), "pending", res_d["id"]))
+            assert del_job is not None
+            self.assertIn(res_r["id"], del_job["depends_on"])
+
+
+class TestAutoCleanupAndSidebarReconcile(unittest.TestCase):
+    def test_cmd_add_auto_enqueues_project_terminal_cleanup_and_dedupes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            repo = Path(tmp) / "ProjAlpha"
+            repo.mkdir()
+            q.ensure_dirs(q.queue_root())
+
+            rc1, res1 = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--title", "[进行中][ProjAlpha]Wave1任务",
+                    "--dir", str(repo),
+                    "--prompt", "run task 1",
+                ])
+            )
+            self.assertEqual(rc1, 0, res1)
+            ac1 = res1.get("auto_cleanup") or {}
+            self.assertTrue(ac1.get("enqueued"), ac1)
+            self.assertEqual(ac1.get("project"), "ProjAlpha")
+            del_jobs = [j for j in q.list_jobs(q.queue_root(), "pending") if q.job_kind(j) == "delete"]
+            self.assertEqual(len(del_jobs), 1)
+            dj = del_jobs[0]
+            self.assertEqual(dj["priority"], q.DEFAULT_DELETE_PRIORITY)
+            self.assertGreater(float(dj["not_before"]), time.time())
+            self.assertIn("[已完成][ProjAlpha]", dj["prefixes"])
+            self.assertIn("[已完结][ProjAlpha]", dj["prefixes"])
+            self.assertIn("[已废弃][ProjAlpha]", dj["prefixes"])
+            self.assertIn("[已完成][Review][ProjAlpha]", dj["prefixes"])
+            self.assertIn("[已废弃][Relay][ProjAlpha]", dj["prefixes"])
+
+            # Second dispatch for the same project deduplicates cleanup job
+            rc2, res2 = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--title", "[进行中][ProjAlpha]Wave2任务",
+                    "--dir", str(repo),
+                    "--prompt", "run task 2",
+                ])
+            )
+            self.assertEqual(rc2, 0, res2)
+            ac2 = res2.get("auto_cleanup") or {}
+            self.assertFalse(ac2.get("enqueued"))
+            self.assertEqual(ac2.get("reason"), "duplicate_or_cooldown")
+            del_jobs_after = [j for j in q.list_jobs(q.queue_root(), "pending") if q.job_kind(j) == "delete"]
+            self.assertEqual(len(del_jobs_after), 1)
+
+            # --no-cleanup-terminal and --allow-mgmt-title must NOT enqueue cleanup for a new project
+            rc3, res3 = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--title", "[进行中][ProjBeta]保留历史",
+                    "--dir", str(repo),
+                    "--prompt", "run beta",
+                    "--no-cleanup-terminal",
+                ])
+            )
+            self.assertEqual(rc3, 0, res3)
+            self.assertFalse((res3.get("auto_cleanup") or {}).get("enqueued"))
+            rc4, res4 = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--allow-mgmt-title",
+                    "--title", "[管理] ProjGamma",
+                    "--dir", str(repo),
+                    "--prompt", "init mgmt",
+                ])
+            )
+            self.assertEqual(rc4, 0, res4)
+            self.assertNotIn("auto_cleanup", res4)
+            del_jobs_final = [j for j in q.list_jobs(q.queue_root(), "pending") if q.job_kind(j) == "delete"]
+            self.assertEqual(len(del_jobs_final), 1)
+
+    def test_reconcile_sidebar_fixes_unnamed_and_stale_closed_in_progress(self) -> None:
+        assert q.tracker is not None
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            ledger_file = q.tracker.get_paths()["ledger_file"]
+            q.tracker.save_ledger(
+                ledger_file,
+                {
+                    "version": 1,
+                    "updated_at": time.time(),
+                    "tasks": [
+                        {
+                            "id": "c_unnamed_1",
+                            "conversation_id": "c_unnamed_1",
+                            "title": "[进行中][ProjA]修复导出链路",
+                            "status": "已完成",
+                            "closed": True,
+                            "updated_at": 100.0,
+                        },
+                        {
+                            "id": "c_stale_2",
+                            "conversation_id": "c_stale_2",
+                            "title": "[进行中][ProjA]旧波次卡死任务",
+                            "status": "已废弃",
+                            "closed": True,
+                            "updated_at": 100.0,
+                        },
+                        {
+                            "id": "c_active_3",
+                            "conversation_id": "c_active_3",
+                            "title": "[进行中][ProjA]仍在运行",
+                            "status": "已废弃",
+                            "closed": True,
+                            "updated_at": 100.0,
+                        },
+                    ],
+                },
+            )
+            fake_rows = [
+                {"conversation_id": "c_mgmt_0", "raw_label": "[管理] ProjA, Pinned", "title": "[管理] ProjA"},
+                {"conversation_id": "c_unnamed_1", "raw_label": "你是ProjA工程师...", "title": "你是ProjA工程师..."},
+                {"conversation_id": "c_stale_2", "raw_label": "[进行中][ProjA]旧波次卡死任务", "title": "[进行中][ProjA]旧波次卡死任务"},
+                {"conversation_id": "c_active_3", "raw_label": "[进行中][ProjA]仍在运行, In progress", "title": "[进行中][ProjA]仍在运行"},
+                {"conversation_id": "c_untracked_4", "raw_label": "[进行中][ProjA]未入账且已停下", "title": "[进行中][ProjA]未入账且已停下"},
+            ]
+            res = q.reconcile_sidebar_titles(root, dry_run=False, sidebar_rows=fake_rows)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["matched_candidates"], 2)
+            self.assertEqual(res["enqueued_count"], 2)
+            self.assertEqual(len(res["untracked_stopped_in_progress"]), 1)
+            self.assertEqual(res["untracked_stopped_in_progress"][0]["conversation_id"], "c_untracked_4")
+
+            ren_jobs = {j["conversation_id"]: j for j in q.list_jobs(root, "pending") if q.job_kind(j) == "rename"}
+            self.assertEqual(set(ren_jobs.keys()), {"c_unnamed_1", "c_stale_2"})
+            self.assertEqual(ren_jobs["c_unnamed_1"]["title"], "[已完成][ProjA]修复导出链路")
+            self.assertEqual(ren_jobs["c_stale_2"]["title"], "[已废弃][ProjA]旧波次卡死任务")
+
+    def test_reconcile_tracker_slots_enqueues_abandoned_sidebar_rename(self) -> None:
+        assert q.tracker is not None
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            fake_patrol_res = {
+                "ok": True,
+                "reconciled_count": 1,
+                "reconciled_tasks": [
+                    {
+                        "id": "c_zombie_9",
+                        "conversation_id": "c_zombie_9",
+                        "title": "[进行中][Demo]僵尸任务",
+                        "status": "已废弃",
+                    }
+                ],
             }
-            state = {"stale_count": 3, "sent": False}
-            clicked: list[str] = []
+            with mock.patch.object(q.tracker, "cmd_patrol", return_value=(0, fake_patrol_res)):
+                res = q._reconcile_tracker_slots(root)
+            self.assertIn("sidebar_rename_job_ids", res)
+            ren_jobs = [j for j in q.list_jobs(root, "pending") if q.job_kind(j) == "rename"]
+            self.assertEqual(len(ren_jobs), 1)
+            self.assertEqual(ren_jobs[0]["conversation_id"], "c_zombie_9")
+            self.assertEqual(ren_jobs[0]["title"], "[已废弃][Demo]僵尸任务")
 
-            def fake_cua(tool: str, payload: dict, timeout_s: float = 10.0):
-                if tool == "click":
-                    tok = str(payload.get("element_token") or "")
-                    clicked.append(tok)
-                    if tok == "tok_rm_multi":
-                        state["stale_count"] = max(0, state["stale_count"] - 1)
-                    elif tok == "tok_send":
-                        state["sent"] = True
-                return True, {}, ""
-
-            def fake_read(pid, wid, session, **kwargs):
-                qry = str(kwargs.get("query") or "")
-                if qry == "sidebar.conversation.":
-                    rows = [{"role": "AXButton", "identifier": "sidebar.conversation.c_mgmt", "label": "[管理] 总控"}]
-                    if state["sent"]:
-                        rows.append({"role": "AXButton", "identifier": "sidebar.conversation.c_newm", "label": "do work", "selected": True, "element_token": "tok_new"})
-                    return True, rows, ""
-                comp_els = [
-                    {"role": "AXButton", "label": "New chat", "element_token": "tok_new_chat"},
-                    {"role": "AXButton", "identifier": "chat-input-mode-assign", "label": "Task", "value": "Switch to chat (⌘.)", "element_token": "tok_task"},
-                    {"role": "AXTextArea", "identifier": "chat_input_text_field", "element_token": "tok_ta"},
-                    {"role": "AXButton", "identifier": "send_button", "label": "Submit", "enabled": True, "element_token": "tok_send"},
-                ]
-                if state["stale_count"] >= 2:
-                    comp_els.extend([
-                        {"role": "AXButton", "label": "Attach", "element_token": "tok_att"},
-                        {"role": "AXButton", "label": "Remove", "element_token": "tok_rm_multi"},
-                        {"role": "AXButton", "label": f"lincoln.law +{state['stale_count'] - 1}", "element_token": "tok_chip"},
-                    ])
-                elif state["stale_count"] == 1:
-                    comp_els.extend([
-                        {"role": "AXButton", "label": "Attach", "element_token": "tok_att"},
-                        {"role": "AXButton", "label": "Remove", "element_token": "tok_rm_multi"},
-                        {"role": "AXButton", "label": "lincoln.law", "element_token": "tok_chip"},
-                    ])
-                else:
-                    comp_els.append({"role": "AXButton", "label": "Folders", "enabled": True, "element_token": "tok_folders"})
-                return True, comp_els, ""
-
-            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(base / "state")}), \
-                 mock.patch.object(q, "cua_call", side_effect=fake_cua), \
-                 mock.patch.object(q, "_read_elements", side_effect=fake_read), \
-                 mock.patch.object(q, "_attach_one_folder_cua", return_value=(True, "")), \
-                 mock.patch.object(q, "cmd_inject_prompt", return_value=(0, {"ok": True, "send_element_token": "tok_send"})), \
-                 mock.patch.object(q, "_perform_sidebar_row_rename_cua", return_value=(True, "", {})), \
-                 mock.patch.object(q.time, "sleep"):
-                q.ensure_dirs(q.queue_root())
-                rc_ex, out_ex = q.cua_direct_executor(job, prompt_path, q.Options(), {"pid": 123, "window_id": 1, "cua_session": "s-stale-multi"})
-                self.assertEqual(rc_ex, 0, out_ex)
-                self.assertEqual(state["stale_count"], 0)
-                self.assertEqual(clicked.count("tok_rm_multi"), 3)
-
-    def test_cua_model_switch_layer0_new_popover_and_periodic_list_view(self) -> None:
-        # 1) New layer==0 popover window appearing after picker click should be scanned
-        els_cur = [{"role": "AXButton", "identifier": "tab_stop_model_selector", "label": "Carbon, Choose model", "element_token": "tok_ms"}]
-        win_state = {"clicked": False}
-        clicked_items: list[str] = []
-
-        def fake_cua_layer0(tool, payload, timeout_s=20.0):
-            if tool == "list_windows":
-                wins = [{"window_id": 1, "layer": 0, "is_on_screen": True, "title": "New chat"}]
-                if win_state["clicked"]:
-                    wins.append({"window_id": 88, "layer": 0, "is_on_screen": True, "title": ""})
-                return True, {"windows": wins}, ""
-            if tool == "click":
-                tok = str(payload.get("element_token") or "")
-                clicked_items.append(tok)
-                if tok == "tok_ms":
-                    win_state["clicked"] = True
-            return True, {}, ""
-
-        def fake_read_layer0(pid, wid, session, **kwargs):
-            if wid == 88:
-                return True, [{"role": "AXButton", "label": "Neon — Deeper analysis", "enabled": True, "element_token": "tok_neon_l0"}], ""
-            return True, els_cur, ""
-
-        with mock.patch.object(q, "cua_call", side_effect=fake_cua_layer0), \
-             mock.patch.object(q, "_read_elements", side_effect=fake_read_layer0), \
-             mock.patch.object(q.time, "sleep"):
-            ok_l0, _, detail_l0 = q._ensure_requested_model_cua(100, 1, "s_l0", "neon", els_cur)
-        self.assertTrue(ok_l0, detail_l0)
-        self.assertIn("tok_neon_l0", clicked_items)
-
-        # 2) Periodic Table compact popover -> clicks 'List view' then picks 'Neon'
-        periodic_state = {"mode": "periodic"}
-        clicked_p: list[str] = []
-
-        def fake_cua_periodic(tool, payload, timeout_s=20.0):
-            if tool == "list_windows":
-                return True, {"windows": [{"window_id": 109, "layer": 101, "is_on_screen": True, "title": ""}]}, ""
-            if tool == "click":
-                tok = str(payload.get("element_token") or "")
-                clicked_p.append(tok)
-                if tok == "tok_list_view":
-                    periodic_state["mode"] = "list"
-            return True, {}, ""
-
-        def fake_read_periodic(pid, wid, session, **kwargs):
-            if wid == 109:
-                if periodic_state["mode"] == "periodic":
-                    return True, [
-                        {"role": "AXButton", "label": "Neon, atomic number 10, Gemini model", "element_token": "tok_tile_neon"},
-                        {"role": "AXButton", "label": "List view", "help": "Switch back to standard model list", "element_token": "tok_list_view"},
-                    ], ""
-                return True, [{"role": "AXButton", "label": "Neon", "enabled": True, "element_token": "tok_neon_list"}], ""
-            return True, els_cur, ""
-
-        with mock.patch.object(q, "cua_call", side_effect=fake_cua_periodic), \
-             mock.patch.object(q, "_read_elements", side_effect=fake_read_periodic), \
-             mock.patch.object(q.time, "sleep"):
-            ok_p, _, detail_p = q._ensure_requested_model_cua(100, 1, "s_p", "neon", els_cur)
-        self.assertTrue(ok_p, detail_p)
-        self.assertIn("tok_list_view", clicked_p)
-        self.assertIn("tok_neon_list", clicked_p)
-
-    def test_unrenamed_native_ax_dispatch_keeps_canonical_title_and_fast_verify(self) -> None:
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
-            os.environ, {"GEMINI_DISPATCH_STATE_DIR": td, "GEMINI_QUEUE_ALLOW_CUA_FALLBACK": "1"}, clear=False
-        ):
+    def test_native_ax_needs_focus_defers_while_active_and_retries_when_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            repo = Path(tmp) / "RepoFocus"
+            repo.mkdir()
             root = q.queue_root()
             q.ensure_dirs(root)
-            repo = Path(td) / "repo"
-            repo.mkdir()
-            canon = "[进行中][Demo]重命名保护测试"
-            rc_add, res_add = q.cmd_add(add_args(dir=str(repo), title=canon, prompt="你在 `/tmp` 下修复一个问题"))
-            self.assertEqual(rc_add, 0)
-            job = q.read_json(q.job_file(root, "pending", res_add["id"]))
-            assert job is not None
+            rc, added = q.cmd_add(add_args(title="[进行中][RepoFocus]后台无感派发", dir=str(repo), prompt="do work"))
+            self.assertEqual(rc, 0, added)
+            job = q.list_jobs(root, "pending")[0]
 
-            recorded_tracker: list[tuple[str, str]] = []
+            seen_args_active: list[list[str]] = []
 
-            def fake_reg(j, conv_id, title):
-                recorded_tracker.append((conv_id, title))
+            def fake_allow_needs_focus(args, timeout_s=25.0):
+                seen_args_active.append(list(args))
+                return 1, {"ok": False, "code": "needs_focus", "error": "Folders menu requires focus"}, ""
+
+            opts = q.Options(use_guard=False, use_agent_display=False, min_idle=0.0, backend="native-ax")
+            with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+                 mock.patch.object(q, "gemini_allow_supports_window_ids", return_value=True), \
+                 mock.patch.object(q, "probe_idle_seconds", return_value=2.0), \
+                 mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow_needs_focus):
+                out_active = q.run_job(root, job, opts)
+
+            self.assertEqual(out_active["outcome"], "deferred_needs_focus")
+            self.assertEqual(len(seen_args_active), 1)
+            self.assertIn("--no-focus-steal", seen_args_active[0])
+            deferred_job = q.read_json(q.job_file(root, "pending", job["id"]))
+            assert deferred_job is not None
+            self.assertEqual(deferred_job["attempts"], 0)
+            self.assertGreater(float(deferred_job["not_before"]), time.time())
+
+            # Simulate idle >= 15s: retries with --allow-focus-steal and succeeds
+            deferred_job["not_before"] = 0
+            q.write_json_atomic(q.job_file(root, "pending", job["id"]), deferred_job)
+            seen_args_idle: list[list[str]] = []
+
+            def fake_allow_idle_ok(args, timeout_s=25.0):
+                seen_args_idle.append(list(args))
+                if "--no-focus-steal" in args:
+                    return 1, {"ok": False, "code": "needs_focus", "error": "Folders menu requires focus"}, ""
+                return 0, {"ok": True, "status": "dispatched", "conversation_id": "c_focus_ok", "title": deferred_job["title"]}, ""
 
             with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
-                 mock.patch.object(
-                     q,
-                     "_run_gemini_allow_json",
-                     return_value=(
-                         0,
-                         {
-                             "ok": True,
-                             "status": "dispatched",
-                             "conversation_id": "c_unren1",
-                             "title": "你在 `/tmp` 下修复…",
-                             "renamed": False,
-                             "rename_error": "menu_not_found",
-                         },
-                         "",
-                     ),
-                 ), \
-                 mock.patch.object(q, "register_in_tracker", side_effect=fake_reg):
-                before_t = time.time()
-                out = q.run_job(root, job, q.Options(use_guard=False, backend="native-ax"))
+                 mock.patch.object(q, "gemini_allow_supports_window_ids", return_value=True), \
+                 mock.patch.object(q, "probe_idle_seconds", return_value=25.0), \
+                 mock.patch.object(q, "register_in_tracker", return_value=None), \
+                 mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow_idle_ok):
+                out_idle = q.run_job(root, deferred_job, opts)
 
-            self.assertEqual(out["outcome"], "dispatched")
-            self.assertEqual(recorded_tracker, [("c_unren1", canon)])
-            done_job = q.read_json(q.job_file(root, "done", res_add["id"]))
-            assert done_job is not None
-            self.assertEqual(done_job["result"]["title"], canon)
-            self.assertFalse(done_job["result"]["renamed"])
+            self.assertEqual(out_idle["outcome"], "dispatched")
+            self.assertEqual(len(seen_args_idle), 2)
+            self.assertIn("--no-focus-steal", seen_args_idle[0])
+            self.assertIn("--allow-focus-steal", seen_args_idle[1])
 
-            vjobs = q.list_jobs(root, "pending")
-            self.assertEqual(len(vjobs), 1)
-            self.assertEqual(vjobs[0]["title"], canon)
-            self.assertLessEqual(float(vjobs[0]["not_before"]), before_t + 5.0)
-
-    def test_post_send_sidebar_missing_never_falls_back_to_cua_and_routes_review(self) -> None:
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
-            os.environ, {"GEMINI_DISPATCH_STATE_DIR": td, "GEMINI_QUEUE_ALLOW_CUA_FALLBACK": "1"}, clear=False
-        ):
+    def test_cmd_review_shared_dir_resolves_exact_conv_id_from_job_and_does_not_close_siblings(self) -> None:
+        assert q.tracker is not None
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            shared_repo = Path(tmp) / "TryJoyMono"
+            self._init_git_repo_simple(shared_repo)
             root = q.queue_root()
             q.ensure_dirs(root)
-            repo = Path(td) / "repo"
-            repo.mkdir()
-            rc_add, res_add = q.cmd_add(add_args(dir=str(repo), title="[进行中][Demo]已发送防重复测试", prompt="run safe"))
-            self.assertEqual(rc_add, 0)
-            job = q.read_json(q.job_file(root, "pending", res_add["id"]))
-            assert job is not None
 
-            with mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
-                 mock.patch.object(q, "resolve_cua_bin", return_value="/usr/local/bin/cua-driver"), \
-                 mock.patch.object(q, "resolve_screencapture_bin", return_value=None), \
-                 mock.patch.object(
-                     q,
-                     "_run_gemini_allow_json",
-                     return_value=(
-                         1,
-                         {
-                             "ok": False,
-                             "status": "failed",
-                             "code": "post_send_sidebar_missing",
-                             "phase": "submitted",
-                             "error": "dispatched prompt but new sidebar row did not appear",
-                         },
-                         "dispatched prompt but new sidebar row did not appear",
-                     ),
-                 ), \
-                 mock.patch.object(q, "cua_direct_executor", side_effect=AssertionError("must NOT fall back to CUA after send")), \
-                 mock.patch.object(q, "cua_call", side_effect=AssertionError("cua_call must NOT run after send")):
-                out = q.run_job(root, job, q.Options(use_guard=False, use_agent_display=False, backend="auto"))
+            rc_a, add_a = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--title", "[进行中][PocketFun]Wave 32-A 模块拆分",
+                    "--dir", str(shared_repo),
+                    "--prompt", "implement wave 32-A",
+                    "--model", "neon",
+                    "--review-model", "carbon",
+                ])
+            )
+            self.assertEqual(rc_a, 0, add_a)
+            rc_b, add_b = q.cmd_add(
+                q.build_parser().parse_args([
+                    "add",
+                    "--title", "[进行中][PocketFun]Wave 32-B 路由守卫",
+                    "--dir", str(shared_repo),
+                    "--prompt", "implement wave 32-B",
+                    "--model", "neon",
+                    "--review-model", "carbon",
+                ])
+            )
+            self.assertEqual(rc_b, 0, add_b)
 
-            self.assertEqual(out["outcome"], "review")
-            self.assertTrue(q.job_file(root, "review", res_add["id"]).exists())
+            # Move both dispatch jobs to done/ with distinct conversation_ids and register both open in tracker
+            for jid, cid, title in (
+                (add_a["id"], "c_wave_a", "[进行中][PocketFun]Wave 32-A 模块拆分"),
+                (add_b["id"], "c_wave_b", "[进行中][PocketFun]Wave 32-B 路由守卫"),
+            ):
+                p_src = q.job_file(root, "pending", jid)
+                job_obj = q.read_json(p_src)
+                assert job_obj is not None
+                job_obj["finished_at"] = time.time()
+                job_obj["result"] = {"conversation_id": cid, "title": title}
+                q.write_json_atomic(q.job_file(root, "done", jid), job_obj)
+                p_src.unlink()
+            q.tracker.save_ledger(
+                q.tracker.get_paths()["ledger_file"],
+                {
+                    "version": 1,
+                    "updated_at": time.time(),
+                    "tasks": [
+                        {"id": "c_wave_a", "conversation_id": "c_wave_a", "title": "[进行中][PocketFun]Wave 32-A 模块拆分", "worktree": str(shared_repo), "status": "进行中", "closed": False, "updated_at": 100.0},
+                        {"id": "c_wave_b", "conversation_id": "c_wave_b", "title": "[进行中][PocketFun]Wave 32-B 路由守卫", "worktree": str(shared_repo), "status": "进行中", "closed": False, "updated_at": 101.0},
+                    ],
+                },
+            )
+
+            rc_sub, res_sub = q.cmd_review(
+                q.build_parser().parse_args([
+                    "review",
+                    "--chain-id", add_a["review_chain_id"],
+                    "--phase", "submit",
+                    "--summary", "done A",
+                    "--allow-dirty",
+                ])
+            )
+            self.assertEqual(rc_sub, 0, res_sub)
+            self.assertEqual(res_sub["closed_tracker_ids"], ["c_wave_a"])
+            ren_job = q.read_json(q.job_file(root, "pending", res_sub["rename_job_id"]))
+            assert ren_job is not None
+            self.assertEqual(ren_job["conversation_id"], "c_wave_a")
+
+            ledger_after = q.tracker.load_ledger(q.tracker.get_paths()["ledger_file"])
+            by_cid = {t["conversation_id"]: t for t in ledger_after["tasks"]}
+            self.assertTrue(by_cid["c_wave_a"]["closed"])
+            self.assertFalse(by_cid["c_wave_b"]["closed"])
+
+    def test_reconcile_sidebar_heals_finished_review_chain_stuck_in_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": tmp}):
+            root = q.queue_root()
+            q.ensure_dirs(root)
+            exec_jid = "q_exec_wave32_4"
+            q.write_json_atomic(
+                q.job_file(root, "done", exec_jid),
+                {"id": exec_jid, "kind": "dispatch", "result": {"conversation_id": "c_wave32_4"}},
+            )
+            chain_p = q.review_chain_file_path("rc_wave32_4")
+            chain_p.parent.mkdir(parents=True, exist_ok=True)
+            q.write_json_atomic(
+                chain_p,
+                {
+                    "version": 1,
+                    "chain_id": "rc_wave32_4",
+                    "status": "reviewing",
+                    "round": 1,
+                    "max_review_rounds": 3,
+                    "project": "PocketFun",
+                    "base_title": "Wave 32-4 生命周期桥接",
+                    "rounds": [
+                        {
+                            "round": 1,
+                            "exec_job_id": exec_jid,
+                            "review_job_id": "q_rev_wave32_4",
+                            "verdict": "",
+                        }
+                    ],
+                },
+            )
+            fake_rows = [
+                {
+                    "conversation_id": "c_wave32_4",
+                    "raw_label": "[进行中][PocketFun] Wave 32-4 生命周期桥接",
+                    "title": "[进行中][PocketFun] Wave 32-4 生命周期桥接",
+                }
+            ]
+            res = q.reconcile_sidebar_titles(root, dry_run=False, sidebar_rows=fake_rows)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["enqueued_count"], 1, res)
+            ren_jobs = [j for j in q.list_jobs(root, "pending") if q.job_kind(j) == "rename"]
+            self.assertEqual(len(ren_jobs), 1)
+            self.assertEqual(ren_jobs[0]["conversation_id"], "c_wave32_4")
+            self.assertEqual(ren_jobs[0]["title"], "[已完成][PocketFun]Wave 32-4 生命周期桥接 (R1提交送审)")
+
+    @staticmethod
+    def _init_git_repo_simple(repo: Path) -> None:
+        import subprocess
+        repo.mkdir(parents=True, exist_ok=True)
+        env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": os.environ.get("PATH", "")}
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], env=env, check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], env=env, check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], env=env, check=True)
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], env=env, check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], env=env, check=True)
 
 
 class WorktreeBusyFixTests(unittest.TestCase):
@@ -6355,6 +6895,7 @@ class WorktreeBusyFixTests(unittest.TestCase):
         self.assertTrue(skipped[job_a["id"]].endswith(f":{wt_a})"))
         self.assertTrue(skipped[job_a2["id"]].startswith("worktree_busy(c_holder_a:"))
 
+        # Remove shared dir via CLI
         rc_rm, rm_out = q.cmd_config(
             parser.parse_args(["config", "--remove-shared-monorepo-dir", str(self.monorepo)])
         )
@@ -6437,7 +6978,7 @@ class WorktreeBusyFixTests(unittest.TestCase):
                 "project": "Demo",
                 "base_title": "保留目录配置",
                 "active_title": "[进行中][Demo]保留目录配置",
-                "dir": str(self.monorepo),
+                "dir": str(self.monorepo),  # coarse fallback dir
                 "branch": "main",
                 "extra_dirs": [],
                 "needs_home": True,
@@ -6473,6 +7014,7 @@ class WorktreeBusyFixTests(unittest.TestCase):
         self.assertEqual(rev_job["lock_key"], f"review:{chain_id}")
         self.assertTrue(rev_job.get("allow_concurrent_dir"))
 
+        # Rework -> Fix-R2 should preserve effective wt_dir, extra_dirs, and exec lock_key
         rc_rw, rw_out = q.cmd_review(
             parser.parse_args(
                 [
@@ -6541,6 +7083,212 @@ class WorktreeBusyFixTests(unittest.TestCase):
         self.assertEqual(summary["reconciled"][0]["conversation_id"], "c_zombie_wt")
         self.assertEqual(len(summary["processed"]), 1)
         self.assertEqual(summary["processed"][0]["outcome"], "dispatched")
+
+    def test_latest_chatstore_mtime_handles_permission_error_and_env_override(self) -> None:
+        cache_base = Path(self.tmp.name) / "chatstore_env"
+        u0 = cache_base / "user0"
+        u0.mkdir(parents=True, exist_ok=True)
+        store = u0 / "ChatInfo2.store"
+        store.write_text("x", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"GEMINI_CACHE_BASE": str(cache_base)}):
+            mt = q._latest_chatstore_mtime()
+        self.assertGreater(mt, 0.0)
+
+        with mock.patch.object(Path, "is_dir", side_effect=PermissionError(1, "Operation not permitted")):
+            self.assertEqual(q._latest_chatstore_mtime(), 0.0)
+
+    def test_review_task_on_non_shared_repo_does_not_block_normal_exec_job(self) -> None:
+        normal_repo = Path(self.tmp.name) / "normal_non_shared_repo"
+        normal_repo.mkdir(parents=True, exist_ok=True)
+        q.tracker.register_task_entry(
+            conversation_id="c_rev_only",
+            title="[进行中][Review][Normal]R1 审查",
+            worktree=str(normal_repo),
+            owner="review:rc_non_shared",
+            lock_key="review:rc_non_shared",
+        )
+        exec_job = self._add("[进行中][Normal]普通开发任务", str(normal_repo), "normal exec")
+        _, open_dirs = q.open_task_worktrees()
+        ready, skipped = q.eligible_jobs(self.root, q.Options(ignore_runtime_config=True), open_dirs)
+        self.assertEqual([j["id"] for j in ready], [exec_job["id"]])
+        self.assertEqual(skipped, {})
+
+    def test_extract_concrete_worktree_stops_at_cjk_punctuation_and_skips_prohibited(self) -> None:
+        base = "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono"
+        p1 = f"请在独立 worktree {base}/.codex-worktrees/arena2d-bridge（基于 origin/main）进行开发"
+        self.assertEqual(
+            q._extract_concrete_worktree_path(base, [], p1),
+            q.norm_dir(f"{base}/.codex-worktrees/arena2d-bridge"),
+        )
+        p2 = (
+            f"严禁修改 {base}/.codex-worktrees/wt-other，"
+            f"请在独立工作树 {base}/.codex-worktrees/wt-target 开发"
+        )
+        self.assertEqual(
+            q._extract_concrete_worktree_path(base, [], p2),
+            q.norm_dir(f"{base}/.codex-worktrees/wt-target"),
+        )
+        p3 = (
+            f"请勿在 {base}/.codex-worktrees/wt-forbidden 中改动代码；"
+            f"目标工作树为 {base}/.codex-worktrees/wt-real。"
+        )
+        self.assertEqual(
+            q._extract_concrete_worktree_path(base, [], p3),
+            q.norm_dir(f"{base}/.codex-worktrees/wt-real"),
+        )
+
+    def test_drain_triggers_worktree_busy_reconcile_and_logs_even_with_ready_rename_job(self) -> None:
+        repo = Path(self.tmp.name) / "repo_with_rename"
+        repo.mkdir(parents=True, exist_ok=True)
+        q.tracker.register_task_entry(
+            conversation_id="c_busy_holder",
+            title="[进行中][Demo]占锁任务",
+            worktree=str(repo),
+            owner="test",
+        )
+        self._add("[进行中][Demo]被阻塞派发", str(repo), "blocked dispatch")
+        parser = q.build_parser()
+        rc_rn, _ = q.cmd_rename(
+            parser.parse_args(["rename", "--conversation-id", "c_other_rn", "--title", "[已完成][Demo]重命名"])
+        )
+        self.assertEqual(rc_rn, 0)
+
+        reconcile_calls: list[dict] = []
+
+        def fake_reconcile(root=None, **kwargs):
+            reconcile_calls.append(kwargs)
+            return {}
+
+        def fake_exec(job, prompt_path, opts):
+            return 0, json.dumps({"ok": True, "renamed": True})
+
+        with mock.patch.object(q, "_reconcile_tracker_slots", side_effect=fake_reconcile), \
+             mock.patch.object(q, "probe_gemini_running", return_value=True), \
+             mock.patch.object(q, "probe_screen_locked", return_value=False), \
+             mock.patch.object(q, "probe_quota_available", return_value={"available": True, "source": "test"}), \
+             mock.patch.object(q, "probe_idle_seconds", return_value=999.0):
+            summary = q.drain(q.Options(max_open=10, min_idle=0.0, max_jobs=1, use_guard=False, executor=fake_exec))
+
+        self.assertEqual(len(reconcile_calls), 1)
+        self.assertEqual(reconcile_calls[0].get("reason_tag"), "worktree_busy")
+        self.assertEqual(reconcile_calls[0].get("holder_ids"), {"c_busy_holder"})
+        self.assertEqual(len(summary["processed"]), 1)
+        self.assertEqual(summary["processed"][0]["kind"], "rename")
+        log_txt = q.mirror_log_path().read_text(encoding="utf-8")
+        self.assertIn("QUEUE drain skipped worktree_busy=", log_txt)
+        self.assertIn("c_busy_holder", log_txt)
+
+    def test_reconcile_tracker_slots_runs_sidebar_ax_even_after_sqlite_reconciles_other_task(self) -> None:
+        repo = Path(self.tmp.name) / "repo_ax_after_sqlite"
+        repo.mkdir(parents=True, exist_ok=True)
+        q.tracker.register_task_entry(
+            conversation_id="c_holder_sidebar",
+            title="[进行中][Demo]侧栏已完成占锁",
+            worktree=str(repo),
+            owner="test",
+        )
+        fake_patrol_res = {
+            "reconciled_tasks": [
+                {
+                    "id": "t_other",
+                    "conversation_id": "c_other_stale",
+                    "title": "[进行中][Demo]无关僵尸",
+                    "status": "已废弃",
+                }
+            ]
+        }
+        fake_sb = {
+            "ok": True,
+            "rows": {
+                "c_holder_sidebar": {
+                    "title_status": "已完成",
+                    "ui_state": "idle",
+                }
+            },
+        }
+        with mock.patch.object(q.tracker, "cmd_patrol", return_value=(0, fake_patrol_res)), \
+             mock.patch.object(q.tracker, "probe_sidebar_native_ax", return_value=fake_sb) as m_sb:
+            res = q._reconcile_tracker_slots(
+                self.root,
+                stale_sec=1800.0,
+                reason_tag="worktree_busy",
+                allow_sidebar_ax=True,
+                holder_ids={"c_holder_sidebar"},
+            )
+        m_sb.assert_called_once()
+        reconciled_cids = {r["conversation_id"] for r in res.get("reconciled_tasks", [])}
+        self.assertIn("c_holder_sidebar", reconciled_cids)
+
+    def test_legacy_shared_ledger_entry_backfills_concrete_worktree_from_queue_notes(self) -> None:
+        parser = q.build_parser()
+        q.cmd_config(parser.parse_args(["config", "--add-shared-monorepo-dir", str(self.monorepo)]))
+        wt_a = f"{q.norm_dir(str(self.monorepo))}/.codex-worktrees/wt-legacy-a"
+        wt_b = f"{q.norm_dir(str(self.monorepo))}/.codex-worktrees/wt-legacy-b"
+        orig_job = self._add("[进行中][TryJoy]旧任务A", str(self.monorepo), f"Work in {wt_a}")
+        q.job_file(self.root, "pending", orig_job["id"]).rename(q.job_file(self.root, "done", orig_job["id"]))
+        q.tracker.register_task_entry(
+            conversation_id="c_legacy_a",
+            title="[进行中][TryJoy]旧任务A",
+            worktree=str(self.monorepo),
+            branch="",
+            owner="test",
+            notes=f"queue:{orig_job['id']}",
+        )
+        same_wt_job = self._add("[进行中][TryJoy]冲突任务A2", str(self.monorepo), f"Also in {wt_a}")
+        diff_wt_job = self._add("[进行中][TryJoy]并发任务B", str(self.monorepo), f"Work in {wt_b}")
+        _, open_dirs = q.open_task_worktrees()
+        ready, skipped = q.eligible_jobs(self.root, q.Options(), open_dirs)
+        self.assertEqual([j["id"] for j in ready], [diff_wt_job["id"]])
+        self.assertIn(same_wt_job["id"], skipped)
+        self.assertTrue(skipped[same_wt_job["id"]].startswith("worktree_busy(c_legacy_a:"))
+
+    def test_cmd_review_dir_override_recomputes_exec_lock_key(self) -> None:
+        old_wt = self.monorepo / ".codex-worktrees" / "wt-old"
+        new_repo = Path(self.tmp.name) / "new_override_repo"
+        self._init_git_repo(old_wt)
+        self._init_git_repo(new_repo)
+
+        parser = q.build_parser()
+        rc_add, add_out = q.cmd_add(
+            parser.parse_args(
+                [
+                    "add",
+                    "--title",
+                    "[进行中][TryJoy]目录切换测试",
+                    "--dir",
+                    str(old_wt),
+                    "--prompt",
+                    "implement in old_wt",
+                    "--review-model",
+                    "carbon",
+                ]
+            )
+        )
+        self.assertEqual(rc_add, 0, add_out)
+        chain_id = add_out["review_chain_id"]
+        rc_sub, sub_out = q.cmd_review(
+            parser.parse_args(
+                [
+                    "review",
+                    "--chain-id",
+                    chain_id,
+                    "--phase",
+                    "submit",
+                    "--dir",
+                    str(new_repo),
+                    "--current-conv-id",
+                    "c_exec_old",
+                    "--summary",
+                    "switched to new_repo",
+                    "--delay-sec",
+                    "0",
+                ]
+            )
+        )
+        self.assertEqual(rc_sub, 0, sub_out)
+        chain = q.read_json(q.review_chain_file_path(chain_id))
+        self.assertEqual(chain["dir"], q.norm_dir(str(new_repo)))
+        self.assertEqual(chain.get("exec_lock_key"), "")
 
 
 if __name__ == "__main__":

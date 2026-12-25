@@ -675,23 +675,25 @@ def probe_local_db_and_logs(
             msg_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(ZCHATMESSAGESTOREDMODEL)").fetchall()}
             byte_expr = "ZBYTESIZE" if "ZBYTESIZE" in msg_cols else "0"
             art_expr = "ZHASTASKARTIFACTS" if "ZHASTASKARTIFACTS" in msg_cols else "0"
+            info_cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(ZCHATINFOSTOREDMODEL)").fetchall()}
+            title_expr = "ZTITLE" if "ZTITLE" in info_cols else "NULL"
 
             if wanted:
                 placeholders = ",".join("?" for _ in wanted)
                 wanted_list = sorted(wanted)
                 info_rows = cur.execute(
-                    "SELECT ZCHATUUID, ZROBINCONVERSATIONID, ZLASTUPDATEDTIME "
+                    f"SELECT ZCHATUUID, ZROBINCONVERSATIONID, ZLASTUPDATEDTIME, {title_expr} "
                     "FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID IS NOT NULL "
                     f"AND (ZCHATUUID IN ({placeholders}) OR ZROBINCONVERSATIONID IN ({placeholders}))",
                     wanted_list + wanted_list,
                 ).fetchall()
             else:
                 info_rows = cur.execute(
-                    "SELECT ZCHATUUID, ZROBINCONVERSATIONID, ZLASTUPDATEDTIME "
+                    f"SELECT ZCHATUUID, ZROBINCONVERSATIONID, ZLASTUPDATEDTIME, {title_expr} "
                     "FROM ZCHATINFOSTOREDMODEL WHERE ZCHATUUID IS NOT NULL "
                     "ORDER BY ZLASTUPDATEDTIME DESC LIMIT 200"
                 ).fetchall()
-            for raw_uuid, raw_robin, raw_upd in info_rows:
+            for raw_uuid, raw_robin, raw_upd, raw_title in info_rows:
                 cuuid = str(raw_uuid or "").strip()
                 robin = str(raw_robin or "").strip()
                 if not cuuid:
@@ -708,6 +710,7 @@ def probe_local_db_and_logs(
                 rec: dict[str, Any] = {
                     "chat_uuid": cuuid,
                     "robin_conversation_id": robin or None,
+                    "title": str(raw_title or "").strip() or None,
                     "last_updated_at": _normalize_coredata_ts(raw_upd),
                     "max_message_index": int(msg_row[0]) if (msg_row and msg_row[0] is not None) else None,
                     "latest_is_user_turn": bool(msg_row[1]) if (msg_row and msg_row[1] is not None) else None,

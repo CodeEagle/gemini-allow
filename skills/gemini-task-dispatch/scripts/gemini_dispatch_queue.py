@@ -167,11 +167,27 @@ DEFAULT_MODEL_QUOTA_COOLDOWN_SEC = 240.0 * 60.0
 DEFAULT_MODEL_NOT_FOUND_COOLDOWN_SEC = 360.0 * 60.0
 DEFAULT_WORKTREE_BUSY_RECONCILE_SEC = 1800.0
 CONCRETE_WORKTREE_ABS_RE = re.compile(
-    r"(?<![A-Za-z0-9_~])(/(?:Volumes|Users|opt|tmp|private|var)/[^\s\"'`:;,()<>\[\]{}]*?/(?:\.codex-worktrees|worktrees)/[^/\s\"'`:;,()<>\[\]{}]+)"
+    r"(?<![A-Za-z0-9_~])(/(?:Volumes|Users|opt|tmp|private|var)/[^\s\"'`:;,()<>\[\]{}（）【】，。；：、]*?/(?:\.codex-worktrees|worktrees)/[A-Za-z0-9._-]+)"
 )
 CONCRETE_WORKTREE_REL_RE = re.compile(
-    r"(?<![A-Za-z0-9_~./-])((?:\.codex-worktrees|worktrees)/[^/\s\"'`:;,()<>\[\]{}]+)"
+    r"(?<![A-Za-z0-9_~./-])((?:\.codex-worktrees|worktrees)/[A-Za-z0-9._-]+)"
 )
+_PROHIBIT_CLAUSE_DELIM_RE = re.compile(r"[\n，。；,;!！?？]")
+_PROHIBIT_PREFIX_RE = re.compile(
+    r"(?:严禁|禁止|切勿|不要|不得|绝不|请勿|勿|不可|不能|避免|不允许)[^\n，。；,;]*?(?:修改|改动|触碰|污染|写入|操作|动|覆盖|提交|影响|编辑)\s*$"
+    r"|(?:严禁|禁止|切勿|不要|不得|绝不|请勿)\s*(?:在|对|向|直接)?\s*$"
+    r"|\b(?:do\s+not|don't|never|must\s+not|avoid|forbidden\s+to)\b[^\n,.;]*?\b(?:modify|edit|touch|write|pollute|change|commit|use)\b\s*$",
+    re.IGNORECASE,
+)
+_PROHIBIT_PREFIX_ONLY_RE = re.compile(
+    r"(?:严禁|禁止|切勿|不要|不得|绝不|请勿|不可|不能|避免|不允许)|\b(?:do\s+not|don't|never|must\s+not|avoid)\b",
+    re.IGNORECASE,
+)
+_PROHIBIT_ACTION_RE = re.compile(
+    r"(?:修改|改动|触碰|污染|写入|操作|覆盖|提交|影响|编辑)|\b(?:modify|edit|touch|write|pollute|change|commit)\b",
+    re.IGNORECASE,
+)
+_TRACKER_QUEUE_NOTE_RE = re.compile(r"\bqueue:([^\s,;]+)")
 DEFAULT_MIN_IDLE_SEC = float(os.environ.get("GEMINI_QUEUE_MIN_IDLE_SEC", "3.0"))
 DEFAULT_MAX_JOBS_PER_RUN = 5
 DEFAULT_MAX_ATTEMPTS = 3
@@ -2764,11 +2780,16 @@ def probe_native_ax_readable_when_locked() -> tuple[bool, str]:
 
 def _latest_chatstore_mtime() -> float:
     """Stat-only (<1ms) check for recent ChatInfo2.store / WAL writes from remote/assistant activity."""
-    base = _real_user_home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini"
-    if not base.is_dir():
-        return 0.0
+    env_base = os.environ.get("GEMINI_CACHE_BASE", "").strip()
+    base = (
+        Path(env_base).expanduser()
+        if env_base
+        else _real_user_home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Gemini"
+    )
     latest = 0.0
     with contextlib.suppress(OSError):
+        if not base.is_dir():
+            return 0.0
         for p in base.glob("user*/ChatInfo2.store*"):
             with contextlib.suppress(OSError):
                 mt = p.stat().st_mtime
@@ -2820,6 +2841,26 @@ def _clean_extracted_wt_path(raw: str) -> str:
     return norm_dir(cleaned)
 
 
+def _is_prohibited_prompt_path(text: str, start: int, end: int) -> bool:
+    """Return True when a worktree path in prompt appears inside a negative prohibition clause."""
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end == -1:
+        line_end = len(text)
+    pre_line = text[line_start:start]
+    post_line = text[end:line_end]
+    delim_matches = list(_PROHIBIT_CLAUSE_DELIM_RE.finditer(pre_line))
+    clause_pre = pre_line[delim_matches[-1].end():] if delim_matches else pre_line
+    post_delim = _PROHIBIT_CLAUSE_DELIM_RE.search(post_line)
+    clause_post = post_line[:post_delim.start()] if post_delim else post_line
+    clause_pre_stripped = clause_pre.rstrip(" \t`\"'([（【")
+    if _PROHIBIT_PREFIX_RE.search(clause_pre_stripped):
+        return True
+    if _PROHIBIT_PREFIX_ONLY_RE.search(clause_pre_stripped) and _PROHIBIT_ACTION_RE.search(clause_post):
+        return True
+    return False
+
+
 def _extract_concrete_worktree_path(target_dir: str, extra_dirs: Any, prompt: str) -> str:
     """Extract a concrete .codex-worktrees/<name> or worktrees/<name> path from dir, extra_dirs, or prompt."""
     candidates: list[str] = []
@@ -2839,12 +2880,16 @@ def _extract_concrete_worktree_path(target_dir: str, extra_dirs: Any, prompt: st
         return candidates[0]
     prompt_txt = str(prompt or "")
     if prompt_txt:
-        m_abs = CONCRETE_WORKTREE_ABS_RE.search(prompt_txt)
-        if m_abs:
-            return _clean_extracted_wt_path(m_abs.group(1))
+        for m_abs in CONCRETE_WORKTREE_ABS_RE.finditer(prompt_txt):
+            if _is_prohibited_prompt_path(prompt_txt, m_abs.start(1), m_abs.end(1)):
+                continue
+            cleaned = _clean_extracted_wt_path(m_abs.group(1))
+            if cleaned:
+                return cleaned
         if target_dir:
-            m_rel = CONCRETE_WORKTREE_REL_RE.search(prompt_txt)
-            if m_rel:
+            for m_rel in CONCRETE_WORKTREE_REL_RE.finditer(prompt_txt):
+                if _is_prohibited_prompt_path(prompt_txt, m_rel.start(1), m_rel.end(1)):
+                    continue
                 rel_wt = str(m_rel.group(1)).strip().rstrip(".,;:)]}'\"`")
                 if rel_wt:
                     return norm_dir(str(Path(target_dir) / rel_wt))
@@ -2952,6 +2997,16 @@ def resolve_tracker_entry_lock_key(
         branch = str(entry.get("branch") or "").strip()
         if branch:
             return f"{wt}#branch:{branch}"
+        if not bool(entry.get("allow_concurrent_dir", False)):
+            m_note = _TRACKER_QUEUE_NOTE_RE.search(str(entry.get("notes") or ""))
+            if m_note:
+                orig_job = _find_job_by_id(queue_root(), m_note.group(1).strip())
+                if isinstance(orig_job, dict):
+                    return resolve_job_lock_key(
+                        orig_job,
+                        shared_monorepo_dirs=shared,
+                        ignore_runtime_config=ignore_runtime_config,
+                    )
         return None
     return wt
 
@@ -3024,12 +3079,25 @@ def open_task_worktrees() -> tuple[int, set[str]]:
     return count, dirs
 
 
+def _extract_worktree_busy_holder_ids(wt_busy_skips: dict[str, str]) -> set[str]:
+    ids: set[str] = set()
+    for reason in wt_busy_skips.values():
+        s = str(reason or "")
+        if s.startswith("worktree_busy(") and s.endswith(")"):
+            inner = s[len("worktree_busy("):-1]
+            hid = inner.split(":", 1)[0].strip()
+            if hid and hid != "unknown" and not hid.startswith("running:"):
+                ids.add(hid)
+    return ids
+
+
 def _reconcile_tracker_slots(
     root: Optional[Path] = None,
     *,
     stale_sec: Optional[float] = None,
     reason_tag: str = "",
     allow_sidebar_ax: bool = False,
+    holder_ids: Optional[set[str]] = None,
 ) -> dict[str, Any]:
     """Run zero-UI --auto-reconcile patrol to reclaim zombie tracker slots before max_open or worktree_busy blocks dispatch."""
     if tracker is None:
@@ -3051,7 +3119,22 @@ def _reconcile_tracker_slots(
         if not isinstance(res, dict):
             res = {}
         reconciled = list(res.get("reconciled_tasks") or [])
-        if allow_sidebar_ax and not reconciled and hasattr(tracker, "probe_sidebar_native_ax"):
+        reconciled_cids = {
+            str(r.get("conversation_id") or r.get("id") or "").strip()
+            for r in reconciled
+            if isinstance(r, dict)
+        }
+        need_sidebar_ax = False
+        if allow_sidebar_ax and hasattr(tracker, "probe_sidebar_native_ax"):
+            if holder_ids:
+                need_sidebar_ax = any(hid not in reconciled_cids for hid in holder_ids)
+            else:
+                ledger_check = _load_tracker_ledger()
+                need_sidebar_ax = any(
+                    isinstance(t, dict) and not t.get("closed")
+                    for t in ledger_check.get("tasks", [])
+                )
+        if need_sidebar_ax:
             with contextlib.suppress(Exception):
                 sb = tracker.probe_sidebar_native_ax()
                 rows = (sb or {}).get("rows") if isinstance(sb, dict) else None
@@ -3253,11 +3336,18 @@ def eligible_jobs(
     satisfied_dep_ids = done_ids | failed_aux_ids
     ignore_rc = bool(getattr(opts, "ignore_runtime_config", False))
     shared_dirs = resolve_effective_shared_monorepo_dirs(ignore_runtime_config=ignore_rc)
-    busy_holders = open_task_lock_holders(
+    norm_open_dirs = {norm_dir(str(d)) for d in (open_dirs or set()) if str(d or "").strip()}
+    raw_busy_holders = open_task_lock_holders(
         shared_monorepo_dirs=shared_dirs,
         ignore_runtime_config=ignore_rc,
         now=now,
     )
+    busy_holders: dict[str, dict[str, Any]] = {}
+    for lk, holder in raw_busy_holders.items():
+        h_wt = str(holder.get("worktree") or "").strip()
+        if h_wt and norm_dir(h_wt) not in norm_open_dirs:
+            continue
+        busy_holders[lk] = holder
     for rj in list_jobs(root, "running"):
         if job_kind(rj) != "dispatch":
             continue
@@ -3277,8 +3367,15 @@ def eligible_jobs(
             "source": "running",
         }
     # Backward-compatibility for callers/tests passing synthetic open_dirs without ledger rows.
-    open_dirs_unbacked = {norm_dir(str(d)) for d in (open_dirs or set()) if str(d or "").strip()}
+    ledger_active = _load_tracker_ledger()
+    backed_ledger_dirs = {
+        norm_dir(str(t.get("worktree") or ""))
+        for t in ledger_active.get("tasks", [])
+        if isinstance(t, dict) and not t.get("closed") and str(t.get("worktree") or "").strip()
+    }
+    open_dirs_unbacked = set(norm_open_dirs)
     open_dirs_unbacked -= shared_dirs
+    open_dirs_unbacked -= backed_ledger_dirs
     active_model_blocks = load_active_model_blocks(now=now)
     ready: list[dict[str, Any]] = []
     skipped: dict[str, str] = {}
@@ -5497,11 +5594,17 @@ def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         (active_round_job or {}).get("allow_concurrent_dir", chain.get("allow_concurrent_dir", False))
     )
     cli_lock_key = _normalize_lock_key_value(str(getattr(args, "lock_key", "") or ""))
-    exec_lock_key = (
-        _normalize_lock_key_value(str((last_exec_job or {}).get("lock_key") or ""))
-        or _normalize_lock_key_value(str(chain.get("exec_lock_key") or ""))
-        or _normalize_lock_key_value(str(chain.get("lock_key") or ""))
-    )
+    prev_exec_raw_dir = str((last_exec_job or {}).get("dir") or chain.get("dir") or "").strip()
+    prev_exec_dir = norm_dir(prev_exec_raw_dir) if prev_exec_raw_dir else ""
+    dir_overridden = bool(cli_dir and norm_dir(cli_dir) != prev_exec_dir)
+    if dir_overridden and not cli_lock_key:
+        exec_lock_key = _extract_concrete_worktree_path(directory, extra_dirs, "")
+    else:
+        exec_lock_key = (
+            _normalize_lock_key_value(str((last_exec_job or {}).get("lock_key") or ""))
+            or _normalize_lock_key_value(str(chain.get("exec_lock_key") or ""))
+            or _normalize_lock_key_value(str(chain.get("lock_key") or ""))
+        )
     if exec_lock_key.lower().startswith("review:"):
         exec_lock_key = ""
     if phase == "submit" and cli_lock_key:
@@ -5790,6 +5893,10 @@ def cmd_review(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             chain["allow_concurrent_dir"] = True
         if exec_lock_key:
             chain["exec_lock_key"] = exec_lock_key
+        elif dir_overridden:
+            chain["exec_lock_key"] = ""
+            if str(chain.get("lock_key") or "").strip():
+                chain["lock_key"] = ""
         chain["keep_review_history"] = keep_history
         chain["rounds"] = rounds_list
         chain["completed_history"] = completed_history
@@ -12907,6 +13014,7 @@ def drain(opts: Options) -> dict[str, Any]:
     }
     reconciled_attempted = False
     worktree_reconciled_attempted = False
+    wt_busy_logged = False
     with worker_lock(root) as acquired:
         if not acquired:
             summary["skipped"] = "worker_busy"
@@ -12967,41 +13075,52 @@ def drain(opts: Options) -> dict[str, Any]:
                 dispatch_blocked = gates.get("dispatch_blocked_by") or []
                 ready, skipped = eligible_jobs(root, opts, gates["open_dirs"], allow_dispatch=not dispatch_blocked)
                 summary["skipped"] = skipped
-                if (
-                    not ready
-                    and not dispatch_blocked
-                    and not worktree_reconciled_attempted
-                    and any(_is_worktree_busy_reason(str(v)) for v in skipped.values())
-                ):
-                    worktree_reconciled_attempted = True
-                    wt_stale_sec, _ = resolve_effective_worktree_busy_reconcile_sec(
-                        ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False))
-                    )
-                    rec_res = _reconcile_tracker_slots(
-                        root,
-                        stale_sec=wt_stale_sec,
-                        reason_tag="worktree_busy",
-                        allow_sidebar_ax=(opts.executor is None),
-                    )
-                    freed = rec_res.get("reconciled_tasks") or []
-                    if freed:
-                        summary["reconciled"].extend(freed)
-                        log(
-                            f"QUEUE worktree_busy auto-reconcile freed={len(freed)} "
-                            f"stale_sec={wt_stale_sec:.0f} ids={[r.get('id') for r in freed]}"
+                wt_busy_skips = {
+                    k: v for k, v in skipped.items() if _is_worktree_busy_reason(str(v))
+                }
+                if not dispatch_blocked and not worktree_reconciled_attempted and wt_busy_skips:
+                    ready_dispatch = [j for j in ready if job_kind(j) == "dispatch"]
+                    should_reconcile_wt = not ready_dispatch
+                    if not should_reconcile_wt:
+                        pending_by_id = {j["id"]: j for j in list_jobs(root, "pending")}
+                        top_ready_prio = max(int(j.get("priority", 0)) for j in ready_dispatch)
+                        for sjid in wt_busy_skips:
+                            sj = pending_by_id.get(sjid)
+                            if sj and (bool(sj.get("urgent")) or int(sj.get("priority", 0)) > top_ready_prio):
+                                should_reconcile_wt = True
+                                break
+                    if should_reconcile_wt:
+                        worktree_reconciled_attempted = True
+                        wt_stale_sec, _ = resolve_effective_worktree_busy_reconcile_sec(
+                            ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False))
                         )
-                        gates = evaluate_global_gates(opts)
-                        dispatch_blocked = gates.get("dispatch_blocked_by") or []
-                        ready, skipped = eligible_jobs(
-                            root, opts, gates["open_dirs"], allow_dispatch=not dispatch_blocked
+                        rec_res = _reconcile_tracker_slots(
+                            root,
+                            stale_sec=wt_stale_sec,
+                            reason_tag="worktree_busy",
+                            allow_sidebar_ax=(opts.executor is None),
+                            holder_ids=_extract_worktree_busy_holder_ids(wt_busy_skips),
                         )
-                        summary["skipped"] = skipped
+                        freed = rec_res.get("reconciled_tasks") or []
+                        if freed:
+                            summary["reconciled"].extend(freed)
+                            log(
+                                f"QUEUE worktree_busy auto-reconcile freed={len(freed)} "
+                                f"stale_sec={wt_stale_sec:.0f} ids={[r.get('id') for r in freed]}"
+                            )
+                            gates = evaluate_global_gates(opts)
+                            dispatch_blocked = gates.get("dispatch_blocked_by") or []
+                            ready, skipped = eligible_jobs(
+                                root, opts, gates["open_dirs"], allow_dispatch=not dispatch_blocked
+                            )
+                            summary["skipped"] = skipped
+                            wt_busy_skips = {
+                                k: v for k, v in skipped.items() if _is_worktree_busy_reason(str(v))
+                            }
                 if not ready:
-                    wt_busy_skips = {
-                        k: v for k, v in skipped.items() if _is_worktree_busy_reason(str(v))
-                    }
                     if wt_busy_skips:
                         log(f"QUEUE drain skipped worktree_busy={json.dumps(wt_busy_skips, ensure_ascii=False)}")
+                        wt_busy_logged = True
                     if dispatch_blocked:
                         summary["blocked_by"] = dispatch_blocked
                     elif any(str(v).startswith("model_blocked:") for v in skipped.values()):
@@ -13068,6 +13187,13 @@ def drain(opts: Options) -> dict[str, Any]:
                     has_ready_aux = any(job_kind(j) in ("rename", "delete") for j in list_jobs(root, "pending"))
                     if not has_ready_aux:
                         break
+            if not wt_busy_logged:
+                rem_wt_skips = {
+                    k: v for k, v in (summary.get("skipped") or {}).items() if _is_worktree_busy_reason(str(v))
+                }
+                if rem_wt_skips:
+                    log(f"QUEUE drain skipped worktree_busy={json.dumps(rem_wt_skips, ensure_ascii=False)}")
+                    wt_busy_logged = True
         finally:
             _release_umbrella_guard()
     return summary
