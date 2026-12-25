@@ -86,6 +86,19 @@ let dispatchStateDir = home + "/.local/state/gemini-dispatch"
 let daemonLockPath = dispatchStateDir + "/gemini-allow-daemon.lock"
 var daemonLockFD: Int32 = -1
 let dispatchQueueRunningDir = dispatchStateDir + "/dispatch-queue/running"
+let dispatchQueuePendingDir = dispatchStateDir + "/dispatch-queue/pending"
+let dispatchQueueDoneDir = dispatchStateDir + "/dispatch-queue/done"
+let dispatchQueueFailedDir = dispatchStateDir + "/dispatch-queue/failed"
+let dispatchQueueWorkerLockPath = dispatchStateDir + "/dispatch-queue/worker.lock"
+let dispatchGuardQueueFile = dispatchStateDir + "/gemini-dispatch-queue.json"
+let dispatchTrackerLedgerFile = dispatchStateDir + "/gemini-dispatched-tasks.json"
+let dispatchModelBlocksFile = dispatchStateDir + "/model-quota-state.json"
+let dispatchGuardYieldPath = dispatchStateDir + "/guard-yield.until"
+let dispatchStallAlertPath = dispatchStateDir + "/dispatch-stall-alert.json"
+let dispatchQueueBinPath = home + "/.local/bin/gemini-dispatch-queue"
+let dispatchGuardBinPath = home + "/.local/bin/gemini-dispatch-guard"
+let dispatchTrackerBinPath = home + "/.local/bin/gemini-task-tracker"
+let dispatchWatchdogRepairDefaultPath = home + "/.local/bin/gemini-dispatch-watchdog-repair"
 let pausedAckPath = dispatchStateDir + "/gemini-allow.paused"
 let logPath = home + "/Library/Logs/gemini-allow.log"
 let mirrorLogPath = dispatchStateDir + "/gemini-allow.log"
@@ -128,6 +141,13 @@ var noFocusStealConfigRaw: String? = nil
 var keepAwakeModeRaw: String = "off"
 var keepAwakeAcOnlyEnabled: Bool = true
 var autoRelaunchOnCrashEnabled: Bool = true
+var dispatchWatchdogEnabled: Bool = true
+var dispatchWatchdogCheckSec: Double = 15.0
+var dispatchWatchdogKickCooldownSec: Double = 35.0
+var dispatchWatchdogHealSec: Double = 300.0
+var dispatchWatchdogEscalateSec: Double = 600.0
+var dispatchWatchdogEscalateCooldownSec: Double = 600.0
+var dispatchWatchdogRepairCmd: String = ""
 var autoContinueEnabled = true
 var autoContinueDiagWatchEnabled = true
 var autoContinueStructuralEnabled = true
@@ -337,6 +357,18 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
                     case "0", "false", "no", "off": autoRelaunchOnCrashEnabled = false
                     default: break
                 }
+            case "DISPATCH_WATCHDOG_ENABLED":
+                switch val.lowercased() {
+                    case "1", "true", "yes", "on": dispatchWatchdogEnabled = true
+                    case "0", "false", "no", "off": dispatchWatchdogEnabled = false
+                    default: break
+                }
+            case "DISPATCH_WATCHDOG_CHECK_SEC": if let d = Double(val), d >= 5.0 { dispatchWatchdogCheckSec = d }
+            case "DISPATCH_WATCHDOG_KICK_COOLDOWN_SEC": if let d = Double(val), d >= 10.0 { dispatchWatchdogKickCooldownSec = d }
+            case "DISPATCH_WATCHDOG_HEAL_SEC": if let d = Double(val), d >= 30.0 { dispatchWatchdogHealSec = d }
+            case "DISPATCH_WATCHDOG_ESCALATE_SEC": if let d = Double(val), d >= 60.0 { dispatchWatchdogEscalateSec = d }
+            case "DISPATCH_WATCHDOG_ESCALATE_COOLDOWN_SEC": if let d = Double(val), d >= 60.0 { dispatchWatchdogEscalateCooldownSec = d }
+            case "DISPATCH_WATCHDOG_REPAIR_CMD": dispatchWatchdogRepairCmd = val
             default: break
         }
     }
@@ -1676,6 +1708,7 @@ struct WindowScan {
     var errorReason: String? = nil
     var hasDenyError: Bool = false
     var denyIsQuota: Bool = false
+    var quotaBannerText: String = ""
     var resumeCandidates: [(AXUIElement, String, String, CGPoint)] = []
     var composerInput: AXUIElement? = nil
     var composerInputIsExact: Bool = false
@@ -3037,6 +3070,9 @@ func scanWindow(
             } else {
                 result.hasDenyError = true
                 result.denyIsQuota = isQuotaTxt
+                if isQuotaTxt && result.quotaBannerText.isEmpty {
+                    result.quotaBannerText = String(txt.suffix(400))
+                }
                 return
             }
         }
@@ -3045,7 +3081,11 @@ func scanWindow(
             if ar.blockedByQuota {
                 if !isIgnoreQuotaRuntimeEnabled() {
                     result.hasDenyError = true
-                    result.denyIsQuota = isQuotaDenyText(txt.count > 400 ? String(txt.suffix(400)) : txt)
+                    let qSlice = txt.count > 400 ? String(txt.suffix(400)) : txt
+                    result.denyIsQuota = isQuotaDenyText(qSlice)
+                    if result.denyIsQuota && result.quotaBannerText.isEmpty {
+                        result.quotaBannerText = qSlice
+                    }
                     return
                 }
             }
@@ -3058,7 +3098,11 @@ func scanWindow(
             if sr.blockedByQuota {
                 if !isIgnoreQuotaRuntimeEnabled() {
                     result.hasDenyError = true
-                    result.denyIsQuota = isQuotaDenyText(txt.count > 400 ? String(txt.suffix(400)) : txt)
+                    let qSlice = txt.count > 400 ? String(txt.suffix(400)) : txt
+                    result.denyIsQuota = isQuotaDenyText(qSlice)
+                    if result.denyIsQuota && result.quotaBannerText.isEmpty {
+                        result.quotaBannerText = qSlice
+                    }
                     return
                 }
             }
@@ -10413,11 +10457,185 @@ func logQuotaPauseThrottled(now: Date = Date()) {
     }
 }
 
-func syncDispatchQuotaState(exhausted: Bool, reason: String) {
-    let nowTs = Date().timeIntervalSince1970
-    let untilTs = nowTs + 240.0 * 60.0
-    let payload: [String: Any] = exhausted
-        ? [
+func parseQuotaResetDate(from text: String, now: Date = Date(), timeZone: TimeZone = .current) -> Date? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = timeZone
+
+    let monthMap: [String: Int] = [
+        "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+        "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+        "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+        "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12
+    ]
+
+    func makeCandidate(month: Int?, day: Int?, hour rawHour: Int, minute: Int, meridiem: String?, dayOffset: Int = 0) -> Date? {
+        guard minute >= 0 && minute <= 59 else { return nil }
+        var hour = rawHour
+        if let m = meridiem?.lowercased() {
+            if m == "pm" || m == "下午" || m == "晚上" {
+                if hour >= 1 && hour <= 11 { hour += 12 }
+            } else if m == "am" || m == "上午" || m == "凌晨" {
+                if hour == 12 { hour = 0 }
+            }
+        }
+        guard hour >= 0 && hour <= 23 else { return nil }
+        let baseComps = cal.dateComponents([.year, .month, .day], from: now)
+        guard let curYear = baseComps.year else { return nil }
+        var comps = DateComponents()
+        comps.timeZone = timeZone
+        comps.hour = hour
+        comps.minute = minute
+        comps.second = 0
+        if let mo = month, let d = day {
+            comps.year = curYear
+            comps.month = mo
+            comps.day = d
+            guard var dt = cal.date(from: comps) else { return nil }
+            if dt.timeIntervalSince(now) < -86400.0 * 30.0 {
+                comps.year = curYear + 1
+                if let nextYr = cal.date(from: comps) { dt = nextYr }
+            }
+            let delta = dt.timeIntervalSince(now)
+            return (delta > -60.0 && delta <= 86400.0 * 30.0) ? dt : nil
+        } else {
+            let refDate = dayOffset != 0 ? (cal.date(byAdding: .day, value: dayOffset, to: now) ?? now) : now
+            let rc = cal.dateComponents([.year, .month, .day], from: refDate)
+            comps.year = rc.year
+            comps.month = rc.month
+            comps.day = rc.day
+            guard var dt = cal.date(from: comps) else { return nil }
+            if dayOffset == 0 && dt.timeIntervalSince(now) <= -60.0 {
+                if let tomorrow = cal.date(byAdding: .day, value: 1, to: dt) { dt = tomorrow }
+            }
+            let delta = dt.timeIntervalSince(now)
+            return (delta > -60.0 && delta <= 86400.0 * 7.0) ? dt : nil
+        }
+    }
+
+    let nsText = trimmed as NSString
+    let fullRange = NSRange(location: 0, length: nsText.length)
+    func firstMatch(_ pattern: String) -> NSTextCheckingResult? {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        return re.firstMatch(in: trimmed, options: [], range: fullRange)
+    }
+    func grp(_ m: NSTextCheckingResult, _ idx: Int) -> String? {
+        guard idx < m.numberOfRanges else { return nil }
+        let r = m.range(at: idx)
+        guard r.location != NSNotFound else { return nil }
+        return nsText.substring(with: r)
+    }
+
+    // 1) English: "25 December at 4:34 pm" / "25 Dec 16:34"
+    if let m = firstMatch(#"\b(\d{1,2})\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(?:at\s+)?(\d{1,2}):(\d{2})(?:\s*(am|pm))?\b"#),
+       let dStr = grp(m, 1), let d = Int(dStr),
+       let moStr = grp(m, 2), let mo = monthMap[moStr.lowercased()],
+       let hStr = grp(m, 3), let h = Int(hStr),
+       let minStr = grp(m, 4), let min = Int(minStr),
+       let dt = makeCandidate(month: mo, day: d, hour: h, minute: min, meridiem: grp(m, 5)) {
+        return dt
+    }
+
+    // 2) English: "December 25 at 4:34 pm" / "Dec 25, 4:34 PM"
+    if let m = firstMatch(#"\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:,)?\s+(?:at\s+)?(\d{1,2}):(\d{2})(?:\s*(am|pm))?\b"#),
+       let moStr = grp(m, 1), let mo = monthMap[moStr.lowercased()],
+       let dStr = grp(m, 2), let d = Int(dStr),
+       let hStr = grp(m, 3), let h = Int(hStr),
+       let minStr = grp(m, 4), let min = Int(minStr),
+       let dt = makeCandidate(month: mo, day: d, hour: h, minute: min, meridiem: grp(m, 5)) {
+        return dt
+    }
+
+    // 3) Chinese explicit date: "12月25日 16:34" / "12月25日 下午4:34"
+    if let m = firstMatch(#"(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]\s*(上午|下午|晚上|凌晨)?\s*(\d{1,2}):(\d{2})"#),
+       let moStr = grp(m, 1), let mo = Int(moStr),
+       let dStr = grp(m, 2), let d = Int(dStr),
+       let hStr = grp(m, 4), let h = Int(hStr),
+       let minStr = grp(m, 5), let min = Int(minStr),
+       let dt = makeCandidate(month: mo, day: d, hour: h, minute: min, meridiem: grp(m, 3)) {
+        return dt
+    }
+
+    // 4) English/Chinese time-only with reset/available/恢复 context
+    if let m = firstMatch(#"(?:resets?|available(?:\s+again)?|try\s+again|until|after)\s+(?:at\s+)?(\d{1,2}):(\d{2})(?:\s*(am|pm))?"#),
+       let hStr = grp(m, 1), let h = Int(hStr),
+       let minStr = grp(m, 2), let min = Int(minStr),
+       let dt = makeCandidate(month: nil, day: nil, hour: h, minute: min, meridiem: grp(m, 3)) {
+        return dt
+    }
+    if let m = firstMatch(#"(明天|明日|今天|今日)?\s*(上午|下午|晚上|凌晨)?\s*(\d{1,2}):(\d{2})\s*(?:恢复|重置|可用|解锁)"#),
+       let hStr = grp(m, 3), let h = Int(hStr),
+       let minStr = grp(m, 4), let min = Int(minStr) {
+        let dayWord = grp(m, 1) ?? ""
+        let offset = (dayWord == "明天" || dayWord == "明日") ? 1 : 0
+        if let dt = makeCandidate(month: nil, day: nil, hour: h, minute: min, meridiem: grp(m, 2), dayOffset: offset) {
+            return dt
+        }
+    }
+
+    // 5) Relative duration: "in 2 hours 30 minutes" / "in 45 minutes" / "2小时30分钟后"
+    if let m = firstMatch(#"\bin\s+(?:(\d+)\s*(?:hours?|hrs?|h)\s*)?(?:(\d+)\s*(?:minutes?|mins?|m))?"#) {
+        let h = grp(m, 1).flatMap(Int.init) ?? 0
+        let mins = grp(m, 2).flatMap(Int.init) ?? 0
+        let sec = Double(h * 3600 + mins * 60)
+        if sec >= 60.0 && sec <= 86400.0 * 7.0 {
+            return now.addingTimeInterval(sec)
+        }
+    }
+    if let m = firstMatch(#"(?:(\d+)\s*小时\s*)?(?:(\d+)\s*分钟)\s*后"#) {
+        let h = grp(m, 1).flatMap(Int.init) ?? 0
+        let mins = grp(m, 2).flatMap(Int.init) ?? 0
+        let sec = Double(h * 3600 + mins * 60)
+        if sec >= 60.0 && sec <= 86400.0 * 7.0 {
+            return now.addingTimeInterval(sec)
+        }
+    }
+    return nil
+}
+
+func formatLocalISO8601(_ date: Date, timeZone: TimeZone = .current) -> String {
+    let fmt = ISO8601DateFormatter()
+    fmt.timeZone = timeZone
+    fmt.formatOptions = [.withInternetDateTime]
+    return fmt.string(from: date)
+}
+
+func readExistingPreciseQuotaReset(nowTs: TimeInterval) -> (resetAt: String, expiresAt: TimeInterval)? {
+    for path in quotaStateFilePaths() {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            continue
+        }
+        guard (obj["exhausted"] as? Bool) == true else { continue }
+        let resetAt = (obj["reset_at"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let c1 = (obj["expires_at"] as? NSNumber)?.doubleValue ?? 0.0
+        let c2 = (obj["cooldown_until"] as? NSNumber)?.doubleValue ?? 0.0
+        let exp = max(c1, c2)
+        if !resetAt.isEmpty && exp > nowTs {
+            return (resetAt, exp)
+        }
+    }
+    return nil
+}
+
+func syncDispatchQuotaState(exhausted: Bool, reason: String, resetDate: Date? = nil) {
+    let now = Date()
+    let nowTs = now.timeIntervalSince1970
+    var untilTs = nowTs + 240.0 * 60.0
+    var resetAtISO: String? = nil
+    if exhausted {
+        if let rd = resetDate, rd.timeIntervalSince1970 > nowTs {
+            untilTs = rd.timeIntervalSince1970
+            resetAtISO = formatLocalISO8601(rd)
+        } else if let preserved = readExistingPreciseQuotaReset(nowTs: nowTs) {
+            untilTs = preserved.expiresAt
+            resetAtISO = preserved.resetAt
+        }
+    }
+    var payload: [String: Any]
+    if exhausted {
+        payload = [
             "version": 1,
             "exhausted": true,
             "source": "gemini_allow",
@@ -10426,7 +10644,11 @@ func syncDispatchQuotaState(exhausted: Bool, reason: String) {
             "expires_at": untilTs,
             "cooldown_until": untilTs
         ]
-        : [
+        if let rISO = resetAtISO {
+            payload["reset_at"] = rISO
+        }
+    } else {
+        payload = [
             "version": 1,
             "exhausted": false,
             "source": "gemini_allow",
@@ -10435,6 +10657,7 @@ func syncDispatchQuotaState(exhausted: Bool, reason: String) {
             "expires_at": 0.0,
             "cooldown_until": 0.0
         ]
+    }
     if let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted]) {
         for path in quotaStateFilePaths() {
             let dir = (path as NSString).deletingLastPathComponent
@@ -10445,16 +10668,25 @@ func syncDispatchQuotaState(exhausted: Bool, reason: String) {
         }
     }
     cachedExternalQuotaPaused = exhausted
-    lastQuotaStateCheck = Date()
+    lastQuotaStateCheck = now
 
     let guardPath = home + "/.local/bin/gemini-dispatch-guard"
     guard FileManager.default.isExecutableFile(atPath: guardPath) else { return }
+    let guardResetISO = resetAtISO
     DispatchQueue.global(qos: .utility).async {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: guardPath)
-        proc.arguments = exhausted
-            ? ["quota-mark", "--exhausted", "--source", "gemini_allow", "--cooldown-minutes", "240", "--reason", reason]
-            : ["quota-clear"]
+        if exhausted {
+            var args = ["quota-mark", "--exhausted", "--source", "gemini_allow", "--reason", reason]
+            if let rISO = guardResetISO {
+                args += ["--reset-at", rISO]
+            } else {
+                args += ["--cooldown-minutes", "240"]
+            }
+            proc.arguments = args
+        } else {
+            proc.arguments = ["quota-clear"]
+        }
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
         do {
@@ -10489,9 +10721,16 @@ func noteLimitStall(_ scan: WindowScan, key: String) {
     }
     let wasPaused = now < axQuotaLimitedUntil
     axQuotaLimitedUntil = now.addingTimeInterval(300)
-    if !wasPaused {
-        log("LIMIT_PAUSE 检测到限额横幅 [\(key.prefix(50))]，暂停所有自动重试与巡检")
-        syncDispatchQuotaState(exhausted: true, reason: "gemini_allow: AX quota banner [\(key.prefix(40))]")
+    let parsedReset = parseQuotaResetDate(from: scan.quotaBannerText, now: now)
+    let needsResetUpgrade = (parsedReset != nil) && (readExistingPreciseQuotaReset(nowTs: now.timeIntervalSince1970) == nil)
+    if !wasPaused || needsResetUpgrade {
+        let resetNote = parsedReset.map { " (reset_at=\(formatLocalISO8601($0)))" } ?? ""
+        log("LIMIT_PAUSE 检测到限额横幅 [\(key.prefix(50))]\(resetNote)，暂停所有自动重试与巡检")
+        syncDispatchQuotaState(
+            exhausted: true,
+            reason: "gemini_allow: AX quota banner [\(key.prefix(40))]\(resetNote)",
+            resetDate: parsedReset
+        )
     }
     guard limitResumeEnabled, isLimitResumeAllowedTitle(key) else { return }
     if limitStalled[key] == nil {
@@ -11208,6 +11447,549 @@ func computeAdaptiveDaemonSleepSec(
 func canPerformCrossChatSwitch(now: Date, lastSwitchAt: Date, minGapSec: Double) -> Bool {
     if minGapSec <= 0 { return true }
     return now.timeIntervalSince(lastSwitchAt) >= minGapSec
+}
+
+enum DispatchWatchdogDecision: Equatable {
+    case disabled
+    case empty
+    case running
+    case quotaPaused
+    case manualStop
+    case guardActive
+    case guardYieldCooldown
+    case fullCapacity(openCount: Int, maxOpen: Int, needsReconcile: Bool)
+    case noActionablePending(pendingCount: Int)
+    case kick(pendingCount: Int, actionableCount: Int, stallSec: Int, pruneZombieGuard: Bool)
+    case heal(pendingCount: Int, actionableCount: Int, stallSec: Int)
+    case escalate(pendingCount: Int, actionableCount: Int, stallSec: Int)
+}
+
+final class DispatchQueueWatchdog {
+    private let enabled: Bool
+    private let checkIntervalSec: TimeInterval
+    private let kickCooldownSec: TimeInterval
+    private let healSec: TimeInterval
+    private let escalateSec: TimeInterval
+    private let escalateCooldownSec: TimeInterval
+    private let stateDir: String
+    private let stopFilePath: String
+    private let ignoreQuotaMarkerFile: String
+    private let queueBinPath: String
+    private let guardBinPath: String
+    private let trackerBinPath: String
+    private let repairCmd: String
+    private let realHome: String
+
+    private let stateLock = NSLock()
+    private var activeProcess: Process? = nil
+    private var activeRepairProcess: Process? = nil
+    private var lastCheckAt: Date = .distantPast
+    private var lastKickAt: Date = .distantPast
+    private var lastHealAt: Date = .distantPast
+    private var lastEscalateAt: Date = .distantPast
+    private var lastReconcileAt: Date = .distantPast
+    private var lastObservedDoneMtime: Date = .distantPast
+    private(set) var stallSince: Date? = nil
+    private var fullCapSince: Date? = nil
+    private(set) var lastActionableIds: [String] = []
+    private(set) var lastOpenCount: Int = 0
+    private(set) var lastMaxOpen: Int = 7
+
+    init(
+        enabled: Bool = dispatchWatchdogEnabled,
+        checkIntervalSec: TimeInterval = dispatchWatchdogCheckSec,
+        kickCooldownSec: TimeInterval = dispatchWatchdogKickCooldownSec,
+        healSec: TimeInterval = dispatchWatchdogHealSec,
+        escalateSec: TimeInterval = dispatchWatchdogEscalateSec,
+        escalateCooldownSec: TimeInterval = dispatchWatchdogEscalateCooldownSec,
+        stateDir: String = dispatchStateDir,
+        stopFilePath: String = stopPath,
+        ignoreQuotaMarkerFile: String = ignoreQuotaMarkerPath,
+        queueBinPath: String = dispatchQueueBinPath,
+        guardBinPath: String = dispatchGuardBinPath,
+        trackerBinPath: String = dispatchTrackerBinPath,
+        repairCmd: String = dispatchWatchdogRepairCmd,
+        realHome: String = home
+    ) {
+        self.enabled = enabled
+        self.checkIntervalSec = max(1.0, checkIntervalSec)
+        self.kickCooldownSec = max(5.0, kickCooldownSec)
+        self.healSec = max(15.0, healSec)
+        self.escalateSec = max(30.0, escalateSec)
+        self.escalateCooldownSec = max(30.0, escalateCooldownSec)
+        self.stateDir = stateDir
+        self.stopFilePath = stopFilePath
+        self.ignoreQuotaMarkerFile = ignoreQuotaMarkerFile
+        self.queueBinPath = queueBinPath
+        self.guardBinPath = guardBinPath
+        self.trackerBinPath = trackerBinPath
+        self.repairCmd = repairCmd
+        self.realHome = realHome
+    }
+
+    private var pendingDir: String { stateDir + "/dispatch-queue/pending" }
+    private var runningDir: String { stateDir + "/dispatch-queue/running" }
+    private var doneDir: String { stateDir + "/dispatch-queue/done" }
+    private var failedDir: String { stateDir + "/dispatch-queue/failed" }
+    private var workerLockPath: String { stateDir + "/dispatch-queue/worker.lock" }
+    private var guardQueuePath: String { stateDir + "/gemini-dispatch-queue.json" }
+    private var quotaStatePath: String { stateDir + "/gemini-quota-state.json" }
+    private var queueConfigFilePath: String { stateDir + "/queue-config.json" }
+    private var trackerLedgerPath: String { stateDir + "/gemini-dispatched-tasks.json" }
+    private var modelBlocksPath: String { stateDir + "/model-quota-state.json" }
+    private var guardYieldFilePath: String { stateDir + "/guard-yield.until" }
+    private var alertFilePath: String { stateDir + "/dispatch-stall-alert.json" }
+
+    static func normDirPath(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let expanded = (trimmed as NSString).expandingTildeInPath
+        return URL(fileURLWithPath: expanded).standardizedFileURL.path
+    }
+
+    static func listJsonFiles(in dir: String) -> [String] {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
+        return entries.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") }.sorted()
+    }
+
+    static func isWorkerLockHeld(at path: String) -> Bool {
+        let fd = open(path, O_RDONLY)
+        if fd < 0 { return false }
+        defer { close(fd) }
+        if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+            flock(fd, LOCK_UN)
+            return false
+        }
+        return errno == EWOULDBLOCK || errno == EAGAIN
+    }
+
+    private func hasActiveChild() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let proc = activeProcess {
+            if proc.isRunning { return true }
+            activeProcess = nil
+        }
+        return false
+    }
+
+    private func hasActiveRepairChild() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let proc = activeRepairProcess {
+            if proc.isRunning { return true }
+            activeRepairProcess = nil
+        }
+        return false
+    }
+
+    private func readJsonDict(at path: String) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return obj
+    }
+
+    private func inspectGuardState(nowTs: TimeInterval) -> (hasActive: Bool, hasZombie: Bool, pausedByGuard: Bool) {
+        guard let obj = readJsonDict(at: guardQueuePath) else {
+            return (false, false, false)
+        }
+        let pausedByGuard = (obj["paused_by_guard"] as? Bool) ?? false
+        let tasks = (obj["tasks"] as? [[String: Any]]) ?? []
+        var active = false
+        var expired = false
+        for t in tasks {
+            let exp: Double
+            if let d = t["expires_at"] as? Double {
+                exp = d
+            } else if let n = t["expires_at"] as? NSNumber {
+                exp = n.doubleValue
+            } else {
+                exp = nowTs + 60.0
+            }
+            if exp > nowTs {
+                active = true
+            } else {
+                expired = true
+            }
+        }
+        let hasZombie = !active && (expired || pausedByGuard)
+        return (active, hasZombie, pausedByGuard)
+    }
+
+    private func isQuotaExhaustedInState(nowTs: TimeInterval, queueCfg: [String: Any]) -> Bool {
+        if FileManager.default.fileExists(atPath: ignoreQuotaMarkerFile) { return false }
+        if let iq = queueCfg["ignore_quota"] as? Bool, iq { return false }
+        guard let q = readJsonDict(at: quotaStatePath) else { return false }
+        guard (q["exhausted"] as? Bool) == true else { return false }
+        let c1 = (q["cooldown_until"] as? NSNumber)?.doubleValue ?? 0.0
+        let c2 = (q["expires_at"] as? NSNumber)?.doubleValue ?? 0.0
+        return max(c1, c2) > nowTs
+    }
+
+    private func clearAlertIfPresent() {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: alertFilePath) {
+            try? fm.removeItem(atPath: alertFilePath)
+        }
+    }
+
+    func evaluate(now: Date, quotaPaused: Bool, bypassCheckInterval: Bool = false) -> DispatchWatchdogDecision {
+        guard enabled else { return .disabled }
+        if hasActiveChild() { return .running }
+        if !bypassCheckInterval && now.timeIntervalSince(lastCheckAt) < checkIntervalSec {
+            return .running
+        }
+        lastCheckAt = now
+        let nowTs = now.timeIntervalSince1970
+        let fm = FileManager.default
+
+        let pendingFiles = Self.listJsonFiles(in: pendingDir)
+        if pendingFiles.isEmpty {
+            stallSince = nil
+            fullCapSince = nil
+            lastActionableIds = []
+            clearAlertIfPresent()
+            return .empty
+        }
+
+        if !Self.listJsonFiles(in: runningDir).isEmpty || Self.isWorkerLockHeld(at: workerLockPath) {
+            return .running
+        }
+
+        let queueCfg = readJsonDict(at: queueConfigFilePath) ?? [:]
+        if quotaPaused || isQuotaExhaustedInState(nowTs: nowTs, queueCfg: queueCfg) {
+            stallSince = nil
+            fullCapSince = nil
+            lastActionableIds = []
+            clearAlertIfPresent()
+            return .quotaPaused
+        }
+
+        let guardSt = inspectGuardState(nowTs: nowTs)
+        if guardSt.hasActive {
+            return .guardActive
+        }
+        let stopExists = fm.fileExists(atPath: stopFilePath)
+        if stopExists && !guardSt.hasZombie {
+            stallSince = nil
+            fullCapSince = nil
+            return .manualStop
+        }
+
+        // O(1) progress tracking via done/ directory mtime
+        if let attrs = try? fm.attributesOfItem(atPath: doneDir),
+           let doneMtime = attrs[.modificationDate] as? Date {
+            if lastObservedDoneMtime != .distantPast && doneMtime > lastObservedDoneMtime {
+                stallSince = nil
+                fullCapSince = nil
+                clearAlertIfPresent()
+            }
+            lastObservedDoneMtime = doneMtime
+        }
+
+        // Effective max_open & shared_monorepo_dirs & default_model
+        let maxOpen = max(1, (queueCfg["max_open"] as? NSNumber)?.intValue ?? 7)
+        let defaultModel = ((queueCfg["default_model"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var sharedDirs = Set<String>()
+        if let rawShared = queueCfg["shared_monorepo_dirs"] as? [String] {
+            for s in rawShared {
+                let nd = Self.normDirPath(s)
+                if !nd.isEmpty { sharedDirs.insert(nd) }
+            }
+        }
+
+        // Open tasks & open dirs from tracker ledger
+        var openCount = 0
+        var openDirs = Set<String>()
+        if let ledger = readJsonDict(at: trackerLedgerPath),
+           let tasks = ledger["tasks"] as? [[String: Any]] {
+            for t in tasks {
+                if (t["closed"] as? Bool) == true { continue }
+                openCount += 1
+                if let wt = t["worktree"] as? String {
+                    let nd = Self.normDirPath(wt)
+                    if !nd.isEmpty { openDirs.insert(nd) }
+                }
+            }
+        }
+        lastOpenCount = openCount
+        lastMaxOpen = maxOpen
+
+        // Active per-model blocks
+        var blockedModels = Set<String>()
+        if let mb = readJsonDict(at: modelBlocksPath),
+           let models = mb["models"] as? [String: Any] {
+            for (k, v) in models {
+                if let dict = v as? [String: Any] {
+                    let until = (dict["until"] as? NSNumber)?.doubleValue ?? 0.0
+                    if until > nowTs {
+                        blockedModels.insert(k.lowercased())
+                    }
+                }
+            }
+        }
+
+        var actionableAux = 0
+        var actionableNow = 0
+        var deferredBackoff = 0
+        var actionableIds: [String] = []
+        let slotsFull = openCount >= maxOpen
+
+        for fname in pendingFiles {
+            guard let job = readJsonDict(at: pendingDir + "/" + fname) else { continue }
+            let jid = (job["id"] as? String) ?? fname
+            let kind = ((job["kind"] as? String) ?? "dispatch").lowercased()
+
+            // Dependency check (O(1) file existence checks against done/ and failed aux)
+            var depBlocked = false
+            if let deps = job["depends_on"] as? [String] {
+                for dep in deps where !dep.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    let donePath = doneDir + "/\(dep).json"
+                    if fm.fileExists(atPath: donePath) { continue }
+                    let failPath = failedDir + "/\(dep).json"
+                    if let fj = readJsonDict(at: failPath),
+                       let fk = (fj["kind"] as? String)?.lowercased(),
+                       (fk == "rename" || fk == "delete") {
+                        continue
+                    }
+                    depBlocked = true
+                    break
+                }
+            }
+            if depBlocked { continue }
+
+            let notBefore = (job["not_before"] as? NSNumber)?.doubleValue ?? 0.0
+
+            if kind == "rename" || kind == "delete" {
+                if notBefore <= nowTs {
+                    actionableAux += 1
+                    actionableIds.append(jid)
+                } else {
+                    deferredBackoff += 1
+                    actionableIds.append(jid)
+                }
+                continue
+            }
+
+            if slotsFull { continue }
+
+            let jobModel = ((job["model"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let effModel = jobModel.isEmpty ? defaultModel : jobModel
+            let bkey = effModel.isEmpty ? "__default__" : effModel
+            if blockedModels.contains(bkey) { continue }
+
+            let dir = Self.normDirPath((job["dir"] as? String) ?? "")
+            if !dir.isEmpty && openDirs.contains(dir) && !sharedDirs.contains(dir) {
+                continue
+            }
+
+            if notBefore <= nowTs {
+                actionableNow += 1
+                actionableIds.append(jid)
+            } else {
+                deferredBackoff += 1
+                actionableIds.append(jid)
+            }
+        }
+
+        lastActionableIds = actionableIds
+
+        if actionableAux == 0 && slotsFull {
+            stallSince = nil
+            clearAlertIfPresent()
+            if fullCapSince == nil { fullCapSince = now }
+            let fullCapAge = now.timeIntervalSince(fullCapSince!)
+            let needsReconcile = (fullCapAge >= healSec) && (now.timeIntervalSince(lastReconcileAt) >= healSec)
+            return .fullCapacity(openCount: openCount, maxOpen: maxOpen, needsReconcile: needsReconcile)
+        }
+        fullCapSince = nil
+
+        let totalActionable = actionableAux + actionableNow + deferredBackoff
+        if totalActionable == 0 && !guardSt.hasZombie {
+            stallSince = nil
+            clearAlertIfPresent()
+            return .noActionablePending(pendingCount: pendingFiles.count)
+        }
+
+        if stallSince == nil {
+            stallSince = now
+        }
+        let stallAge = now.timeIntervalSince(stallSince!)
+
+        // Respect short active guard-yield cooldown unless we already hit heal threshold
+        if stallAge < healSec,
+           let rawYield = try? String(contentsOfFile: guardYieldFilePath, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let yieldUntil = Double(rawYield),
+           yieldUntil > nowTs && (yieldUntil - nowTs) <= 60.0 {
+            return .guardYieldCooldown
+        }
+
+        if stallAge >= escalateSec && now.timeIntervalSince(lastEscalateAt) >= escalateCooldownSec {
+            return .escalate(pendingCount: pendingFiles.count, actionableCount: totalActionable, stallSec: Int(stallAge))
+        }
+        if stallAge >= healSec && now.timeIntervalSince(lastHealAt) >= healSec {
+            return .heal(pendingCount: pendingFiles.count, actionableCount: totalActionable, stallSec: Int(stallAge))
+        }
+        if (actionableNow + actionableAux > 0 || guardSt.hasZombie) && now.timeIntervalSince(lastKickAt) >= kickCooldownSec {
+            return .kick(
+                pendingCount: pendingFiles.count,
+                actionableCount: actionableNow + actionableAux,
+                stallSec: Int(stallAge),
+                pruneZombieGuard: guardSt.hasZombie
+            )
+        }
+        return .noActionablePending(pendingCount: pendingFiles.count)
+    }
+
+    private func buildSubprocessEnv() -> [String: String] {
+        var env = ProcessInfo.processInfo.environment
+        env["HOME"] = realHome
+        env["GEMINI_DISPATCH_STATE_DIR"] = stateDir
+        let basePath = env["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        let localBin = realHome + "/.local/bin"
+        if !basePath.contains(localBin) {
+            env["PATH"] = "\(localBin):/opt/homebrew/bin:/usr/local/bin:\(basePath)"
+        }
+        return env
+    }
+
+    @discardableResult
+    private func spawnAsync(executable: String, arguments: [String], extraEnv: [String: String] = [:], isRepair: Bool = false) -> Int32? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+        var env = buildSubprocessEnv()
+        for (k, v) in extraEnv { env[k] = v }
+        proc.environment = env
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        proc.terminationHandler = { [weak self] finished in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            if isRepair {
+                if self.activeRepairProcess === finished { self.activeRepairProcess = nil }
+            } else {
+                if self.activeProcess === finished { self.activeProcess = nil }
+            }
+            self.stateLock.unlock()
+        }
+        do {
+            try proc.run()
+            stateLock.lock()
+            if isRepair {
+                activeRepairProcess = proc
+            } else {
+                activeProcess = proc
+            }
+            stateLock.unlock()
+            return proc.processIdentifier
+        } catch {
+            log("DISPATCH_WATCHDOG 启动子进程失败 (\(executable)): \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    private func writeStallAlert(now: Date, pendingCount: Int, actionableCount: Int, stallSec: Int) {
+        let payload: [String: Any] = [
+            "detected_at": now.timeIntervalSince1970,
+            "detected_iso": ISO8601DateFormatter().string(from: now),
+            "stall_sec": stallSec,
+            "pending_count": pendingCount,
+            "actionable_count": actionableCount,
+            "actionable_ids": Array(lastActionableIds.prefix(20)),
+            "open_tasks": lastOpenCount,
+            "max_open": lastMaxOpen,
+            "state_dir": stateDir
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
+            let tmp = alertFilePath + ".tmp.\(getpid())"
+            if (try? data.write(to: URL(fileURLWithPath: tmp))) != nil {
+                _ = rename(tmp, alertFilePath)
+            }
+        }
+    }
+
+    @discardableResult
+    func tickIfNeeded(now: Date = Date(), quotaPaused: Bool, geminiRunning: Bool = true) -> DispatchWatchdogDecision {
+        let decision = evaluate(now: now, quotaPaused: quotaPaused)
+        let fm = FileManager.default
+        switch decision {
+        case .kick(let pendingCount, let actionableCount, let stallSec, let pruneZombieGuard):
+            lastKickAt = now
+            if pruneZombieGuard && fm.isExecutableFile(atPath: guardBinPath) {
+                let cmd = "\"\(guardBinPath)\" prune >/dev/null 2>&1; rm -f \"\(guardYieldFilePath)\"; \"\(queueBinPath)\" drain --min-idle 0 >/dev/null 2>&1"
+                if let pid = spawnAsync(executable: "/bin/sh", arguments: ["-c", cmd]) {
+                    log("DISPATCH_WATCHDOG_KICK 清理僵尸守卫锁并拉起 drain (pid=\(pid), pending=\(pendingCount), actionable=\(actionableCount), stall=\(stallSec)s, open=\(lastOpenCount)/\(lastMaxOpen))")
+                }
+            } else if fm.isExecutableFile(atPath: queueBinPath) {
+                try? fm.removeItem(atPath: guardYieldFilePath)
+                if let pid = spawnAsync(executable: queueBinPath, arguments: ["drain", "--min-idle", "0"]) {
+                    log("DISPATCH_WATCHDOG_KICK 检测到待派发积压且配额可用，主动拉起 drain (pid=\(pid), pending=\(pendingCount), actionable=\(actionableCount), stall=\(stallSec)s, open=\(lastOpenCount)/\(lastMaxOpen))")
+                }
+            }
+        case .heal(let pendingCount, let actionableCount, let stallSec):
+            lastHealAt = now
+            lastKickAt = now
+            if !geminiRunning {
+                let openTask = Process()
+                openTask.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                openTask.arguments = ["-g", "-a", "Gemini"]
+                try? openTask.run()
+            }
+            var parts: [String] = []
+            if fm.isExecutableFile(atPath: guardBinPath) {
+                parts.append("\"\(guardBinPath)\" prune >/dev/null 2>&1 || true")
+            }
+            parts.append("rm -f \"\(guardYieldFilePath)\"")
+            if fm.isExecutableFile(atPath: trackerBinPath) {
+                parts.append("\"\(trackerBinPath)\" patrol --no-ui --auto-reconcile >/dev/null 2>&1 || true")
+            }
+            if fm.isExecutableFile(atPath: queueBinPath) {
+                parts.append("\"\(queueBinPath)\" drain --min-idle 0 >/dev/null 2>&1 || true")
+            }
+            if let pid = spawnAsync(executable: "/bin/sh", arguments: ["-c", parts.joined(separator: "; ")]) {
+                log("DISPATCH_WATCHDOG_HEAL 持续停滞 \(stallSec)s，触发二级自愈(清锁+槽位对账+拉起drain, pid=\(pid), pending=\(pendingCount), actionable=\(actionableCount), geminiRunning=\(geminiRunning ? 1 : 0))")
+            }
+        case .fullCapacity(let openCount, let maxOpen, let needsReconcile):
+            if needsReconcile && fm.isExecutableFile(atPath: trackerBinPath) {
+                lastReconcileAt = now
+                if let pid = spawnAsync(executable: trackerBinPath, arguments: ["patrol", "--no-ui", "--auto-reconcile"]) {
+                    log("DISPATCH_WATCHDOG_RECONCILE 槽位满载(\(openCount)/\(maxOpen))超 \(Int(healSec))s，后台零UI回收僵尸槽位 (pid=\(pid))")
+                }
+            }
+        case .escalate(let pendingCount, let actionableCount, let stallSec):
+            lastEscalateAt = now
+            lastHealAt = now
+            lastKickAt = now
+            writeStallAlert(now: now, pendingCount: pendingCount, actionableCount: actionableCount, stallSec: stallSec)
+            let effectiveRepairCmd: String
+            if !repairCmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                effectiveRepairCmd = repairCmd
+            } else if fm.isExecutableFile(atPath: dispatchWatchdogRepairDefaultPath) {
+                effectiveRepairCmd = "\"\(dispatchWatchdogRepairDefaultPath)\""
+            } else {
+                effectiveRepairCmd = ""
+            }
+            if !effectiveRepairCmd.isEmpty && !hasActiveRepairChild() {
+                if let pid = spawnAsync(
+                    executable: "/bin/sh",
+                    arguments: ["-c", effectiveRepairCmd],
+                    extraEnv: ["GEMINI_STALL_ALERT_FILE": alertFilePath],
+                    isRepair: true
+                ) {
+                    log("DISPATCH_WATCHDOG_ESCALATE 持续停滞 \(stallSec)s，已写告警并触发自动修复脚本 (pid=\(pid), pending=\(pendingCount), actionable=\(actionableCount), alert=\(alertFilePath))")
+                }
+            } else {
+                log("DISPATCH_WATCHDOG_ESCALATE 持续停滞 \(stallSec)s，已写入告警快照 (pending=\(pendingCount), actionable=\(actionableCount), alert=\(alertFilePath))")
+            }
+        default:
+            break
+        }
+        return decision
+    }
 }
 
 final class AppHealthMonitor {
@@ -12827,6 +13609,96 @@ func runHealthAndMountSelfTest() -> Bool {
     check(
         h90FirstAcquired && h90SecondBlocked && h90ReacquiredAfterRelease,
         "H90 常驻守护单实例 flock(LOCK_EX|LOCK_NB) 排他互斥与释放后重获锁"
+    )
+
+    // H91-H93: DispatchQueueWatchdog 停滞监控、限额放行、僵尸守卫锁自愈与分级升级判定
+    let wdTmpDir = NSTemporaryDirectory() + "gemini-allow-watchdog-selftest-\(getpid())-\(UUID().uuidString)"
+    let wdFM = FileManager.default
+    let wdPending = wdTmpDir + "/dispatch-queue/pending"
+    let wdRunning = wdTmpDir + "/dispatch-queue/running"
+    let wdDone = wdTmpDir + "/dispatch-queue/done"
+    let wdFailed = wdTmpDir + "/dispatch-queue/failed"
+    let wdStop = wdTmpDir + "/STOP"
+    let wdIgnoreQuota = wdTmpDir + "/IGNORE_QUOTA"
+    defer { try? wdFM.removeItem(atPath: wdTmpDir) }
+    try? wdFM.createDirectory(atPath: wdPending, withIntermediateDirectories: true)
+    try? wdFM.createDirectory(atPath: wdRunning, withIntermediateDirectories: true)
+    try? wdFM.createDirectory(atPath: wdDone, withIntermediateDirectories: true)
+    try? wdFM.createDirectory(atPath: wdFailed, withIntermediateDirectories: true)
+    let wdNow = Date(timeIntervalSince1970: 1_800_000_000)
+    let wdJobJson = "{\"id\":\"q_wd_1\",\"kind\":\"dispatch\",\"dir\":\"/tmp/wd_repo\",\"model\":\"neon\",\"not_before\":0,\"depends_on\":[]}"
+    try? wdJobJson.write(toFile: wdPending + "/q_wd_1.json", atomically: true, encoding: .utf8)
+    try? "{\"max_open\":4,\"shared_monorepo_dirs\":[\"/tmp/wd_repo\"]}".write(toFile: wdTmpDir + "/queue-config.json", atomically: true, encoding: .utf8)
+    let wd = DispatchQueueWatchdog(
+        enabled: true,
+        checkIntervalSec: 1.0,
+        kickCooldownSec: 30.0,
+        healSec: 300.0,
+        escalateSec: 600.0,
+        escalateCooldownSec: 600.0,
+        stateDir: wdTmpDir,
+        stopFilePath: wdStop,
+        ignoreQuotaMarkerFile: wdIgnoreQuota,
+        queueBinPath: "/nonexistent/queue",
+        guardBinPath: "/nonexistent/guard",
+        trackerBinPath: "/nonexistent/tracker",
+        repairCmd: "",
+        realHome: wdTmpDir
+    )
+    let wdD1 = wd.evaluate(now: wdNow, quotaPaused: true, bypassCheckInterval: true)
+    let wdD2 = wd.evaluate(now: wdNow.addingTimeInterval(2), quotaPaused: false, bypassCheckInterval: true)
+    let wdD3 = wd.evaluate(now: wdNow.addingTimeInterval(310), quotaPaused: false, bypassCheckInterval: true)
+    let wdD4 = wd.evaluate(now: wdNow.addingTimeInterval(620), quotaPaused: false, bypassCheckInterval: true)
+    check(
+        wdD1 == .quotaPaused
+            && wdD2 == .kick(pendingCount: 1, actionableCount: 1, stallSec: 0, pruneZombieGuard: false)
+            && wdD3 == .heal(pendingCount: 1, actionableCount: 1, stallSec: 308)
+            && wdD4 == .escalate(pendingCount: 1, actionableCount: 1, stallSec: 618),
+        "H91 DispatchQueueWatchdog 限额期间静默放行，非限额停滞按 0s Kick -> 300s Heal -> 600s Escalate 分级触发"
+    )
+    // H92: 手动 STOP 静默 vs 僵尸 guard STOP 自动触发 pruneZombieGuard
+    try? "manual".write(toFile: wdStop, atomically: true, encoding: .utf8)
+    let wdManual = wd.evaluate(now: wdNow.addingTimeInterval(650), quotaPaused: false, bypassCheckInterval: true)
+    try? "{\"paused_by_guard\":true,\"tasks\":[{\"id\":\"z1\",\"expires_at\":1799999000}]}".write(toFile: wdTmpDir + "/gemini-dispatch-queue.json", atomically: true, encoding: .utf8)
+    let wdZombie = wd.evaluate(now: wdNow.addingTimeInterval(660), quotaPaused: false, bypassCheckInterval: true)
+    try? wdFM.removeItem(atPath: wdStop)
+    try? wdFM.removeItem(atPath: wdTmpDir + "/gemini-dispatch-queue.json")
+    check(
+        wdManual == .manualStop
+            && wdZombie == .kick(pendingCount: 1, actionableCount: 1, stallSec: 0, pruneZombieGuard: true),
+        "H92 DispatchQueueWatchdog 尊重人工 STOP 且能精确识别并自愈僵尸 guard STOP 锁"
+    )
+    // H93: 槽位满载进入 fullCapacity（不误报停滞），超 300s 触发零 UI 槽位对账
+    let fullLedger = "{\"tasks\":[" + (1...4).map { "{\"conversation_id\":\"c_\($0)\",\"closed\":false,\"worktree\":\"/tmp/other_\($0)\"}" }.joined(separator: ",") + "]}"
+    try? fullLedger.write(toFile: wdTmpDir + "/gemini-dispatched-tasks.json", atomically: true, encoding: .utf8)
+    let wdFull1 = wd.evaluate(now: wdNow.addingTimeInterval(700), quotaPaused: false, bypassCheckInterval: true)
+    let wdFull2 = wd.evaluate(now: wdNow.addingTimeInterval(1010), quotaPaused: false, bypassCheckInterval: true)
+    check(
+        wdFull1 == .fullCapacity(openCount: 4, maxOpen: 4, needsReconcile: false)
+            && wdFull2 == .fullCapacity(openCount: 4, maxOpen: 4, needsReconcile: true),
+        "H93 DispatchQueueWatchdog 满载槽位不误报停滞，超 300s 触发零 UI 槽位对账"
+    )
+
+    // H94: parseQuotaResetDate 精确提取中英文限额横幅解封时间
+    let tzSH = TimeZone(secondsFromGMT: 8 * 3600)!
+    var calSH = Calendar(identifier: .gregorian)
+    calSH.timeZone = tzSH
+    let refNow = calSH.date(from: DateComponents(timeZone: tzSH, year: 2026, month: 12, day: 25, hour: 13, minute: 20, second: 0))!
+    let expected1634 = calSH.date(from: DateComponents(timeZone: tzSH, year: 2026, month: 12, day: 25, hour: 16, minute: 34, second: 0))!
+    let rEn1 = parseQuotaResetDate(from: "Limit resets 25 December at 4:34 pm", now: refNow, timeZone: tzSH)
+    let rEn2 = parseQuotaResetDate(from: "You've reached your usage limit. Tasks will be available again at 16:34.", now: refNow, timeZone: tzSH)
+    let rZh1 = parseQuotaResetDate(from: "已达到用量上限，将于 12月25日 16:34 恢复", now: refNow, timeZone: tzSH)
+    let rZh2 = parseQuotaResetDate(from: "限额将于 下午4:34 恢复", now: refNow, timeZone: tzSH)
+    let rRel = parseQuotaResetDate(from: "Try again in 2 hours 30 minutes", now: refNow, timeZone: tzSH)
+    let rNil = parseQuotaResetDate(from: "Something went wrong, please retry", now: refNow, timeZone: tzSH)
+    check(
+        rEn1 == expected1634
+            && rEn2 == expected1634
+            && rZh1 == expected1634
+            && rZh2 == expected1634
+            && rRel == refNow.addingTimeInterval(2.5 * 3600)
+            && rNil == nil,
+        "H94 parseQuotaResetDate 精确解析中英文限额横幅与相对冷却时间"
     )
 
     if failures.isEmpty {
@@ -14471,6 +15343,7 @@ var lastTickScanMaxSec: Double = 0
 var lastTickHadAction = false
 var lastTickChatWinCount = 0
 let appHealthMonitor = AppHealthMonitor()
+let dispatchWatchdog = DispatchQueueWatchdog()
 let fileEventMonitor = FileEventWakeupMonitor()
 let powerAssertionManager = PowerAssertionManager()
 let configuredKeepAwakeMode = parseKeepAwakeMode(keepAwakeModeRaw)
@@ -14496,6 +15369,11 @@ while true {
             paused = true
             if pausedStartedAt == nil { pausedStartedAt = Date() }
         }
+        _ = dispatchWatchdog.tickIfNeeded(
+            now: Date(),
+            quotaPaused: isQuotaPaused(now: Date()),
+            geminiRunning: true
+        )
         Thread.sleep(forTimeInterval: 0.5)
         continue
     }
@@ -15700,6 +16578,11 @@ while true {
         }
     }
     ticks += 1
+    _ = dispatchWatchdog.tickIfNeeded(
+        now: Date(),
+        quotaPaused: isQuotaPaused(now: Date()),
+        geminiRunning: !targetApps().isEmpty
+    )
     if ticks % 30 == 0 {
         powerAssertionManager.sync(
             mode: configuredKeepAwakeMode,

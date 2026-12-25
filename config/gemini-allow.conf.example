@@ -198,3 +198,15 @@ KEEP_AWAKE_AC_ONLY=1
 # === 崩溃转储核验自动后台拉起（绝不误拦用户 Cmd+Q 手动退出） ===
 # 当运行中的 Gemini.app 异常闪退且 90s 内生成新的 DiagnosticReports/Crashpad 崩溃转储时，自动以 `open -g -a Gemini` 后台拉起恢复（30 分钟内最多 3 次，默认开启 1）。
 AUTO_RELAUNCH_ON_CRASH=1
+
+# ---------------------------------------------------------------------------
+# 派发队列主动防停滞看门狗（除限额暂停与满载槽位外，持续保障队列不停滞并吃满额度）
+# ---------------------------------------------------------------------------
+DISPATCH_WATCHDOG_ENABLED=1
+DISPATCH_WATCHDOG_CHECK_SEC=15
+DISPATCH_WATCHDOG_KICK_COOLDOWN_SEC=35
+DISPATCH_WATCHDOG_HEAL_SEC=300
+DISPATCH_WATCHDOG_ESCALATE_SEC=600
+DISPATCH_WATCHDOG_ESCALATE_COOLDOWN_SEC=600
+# 10 分钟持续停滞且二级自愈未恢复时触发的修复命令（留空时自动调用 ~/.local/bin/gemini-dispatch-watchdog-repair）
+DISPATCH_WATCHDOG_REPAIR_CMD=

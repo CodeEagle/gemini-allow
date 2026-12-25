@@ -95,6 +95,10 @@ ln -sfn "$NEW_SKILL_DIR/scripts/gemini_task_tracker.py" "$LOCAL_BIN/gemini-task-
 if [ -f "$NEW_SKILL_DIR/scripts/gemini_dispatch_mcp.py" ]; then
   ln -sfn "$NEW_SKILL_DIR/scripts/gemini_dispatch_mcp.py" "$LOCAL_BIN/gemini-dispatch-mcp"
 fi
+if [ -f "$ROOT_DIR/scripts/dispatch-watchdog-repair.sh" ]; then
+  chmod +x "$ROOT_DIR/scripts/dispatch-watchdog-repair.sh"
+  ln -sfn "$ROOT_DIR/scripts/dispatch-watchdog-repair.sh" "$LOCAL_BIN/gemini-dispatch-watchdog-repair"
+fi
 
 echo "==> [4/6] 检查原生 AX 主引擎 (gemini-allow) 与可选显式 cua 兼容后端"
 if [ -x "$LOCAL_BIN/gemini-allow" ]; then
@@ -126,7 +130,7 @@ if [[ "$SYNC_ONLY" -eq 1 ]]; then
 fi
 
 echo "==> [6/6] 安装 LaunchAgent (--backend auto: 纯原生 AX 闭环) 并验收状态"
-"$LOCAL_BIN/gemini-dispatch-queue" install-launchd --interval 30 --max-open 7 --min-idle 3 --backend auto
+"$LOCAL_BIN/gemini-dispatch-queue" install-launchd --interval 30 --max-open 7 --min-idle 0 --backend auto
 "$LOCAL_BIN/gemini-dispatch-queue" status
 
 echo ""

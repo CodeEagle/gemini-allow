@@ -7107,6 +7107,36 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                 self.assertIn("quota_exhausted", s2["blocked_by"], s2)
                 self.assertEqual(s2["processed"], [], s2)
 
+    def test_shared_monorepo_dirs_and_native_ax_idle_bypass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            monorepo = Path(tmp) / "mono"
+            isolated = Path(tmp) / "iso"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            monorepo.mkdir(parents=True, exist_ok=True)
+            isolated.mkdir(parents=True, exist_ok=True)
+            (state_dir / "queue-config.json").write_text(
+                json.dumps({"shared_monorepo_dirs": [str(monorepo)], "allow_cua_fallback": False}),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}, clear=False):
+                root = q.queue_root()
+                q.ensure_dirs(root)
+                mono_job = {"id": "q_mono", "kind": "dispatch", "dir": str(monorepo), "not_before": 0, "depends_on": []}
+                iso_job = {"id": "q_iso", "kind": "dispatch", "dir": str(isolated), "not_before": 0, "depends_on": []}
+                q.write_json_atomic(q.job_file(root, "pending", "q_mono"), mono_job)
+                q.write_json_atomic(q.job_file(root, "pending", "q_iso"), iso_job)
+                open_dirs = {q.norm_dir(str(monorepo)), q.norm_dir(str(isolated))}
+                ready, skipped = q.eligible_jobs(root, q.Options(executor=lambda *a: (0, "{}")), open_dirs, allow_dispatch=True)
+                self.assertEqual([j["id"] for j in ready], ["q_mono"])
+                self.assertEqual(skipped.get("q_iso"), "worktree_busy")
+
+                # Pure-background native-ax bypasses idle gate when executor is None; custom executor still enforces min_idle
+                self.assertTrue(q._should_bypass_idle_gate_for_native_ax(q.Options(backend="auto", min_idle=3.0, executor=None)))
+                self.assertTrue(q._should_bypass_idle_gate_for_native_ax(q.Options(backend="native-ax", min_idle=3.0, executor=None)))
+                self.assertFalse(q._should_bypass_idle_gate_for_native_ax(q.Options(backend="cua", min_idle=3.0, executor=None)))
+                self.assertFalse(q._should_bypass_idle_gate_for_native_ax(q.Options(backend="auto", min_idle=3.0, executor=lambda *a: (0, "{}"))))
+
 
 if __name__ == "__main__":
     unittest.main()

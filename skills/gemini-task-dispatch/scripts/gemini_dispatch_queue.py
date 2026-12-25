@@ -562,6 +562,19 @@ def load_runtime_config() -> dict[str, Any]:
         out.pop("allow_cua_fallback", None)
     if "allow_screen_locked" in out and not isinstance(out.get("allow_screen_locked"), bool):
         out.pop("allow_screen_locked", None)
+    if "shared_monorepo_dirs" in out:
+        raw_sdirs = out.get("shared_monorepo_dirs")
+        if isinstance(raw_sdirs, (list, tuple)):
+            norm_sdirs = []
+            for item in raw_sdirs:
+                s = str(item or "").strip()
+                if s:
+                    nd = norm_dir(s)
+                    if nd and nd not in norm_sdirs:
+                        norm_sdirs.append(nd)
+            out["shared_monorepo_dirs"] = norm_sdirs
+        else:
+            out.pop("shared_monorepo_dirs", None)
     for mkey in ("default_model", "default_review_model"):
         if mkey in out:
             try:
@@ -573,6 +586,31 @@ def load_runtime_config() -> dict[str, Any]:
             else:
                 out.pop(mkey, None)
     return out
+
+
+def resolve_effective_shared_monorepo_dirs(*, ignore_runtime_config: bool = False) -> set[str]:
+    if ignore_runtime_config:
+        return set()
+    cfg = load_runtime_config()
+    raw = cfg.get("shared_monorepo_dirs")
+    if not isinstance(raw, (list, tuple)):
+        return set()
+    return {norm_dir(str(d)) for d in raw if str(d or "").strip()}
+
+
+def _should_bypass_idle_gate_for_native_ax(opts: "Options") -> bool:
+    """Pure-background native-ax (--no-focus-steal) never steals focus/cursor/clipboard,
+    so global macOS HIDIdleTime should not starve task dispatch while the user works."""
+    if opts.executor is not None:
+        return False
+    if os.environ.get("GEMINI_QUEUE_ENFORCE_IDLE_FOR_NATIVE_AX", "").strip().lower() in ("1", "true", "yes", "on"):
+        return False
+    ignore_rc = bool(getattr(opts, "ignore_runtime_config", False))
+    eff_backend = resolve_effective_backend(opts.backend, ignore_runtime_config=ignore_rc)
+    if eff_backend not in ("auto", "native-ax"):
+        return False
+    allow_cua, _ = resolve_effective_allow_cua_fallback(ignore_runtime_config=ignore_rc)
+    return not allow_cua
 
 
 def resolve_effective_task_model(
@@ -2944,6 +2982,7 @@ def eligible_jobs(
     busy = running_dirs | open_dirs
     active_model_blocks = load_active_model_blocks(now=now)
     ignore_rc = bool(getattr(opts, "ignore_runtime_config", False))
+    shared_monorepo_dirs = resolve_effective_shared_monorepo_dirs(ignore_runtime_config=ignore_rc)
     ready: list[dict[str, Any]] = []
     skipped: dict[str, str] = {}
     pending = sorted(
@@ -2982,7 +3021,7 @@ def eligible_jobs(
             elif opts.executor is None and target_dir and not resolve_execution_mount_dir(job):
                 skipped[jid] = "dir_not_ready"
                 continue
-            if target_dir in busy:
+            if target_dir in busy and target_dir not in shared_monorepo_dirs:
                 skipped[jid] = "worktree_busy"
                 continue
         ready.append(job)
@@ -12677,7 +12716,11 @@ def drain(opts: Options) -> dict[str, Any]:
                     elif any(str(v).startswith("model_blocked:") for v in skipped.values()):
                         summary["blocked_by"] = sorted({str(v) for v in skipped.values() if str(v).startswith("model_blocked:")})
                     break
-                if opts.min_idle > 0 and probe_idle_seconds() < opts.min_idle:
+                if (
+                    opts.min_idle > 0
+                    and not _should_bypass_idle_gate_for_native_ax(opts)
+                    and probe_idle_seconds() < opts.min_idle
+                ):
                     ready = [j for j in ready if j.get("urgent") or job_kind(j) in ("rename", "delete")]
                     if not ready:
                         summary["blocked_by"] = [f"user_active(idle<{opts.min_idle:.0f}s)"]
