@@ -1448,6 +1448,30 @@ def _coerce_ts(value: Any) -> float:
     return 0.0
 
 
+def _coerce_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if val != val or val in (float("inf"), float("-inf")):
+            return default
+        return int(val)
+    s = str(val).strip()
+    if not s:
+        return default
+    try:
+        return int(s)
+    except ValueError:
+        try:
+            f = float(s)
+            if f != f or f in (float("inf"), float("-inf")):
+                return default
+            return int(f)
+        except ValueError:
+            return default
+
+
 def _format_board_ts(ts: Any) -> str:
     val = _coerce_ts(ts)
     if val <= 0.0:
@@ -1518,11 +1542,15 @@ def _extract_chain_latest_summary(chain: dict[str, Any]) -> str:
     return ""
 
 
-def _resolve_board_markdown_targets(state_dir: Path, markdown_paths: list[str | Path] | None) -> list[Path]:
+def _resolve_board_markdown_targets(
+    state_dir: Path,
+    markdown_paths: str | Path | list[str | Path] | None,
+) -> list[Path]:
     if markdown_paths is not None:
+        raw_paths = [markdown_paths] if isinstance(markdown_paths, (str, Path)) else list(markdown_paths)
         targets: list[Path] = []
         seen: set[Path] = set()
-        for p in markdown_paths:
+        for p in raw_paths:
             cand = Path(p).expanduser()
             res = cand.resolve()
             if res not in seen:
@@ -1535,6 +1563,11 @@ def _resolve_board_markdown_targets(state_dir: Path, markdown_paths: list[str | 
     real_home = _resolve_real_user_home()
     default_real_state = (real_home / ".local" / "state" / "gemini-dispatch").resolve()
     is_default_real = state_dir.resolve() == default_real_state
+    env_qroot = (os.environ.get("GEMINI_DISPATCH_QUEUE_ROOT") or "").strip()
+    if env_qroot:
+        qroot_res = Path(env_qroot).expanduser().resolve()
+        if qroot_res != default_real_state and not str(qroot_res).startswith(str(default_real_state) + os.sep):
+            is_default_real = False
 
     env_mirror = os.environ.get("GEMINI_TASK_BOARD_MIRROR")
     if env_mirror is not None:
@@ -1763,7 +1796,7 @@ def _render_task_board_markdown(board: dict[str, Any]) -> str:
 def sync_task_board(
     state_dir: str | Path | None = None,
     *,
-    markdown_paths: list[str | Path] | None = None,
+    markdown_paths: str | Path | list[str | Path] | None = None,
     json_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Aggregate local task state (ledger, dispatch-queue, review-chains) and atomically write TASKS.md & tasks-board.json."""
@@ -1829,10 +1862,21 @@ def sync_task_board(
 
     # 2. Read dispatch-queue/pending/*.json (read-only, fault-tolerant)
     queue_base = sdir / "dispatch-queue"
-    env_qdir = (os.environ.get("GEMINI_DISPATCH_QUEUE_DIR") or os.environ.get("GEMINI_QUEUE_DIR") or "").strip()
-    if env_qdir and not queue_base.is_dir():
+    env_qdir = (
+        os.environ.get("GEMINI_DISPATCH_QUEUE_ROOT")
+        or os.environ.get("GEMINI_DISPATCH_QUEUE_DIR")
+        or os.environ.get("GEMINI_QUEUE_DIR")
+        or ""
+    ).strip()
+    if env_qdir:
         cand_q = Path(env_qdir).expanduser()
-        if cand_q.is_dir() and (sdir.resolve() == get_paths()["state_dir"].resolve() or str(cand_q.resolve()).startswith(str(sdir.resolve()) + os.sep)):
+        cand_res = cand_q.resolve()
+        sdir_res = sdir.resolve()
+        if cand_q.is_dir() and (
+            sdir_res == get_paths()["state_dir"].resolve()
+            or cand_res == sdir_res
+            or str(cand_res).startswith(str(sdir_res) + os.sep)
+        ):
             queue_base = cand_q
     pending_dispatch: list[dict[str, Any]] = []
     pending_housekeeping: list[dict[str, Any]] = []
@@ -1854,7 +1898,7 @@ def sync_task_board(
                 "kind": kind,
                 "project": proj,
                 "title": clean_title,
-                "priority": int(job.get("priority") or 0) if not isinstance(job.get("priority"), bool) else 0,
+                "priority": _coerce_int(job.get("priority"), 0),
                 "urgent": bool(job.get("urgent")),
                 "model": str(job.get("model") or "").strip(),
                 "dir": str(job.get("dir") or "").strip(),
@@ -1925,8 +1969,8 @@ def sync_task_board(
             rc_rec = {
                 "chain_id": str(chain["chain_id"]).strip(),
                 "status": rc_status,
-                "round": int(chain.get("round") or 1),
-                "max_review_rounds": int(chain.get("max_review_rounds") or 3),
+                "round": _coerce_int(chain.get("round"), 1),
+                "max_review_rounds": _coerce_int(chain.get("max_review_rounds"), 3),
                 "project": proj,
                 "title": clean_title,
                 "active_title": str(chain.get("active_title") or clean_title).strip(),

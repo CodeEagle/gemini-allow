@@ -7573,10 +7573,158 @@ class WorktreeBusyFixTests(unittest.TestCase):
         ready_ids = [j["id"] for j in ready]
         self.assertEqual(
             ready_ids,
-            ["q_disp_ready", "q_ren_dep", "q_ren_normal", "q_ren_periodic", "q_del_bg"],
+            ["q_ren_dep", "q_disp_ready", "q_ren_normal", "q_ren_periodic", "q_del_bg"],
             f"skipped={skipped}",
         )
         self.assertEqual(skipped.get("q_disp_waiting"), "waiting_for:q_ren_dep")
+
+    def test_queue_priority_no_inversion_for_high_prio_dispatch_dep_and_urgent_delete(self) -> None:
+        wt_hi = Path(self.tmp.name) / "wt_hi_dep"
+        wt_lo = Path(self.tmp.name) / "wt_lo_ready"
+        wt_hi.mkdir(parents=True, exist_ok=True)
+        wt_lo.mkdir(parents=True, exist_ok=True)
+
+        now = time.time()
+        jobs = [
+            # High-priority dispatch waiting on R_dep (which itself has priority=0)
+            {
+                "id": "q_disp_hi",
+                "kind": "dispatch",
+                "title": "[进行中][Demo]高优审查交接任务",
+                "dir": str(wt_hi),
+                "prompt": "high prio work",
+                "priority": 50,
+                "urgent": False,
+                "created_at": now - 5,
+                "depends_on": ["q_ren_dep_for_hi"],
+                "history": [],
+            },
+            {
+                "id": "q_ren_dep_for_hi",
+                "kind": "rename",
+                "conversation_id": "c_dep_hi",
+                "title": "[已完成][Demo]高优任务前置归档",
+                "owner": "review",
+                "priority": 0,
+                "urgent": False,
+                "created_at": now - 4,
+                "depends_on": [],
+                "history": [],
+            },
+            # Unrelated ready low-priority dispatch enqueued earlier
+            {
+                "id": "q_disp_lo",
+                "kind": "dispatch",
+                "title": "[进行中][Demo]低优普通任务",
+                "dir": str(wt_lo),
+                "prompt": "low prio work",
+                "priority": 0,
+                "urgent": False,
+                "created_at": now - 100,
+                "depends_on": [],
+                "history": [],
+            },
+            # Urgent delete (even with default low numeric priority=-100)
+            {
+                "id": "q_del_urgent",
+                "kind": "delete",
+                "match_title": "[阻塞][Demo]加急清理会话",
+                "priority": -100,
+                "urgent": True,
+                "created_at": now - 1,
+                "depends_on": [],
+                "history": [],
+            },
+            # Periodic reconcile rename and non-urgent background delete
+            {
+                "id": "q_ren_periodic_2",
+                "kind": "rename",
+                "conversation_id": "c_p2",
+                "title": "[已完成][Demo]定期对账改名2",
+                "owner": "sidebar-reconcile",
+                "priority": 50,
+                "urgent": False,
+                "created_at": now - 200,
+                "depends_on": [],
+                "history": [],
+            },
+            {
+                "id": "q_del_bg_2",
+                "kind": "delete",
+                "match_title": "[已完成][Demo]非加急后台清理",
+                "priority": 999,
+                "urgent": False,
+                "created_at": now - 300,
+                "depends_on": [],
+                "history": [],
+            },
+        ]
+        for j in jobs:
+            q.write_json_atomic(q.job_file(self.root, "pending", j["id"]), j)
+
+        ready, skipped = q.eligible_jobs(self.root, q.Options(max_open=10), set())
+        ready_ids = [j["id"] for j in ready]
+        # 1. Urgent delete beats non-urgent tasks and periodic reconcile rename
+        # 2. q_ren_dep_for_hi inherits prio=50 from q_disp_hi and beats q_disp_lo (no priority inversion)
+        # 3. Non-urgent delete stays last
+        self.assertEqual(
+            ready_ids,
+            ["q_del_urgent", "q_ren_dep_for_hi", "q_disp_lo", "q_ren_periodic_2", "q_del_bg_2"],
+            f"skipped={skipped}",
+        )
+        self.assertEqual(skipped.get("q_disp_hi"), "waiting_for:q_ren_dep_for_hi")
+
+    def test_sync_task_board_silently_isolated_when_only_queue_root_set(self) -> None:
+        parser = q.build_parser()
+        with tempfile.TemporaryDirectory() as iso_tmp:
+            iso_root = Path(iso_tmp) / "dispatch-queue"
+            proj_dir = Path(iso_tmp) / "repo_iso"
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            written_paths: list[Path] = []
+            orig_atomic_write = q.tracker._atomic_write_text
+
+            def _spy_atomic_write(path: Path, text: str) -> None:
+                written_paths.append(Path(path).resolve())
+                return orig_atomic_write(path, text)
+
+            real_home = q.tracker._resolve_real_user_home()
+            real_state = (real_home / ".local" / "state" / "gemini-dispatch").resolve()
+            real_mirror = (real_home / "tasks" / "TASKS.md").resolve()
+
+            env_patch = {"GEMINI_DISPATCH_QUEUE_ROOT": str(iso_root)}
+            with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch.object(
+                q.tracker, "_atomic_write_text", side_effect=_spy_atomic_write
+            ):
+                os.environ.pop("GEMINI_DISPATCH_STATE_DIR", None)
+                os.environ.pop("GEMINI_TASK_BOARD_MIRROR", None)
+                rc_add, add_out = q.cmd_add(
+                    parser.parse_args(
+                        [
+                            "add",
+                            "--title",
+                            "[进行中][Demo]仅QUEUE_ROOT隔离校验",
+                            "--dir",
+                            str(proj_dir),
+                            "--prompt",
+                            "iso task",
+                            "--owner",
+                            "test",
+                            "--no-home",
+                            "--no-cleanup-terminal",
+                        ]
+                    )
+                )
+
+            self.assertEqual(rc_add, 0, add_out)
+            self.assertTrue(written_paths, "expected board files to be written inside iso_tmp")
+            iso_base = Path(iso_tmp).resolve()
+            for wp in written_paths:
+                self.assertTrue(
+                    str(wp).startswith(str(iso_base) + os.sep),
+                    f"board write escaped temp dir: {wp}",
+                )
+                self.assertNotEqual(wp, real_mirror)
+                self.assertFalse(str(wp).startswith(str(real_state) + os.sep))
 
     def test_queue_mutations_auto_sync_task_board(self) -> None:
         parser = q.build_parser()

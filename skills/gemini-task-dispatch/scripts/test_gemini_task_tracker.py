@@ -913,6 +913,93 @@ class LockKeyAndStaleReconcileTests(unittest.TestCase):
         self.assertTrue(custom_js.exists())
         self.assertIn("保存账本自动刷新看板", custom_md.read_text(encoding="utf-8"))
 
+    def test_sync_task_board_fault_tolerant_malformed_ints_and_single_markdown_path(self):
+        import gemini_task_tracker as tracker
+
+        state_dir = Path(self.tmp.name)
+        pending_dir = state_dir / "dispatch-queue" / "pending"
+        rc_dir = state_dir / "review-chains"
+        pending_dir.mkdir(parents=True, exist_ok=True)
+        rc_dir.mkdir(parents=True, exist_ok=True)
+
+        # Malformed numeric fields: strings and bools must never crash board sync
+        (pending_dir / "q_bad_prio.json").write_text(
+            json.dumps(
+                {
+                    "id": "q_bad_prio",
+                    "kind": "dispatch",
+                    "title": "[进行中][Demo]损坏优先级测试",
+                    "priority": "bad",
+                    "created_at": 1700000100,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (rc_dir / "rc_bad_round.json").write_text(
+            json.dumps(
+                {
+                    "chain_id": "rc_bad_round",
+                    "status": "reviewing",
+                    "round": "R1",
+                    "max_review_rounds": True,
+                    "base_title": "[进行中][Demo]损坏轮次测试",
+                    "updated_at": 1700000200,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        single_md_str = str(state_dir / "single_str_board.md")
+        single_md_path = state_dir / "single_path_board.md"
+        res_str = tracker.sync_task_board(state_dir, markdown_paths=single_md_str)
+        res_path = tracker.sync_task_board(state_dir, markdown_paths=single_md_path)
+
+        self.assertTrue(Path(single_md_str).exists())
+        self.assertTrue(single_md_path.exists())
+        self.assertEqual(res_str["markdown_paths"], [single_md_str])
+        self.assertEqual(res_path["markdown_paths"], [str(single_md_path)])
+        board_data = json.loads((state_dir / "tasks-board.json").read_text(encoding="utf-8"))
+        self.assertEqual(board_data["in_progress"]["pending_dispatch"][0]["priority"], 0)
+        self.assertEqual(board_data["in_progress"]["active_review_chains"][0]["round"], 1)
+        self.assertEqual(board_data["in_progress"]["active_review_chains"][0]["max_review_rounds"], 3)
+
+    def test_sync_task_board_recognizes_queue_root_and_blocks_real_mirror(self):
+        from unittest import mock
+        import gemini_task_tracker as tracker
+
+        state_dir = Path(self.tmp.name)
+        custom_qroot = state_dir / "custom-queue-root"
+        (custom_qroot / "pending").mkdir(parents=True, exist_ok=True)
+        (custom_qroot / "pending" / "q_from_root.json").write_text(
+            json.dumps(
+                {
+                    "id": "q_from_root",
+                    "kind": "dispatch",
+                    "title": "[进行中][Demo]来自QUEUE_ROOT的排队任务",
+                    "priority": 10,
+                    "created_at": 1700000300,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        env = dict(self.env)
+        env["GEMINI_DISPATCH_QUEUE_ROOT"] = str(custom_qroot)
+        env.pop("GEMINI_TASK_BOARD_MIRROR", None)
+        with mock.patch.dict(os.environ, env, clear=True):
+            tracker.sync_task_board(state_dir)
+            board_data = json.loads((state_dir / "tasks-board.json").read_text(encoding="utf-8"))
+            titles = [j["title"] for j in board_data["in_progress"]["pending_dispatch"]]
+            self.assertIn("[进行中][Demo]来自QUEUE_ROOT的排队任务", titles)
+
+            # Even if called with real default state dir while GEMINI_DISPATCH_QUEUE_ROOT points to tmp,
+            # _resolve_board_markdown_targets must NEVER include real ~/tasks/TASKS.md
+            real_home = tracker._resolve_real_user_home()
+            default_real_state = real_home / ".local" / "state" / "gemini-dispatch"
+            targets = tracker._resolve_board_markdown_targets(default_real_state, None)
+            real_mirror = (real_home / "tasks" / "TASKS.md").resolve()
+            self.assertNotIn(real_mirror, [t.resolve() for t in targets])
+
 
 if __name__ == "__main__":
     unittest.main()

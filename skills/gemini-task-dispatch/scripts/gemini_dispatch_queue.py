@@ -273,8 +273,18 @@ def _sync_task_board_silently() -> None:
     if tracker is None or not hasattr(tracker, "sync_task_board"):
         return
     with contextlib.suppress(Exception):
-        with _with_tracker_state_dir():
-            tracker.sync_task_board(state_dir_path())
+        base_dir = _diag_base_dir()
+        prev = os.environ.get("GEMINI_DISPATCH_STATE_DIR")
+        target = str(base_dir)
+        if prev != target:
+            os.environ["GEMINI_DISPATCH_STATE_DIR"] = target
+        try:
+            tracker.sync_task_board(base_dir)
+        finally:
+            if prev is None:
+                os.environ.pop("GEMINI_DISPATCH_STATE_DIR", None)
+            else:
+                os.environ["GEMINI_DISPATCH_STATE_DIR"] = prev
 
 
 def skill_md_path() -> Path:
@@ -3390,42 +3400,66 @@ def eligible_jobs(
     skipped: dict[str, str] = {}
     pending_raw = list_jobs(root, "pending")
     pending_by_id = {str(j.get("id") or ""): j for j in pending_raw if j.get("id")}
-    dispatch_dep_ids: set[str] = set()
-    dep_frontier = [
-        dep
-        for j in pending_raw
-        if job_kind(j) == "dispatch"
-        for dep in _clean_depends_on(j.get("depends_on"))
-    ]
-    while dep_frontier:
-        dep_id = dep_frontier.pop()
-        if not dep_id or dep_id in dispatch_dep_ids:
+    # Propagate effective urgency, priority, and enqueue time from dependent dispatch jobs
+    # down through transitive depends_on chains to prevent priority inversion.
+    dispatch_dep_boost: dict[str, tuple[bool, int, float]] = {}
+    for j in pending_raw:
+        if job_kind(j) != "dispatch":
             continue
-        dispatch_dep_ids.add(dep_id)
-        dep_job = pending_by_id.get(dep_id)
-        if dep_job:
-            for next_dep in _clean_depends_on(dep_job.get("depends_on")):
-                if next_dep and next_dep not in dispatch_dep_ids:
-                    dep_frontier.append(next_dep)
+        d_urgent = bool(j.get("urgent"))
+        d_prio = int(j.get("priority", 0))
+        d_created = float(j.get("created_at", 0))
+        seen_deps: set[str] = set()
+        dep_stack = list(_clean_depends_on(j.get("depends_on")))
+        while dep_stack:
+            dep_id = dep_stack.pop()
+            if not dep_id or dep_id in seen_deps:
+                continue
+            seen_deps.add(dep_id)
+            prev_boost = dispatch_dep_boost.get(dep_id)
+            cand_rank = (0 if d_urgent else 1, -d_prio, d_created)
+            if prev_boost is None:
+                dispatch_dep_boost[dep_id] = (d_urgent, d_prio, d_created)
+            else:
+                prev_rank = (0 if prev_boost[0] else 1, -prev_boost[1], prev_boost[2])
+                if cand_rank < prev_rank:
+                    dispatch_dep_boost[dep_id] = (d_urgent, d_prio, d_created)
+            dep_job = pending_by_id.get(dep_id)
+            if dep_job:
+                for next_dep in _clean_depends_on(dep_job.get("depends_on")):
+                    if next_dep and next_dep not in seen_deps:
+                        dep_stack.append(next_dep)
 
-    def _pending_sort_key(j: dict[str, Any]) -> tuple[int, int, int, float]:
+    def _pending_sort_key(j: dict[str, Any]) -> tuple[int, int, int, int, float]:
         kind = job_kind(j)
         jid = str(j.get("id") or "")
-        if kind == "dispatch":
-            tier, sub_tier = 0, 0
-        elif jid in dispatch_dep_ids:
-            tier, sub_tier = 0, 1
-        elif kind == "rename":
+        own_urgent = bool(j.get("urgent"))
+        own_prio = int(j.get("priority", 0))
+        own_created = float(j.get("created_at", 0))
+        boost = dispatch_dep_boost.get(jid)
+        if kind == "dispatch" or boost is not None:
+            tier = 0
+            if boost is not None:
+                b_urgent, b_prio, b_created = boost
+                eff_urgent = own_urgent or b_urgent
+                eff_prio = max(own_prio, b_prio)
+                eff_created = min(own_created, b_created)
+                sub_tier = 0
+            else:
+                eff_urgent = own_urgent
+                eff_prio = own_prio
+                eff_created = own_created
+                sub_tier = 1
+            return (tier, 0 if eff_urgent else 1, -eff_prio, sub_tier, eff_created)
+        if kind == "delete" and own_urgent:
+            return (0, 0, -own_prio, 2, own_created)
+        if kind == "rename":
             is_periodic_reconcile = str(j.get("owner") or "").strip() == "sidebar-reconcile"
-            tier, sub_tier = 1, (1 if is_periodic_reconcile else 0)
-        else:
-            tier, sub_tier = JOB_KIND_PRIORITY_TIER.get(kind, 2), 0
-        return (
-            tier,
-            sub_tier,
-            -int(j.get("priority", 0)),
-            float(j.get("created_at", 0)),
-        )
+            tier = 2 if is_periodic_reconcile else 1
+            return (tier, 0 if own_urgent else 1, -own_prio, 0, own_created)
+        base_tier = JOB_KIND_PRIORITY_TIER.get(kind, 2)
+        tier = 3 if kind == "delete" else (base_tier + 1)
+        return (tier, 0 if own_urgent else 1, -own_prio, 0, own_created)
 
     pending = sorted(pending_raw, key=_pending_sort_key)
     for job in pending:
