@@ -10470,6 +10470,10 @@ func shouldResyncExhaustedQuotaState(
     return now.timeIntervalSince(lastResyncAt) >= minIntervalSec
 }
 
+func shouldTriggerPostQuotaAllowSweep(wasQuotaPaused: Bool, isQuotaPaused: Bool) -> Bool {
+    return wasQuotaPaused && !isQuotaPaused
+}
+
 func logQuotaPauseThrottled(now: Date = Date()) {
     if now.timeIntervalSince(lastQuotaPauseLog) >= 60.0 {
         lastQuotaPauseLog = now
@@ -13736,6 +13740,13 @@ func runHealthAndMountSelfTest() -> Bool {
             && mUnrelated == "/Volumes/OtherDisk/SomeRepo",
         "H95 未注册子 worktree 自动收敛到已授权安全父目录，精确目录与未覆盖目录保持不变"
     )
+    check(
+        shouldTriggerPostQuotaAllowSweep(wasQuotaPaused: true, isQuotaPaused: false)
+            && !shouldTriggerPostQuotaAllowSweep(wasQuotaPaused: false, isQuotaPaused: false)
+            && !shouldTriggerPostQuotaAllowSweep(wasQuotaPaused: true, isQuotaPaused: true)
+            && !shouldTriggerPostQuotaAllowSweep(wasQuotaPaused: false, isQuotaPaused: true),
+        "H96 限额状态从暂停恢复为可用时精确触发一次待允许会话补扫"
+    )
 
     if failures.isEmpty {
         print("selftest-health: \(checks) checks PASSED")
@@ -15370,6 +15381,22 @@ var scanCount = 0
 var lastBackupDismissByPid: [Int32: Date] = [:]
 var lastCrossChatSwitchAt: Date = .distantPast
 var postResumeSettleUntil: Date = .distantPast
+var wasQuotaPausedInDaemon = false
+var postQuotaAllowSweepUntil: Date = .distantPast
+func triggerPostQuotaAllowSweep(now: Date, reason: String) {
+    sessionAttempts.removeAll()
+    inspectedFlagWatermark.removeAll()
+    inspectedIdleConv.removeAll()
+    lastPress.removeAll()
+    lastAllowPressByConvId.removeAll()
+    lastCrossChatSwitchAt = .distantPast
+    postResumeSettleUntil = .distantPast
+    postQuotaAllowSweepUntil = now.addingTimeInterval(90.0)
+    if lastBurstUntil < now.addingTimeInterval(30.0) {
+        lastBurstUntil = now.addingTimeInterval(30.0)
+    }
+    log("LIMIT_ALLOW_SWEEP 限额已恢复(\(reason))，清空待允许冷却并立即扫点等待允许会话")
+}
 var hasSeenGeminiRunning = false
 var lastCrashRelaunchHandledMtime: Date = Date()
 var lastCrashRelaunchAttemptAt: Date = .distantPast
@@ -15544,11 +15571,17 @@ while true {
                 lastQuotaStateResyncAt = .distantPast
                 log(String(format: "LIMIT 限额已解除（持续约 %.0f 分钟），恢复自动重试与巡检", dur / 60.0))
                 syncDispatchQuotaState(exhausted: false, reason: String(format: "gemini_allow: recovered after %.0fm", dur / 60.0))
+                triggerPostQuotaAllowSweep(now: loopNow, reason: String(format: "diag_recovered_%.0fm", dur / 60.0))
                 if limitResumeEnabled {
                     startLimitResumeEpoch(probe: false)
                 }
             }
         }
+        let curQuotaPausedForSweep = isQuotaPaused(now: loopNow)
+        if shouldTriggerPostQuotaAllowSweep(wasQuotaPaused: wasQuotaPausedInDaemon, isQuotaPaused: curQuotaPausedForSweep) {
+            triggerPostQuotaAllowSweep(now: loopNow, reason: "quota_state_cleared")
+        }
+        wasQuotaPausedInDaemon = curQuotaPausedForSweep
         if shouldResyncExhaustedQuotaState(
             isLimitedLocally: diagTailer.quotaMonitor.limited || loopNow < axQuotaLimitedUntil,
             ignoreQuotaEnabled: curIgnoreSt.enabled,
@@ -16197,9 +16230,10 @@ while true {
                     }
                 }
 
+                let flagSwitchGap = (now < postQuotaAllowSweepUntil) ? 1.0 : max(minCrossChatSwitchGapSec, 2.5)
                 if let (sessionEl, sessionId, sessionName) = chosenFlag,
                    now >= postResumeSettleUntil,
-                   canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: max(minCrossChatSwitchGapSec, 2.5)) {
+                   canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: flagSwitchGap) {
                     if shouldYieldToDispatchOrStop() {
                         writePausedAck()
                         if !paused {
