@@ -779,6 +779,25 @@ class GeminiTaskTrackerTests(unittest.TestCase):
             res_after_clear = tracker.check_quota_availability(diag_logs_dir=logs_dir, now=now_ts + 10.0)
             self.assertTrue(res_after_clear["available"], res_after_clear)
 
+            # 6) Production _with_tracker_state_dir sets GEMINI_DISPATCH_STATE_DIR to real default state dir:
+            #    must still resolve real home diag logs dir (not skip it as isolated test dir).
+            fake_home = self.root / "ProdHome"
+            prod_state = fake_home / ".local" / "state" / "gemini-dispatch"
+            prod_logs = fake_home / "Library" / "Caches" / "com.google.GeminiMacOS" / "Logs"
+            prod_state.mkdir(parents=True)
+            prod_logs.mkdir(parents=True)
+            (prod_logs / "diagnostic20261225-110000-PROD.log").write_text(
+                f"{ts_prefix}.500 [main] [QuotaEnforcementServiceImpl.swift fetchModeFeatureQuota():826] CheckModeFeatureQuota:\n"
+                "    7 modes disabled,\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(prod_state)}), \
+                 mock.patch.object(tracker, "_resolve_real_user_home", return_value=fake_home), \
+                 mock.patch.object(tracker.Path, "home", return_value=fake_home):
+                res_prod = tracker.check_quota_availability(now=now_ts + 10.0)
+            self.assertFalse(res_prod["available"], res_prod)
+            self.assertEqual(res_prod["source"], "gemini_diag_log")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -315,6 +315,16 @@ def _resolve_real_user_home() -> Path:
     return Path.home()
 
 
+def _default_state_dirs() -> set[Path]:
+    real_home = _resolve_real_user_home()
+    return {
+        (Path.home() / ".gemini" / "state").resolve(),
+        (Path.home() / ".local" / "state" / "gemini-dispatch").resolve(),
+        (real_home / ".local" / "state" / "gemini-dispatch").resolve(),
+        (real_home / ".gemini" / "state").resolve(),
+    }
+
+
 def is_ignore_quota_enabled(state_dir: Path | None = None) -> tuple[bool, str]:
     """Check whether IGNORE_QUOTA is active via env, queue-config.json, marker file, or ~/.gemini-allow.conf."""
     raw_env = os.environ.get("GEMINI_IGNORE_QUOTA", "").strip().lower()
@@ -331,12 +341,7 @@ def is_ignore_quota_enabled(state_dir: Path | None = None) -> tuple[bool, str]:
                 return bool(qcfg["ignore_quota"]), "queue_config"
     # In isolated unit tests (custom GEMINI_DISPATCH_STATE_DIR outside default state dirs), only check state_dir/env unless default state_dir or isolated HOME
     home_candidates: list[Path] = [Path.home()]
-    default_state_dirs = {
-        (Path.home() / ".gemini" / "state").resolve(),
-        (Path.home() / ".local" / "state" / "gemini-dispatch").resolve(),
-        (_resolve_real_user_home() / ".local" / "state" / "gemini-dispatch").resolve(),
-    }
-    if sdir.resolve() in default_state_dirs and _resolve_real_user_home() not in home_candidates:
+    if sdir.resolve() in _default_state_dirs() and _resolve_real_user_home() not in home_candidates:
         home_candidates.append(_resolve_real_user_home())
     for h in home_candidates:
         marker = h / ".gemini-allow.IGNORE_QUOTA"
@@ -439,10 +444,10 @@ def check_quota_availability(
         eff_diag_dir = diag_logs_dir
     elif os.environ.get("GEMINI_DIAG_LOGS_DIR", "").strip():
         eff_diag_dir = Path(os.environ["GEMINI_DIAG_LOGS_DIR"].strip()).expanduser()
-    elif os.environ.get("GEMINI_DISPATCH_STATE_DIR", "").strip():
-        eff_diag_dir = None
-    else:
+    elif (not os.environ.get("GEMINI_DISPATCH_STATE_DIR", "").strip()) or (paths["state_dir"].resolve() in _default_state_dirs()):
         eff_diag_dir = _resolve_real_user_home() / "Library" / "Caches" / "com.google.GeminiMacOS" / "Logs"
+    else:
+        eff_diag_dir = None
 
     if eff_diag_dir is not None:
         diag_res = probe_gemini_diag_log_quota(logs_dir=eff_diag_dir, cleared_at=cleared_at, now=ts)
