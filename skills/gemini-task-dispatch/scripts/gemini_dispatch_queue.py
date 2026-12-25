@@ -2786,7 +2786,7 @@ def probe_screen_locked() -> bool:
 
 def probe_native_ax_readable_when_locked() -> tuple[bool, str]:
     """Verify Gemini.app's AX sidebar tree is still readable in pure background while screen is locked."""
-    rc, data, err = _run_gemini_allow_json(["--list-sidebar"], timeout_s=6.0)
+    rc, data, err = _run_gemini_allow_json(["--list-sidebar"], timeout_s=45.0)
     if rc == 0 and bool(data.get("ok")) and int(data.get("count") or 0) > 0:
         return True, f"sidebar_count={int(data.get('count') or 0)}"
     detail = str(data.get("code") or data.get("error") or err or f"rc={rc}")[:160]
@@ -3560,7 +3560,7 @@ def reconcile_sidebar_titles(
     """Reconcile unnamed/drifted or stale-closed [进行中] sidebar rows against gemini-task-tracker."""
     ensure_dirs(root)
     if sidebar_rows is None:
-        rc_ls, ls_data, ls_err = _run_gemini_allow_json(["--list-sidebar"], timeout_s=12.0)
+        rc_ls, ls_data, ls_err = _run_gemini_allow_json(["--list-sidebar"], timeout_s=45.0)
         if rc_ls != 0 or not isinstance(ls_data, dict) or not ls_data.get("ok"):
             return {
                 "ok": False,
@@ -9614,7 +9614,7 @@ def native_ax_dispatch_executor(
         if not Path(rf_norm).is_dir():
             continue
         args.extend(["--extra-dir", rf_norm])
-    rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=55.0)
+    rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=180.0)
     if deferred_focus:
         return 1, json.dumps(data, ensure_ascii=False)
     status = str(data.get("status") or "")
@@ -9683,7 +9683,7 @@ def native_ax_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
         args.extend(["--match-title", match_title])
     if job.get("allow_mgmt_rename"):
         args.append("--allow-mgmt-rename")
-    rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=20.0)
+    rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=75.0)
     if deferred_focus:
         return 1, json.dumps(data, ensure_ascii=False)
     if rc == 0 and data.get("ok"):
@@ -9739,7 +9739,7 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
             args.append("--allow-untagged")
         if allow_retire_mgmt:
             args.append("--allow-retire-mgmt")
-        rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=20.0)
+        rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=60.0)
         if deferred_focus:
             return 1, json.dumps(data, ensure_ascii=False)
         if not (rc == 0 and data.get("ok")) and str(data.get("code") or "") in ("menu_not_found", "sidebar_row_not_found"):
@@ -9749,7 +9749,7 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
                 for scroll_pos in ("0.45", "0.80", "1.0", "0.0"):
                     _run_gemini_allow_json(["--sidebar-scroll", scroll_pos], timeout_s=5.0)
                     time.sleep(0.18)
-                    rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=20.0)
+                    rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=60.0)
                     if deferred_focus:
                         return 1, json.dumps(data, ensure_ascii=False)
                     if rc == 0 and data.get("ok"):
@@ -9782,7 +9782,7 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
         )
 
     # Batch prefix delete using --list-sidebar --ensure-window + per-row --ax-delete
-    rc_ls, ls_data, ls_err = _run_gemini_allow_json(["--list-sidebar", "--ensure-window"], timeout_s=15.0)
+    rc_ls, ls_data, ls_err = _run_gemini_allow_json(["--list-sidebar", "--ensure-window"], timeout_s=60.0)
     if rc_ls != 0 or not ls_data.get("ok"):
         nat_ls_err = str(ls_data.get("detail") or ls_data.get("error") or ls_err or "").strip()
         return 1, json.dumps(
@@ -9825,7 +9825,7 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
             skipped_protected += 1
             continue
         attempted_rows += 1
-        rc_d, d_data, d_err, deferred_focus = _run_gemini_allow_with_focus_policy(["--ax-delete", "--conv-id", cid], job, timeout_s=15.0)
+        rc_d, d_data, d_err, deferred_focus = _run_gemini_allow_with_focus_policy(["--ax-delete", "--conv-id", cid], job, timeout_s=45.0)
         if deferred_focus:
             if deleted:
                 return 0, json.dumps(
@@ -12904,7 +12904,7 @@ def cmd_selftest_agy(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     backend = resolve_executor_backend(getattr(args, "backend", "auto"))
     if backend == "native-ax":
         rc_a, data_a, err_a = _run_gemini_allow_json(["--authorized-folders"], timeout_s=5.0)
-        rc_s, data_s, err_s = _run_gemini_allow_json(["--list-sidebar"], timeout_s=8.0)
+        rc_s, data_s, err_s = _run_gemini_allow_json(["--list-sidebar"], timeout_s=45.0)
         sidebar_ready = bool((rc_s == 0 and data_s.get("ok")) or data_s.get("code") in ("gemini_not_running", "no_chat_window"))
         ok = bool(rc_a == 0 and data_a.get("ok") and sidebar_ready)
         return (0 if ok else 1), {

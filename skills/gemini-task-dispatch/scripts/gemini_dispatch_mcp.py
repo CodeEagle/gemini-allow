@@ -208,7 +208,7 @@ TOOLS: list[dict[str, Any]] = [
 
 def _run_json_cmd(cmd: list[str], *, ok_exit_codes: tuple[int, ...] = (0,)) -> dict[str, Any]:
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, env=_subprocess_env(), timeout=60)
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=_subprocess_env(), timeout=90)
     except Exception as exc:
         return {"isError": True, "content": [{"type": "text", "text": f"命令执行失败: {exc}"}]}
     out_text = (proc.stdout or "").strip()

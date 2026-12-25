@@ -615,7 +615,7 @@ def probe_sidebar_native_ax() -> dict[str, Any] | None:
             text=True,
             capture_output=True,
             check=False,
-            timeout=6,
+            timeout=45,
             env=env,
         )
     except Exception as exc:
