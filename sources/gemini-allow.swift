@@ -1969,6 +1969,7 @@ struct ConversationWatermark: Equatable {
     let latestShortUserTurnIdx: Int?
     let latestShortUserByteSize: Int
     let reindexEpoch: Int
+    let metadataOnlyReconnect: Bool
 
     init(
         chatUuid: String,
@@ -1980,7 +1981,8 @@ struct ConversationWatermark: Equatable {
         latestCreatedTime: Double,
         latestShortUserTurnIdx: Int?,
         latestShortUserByteSize: Int,
-        reindexEpoch: Int = 0
+        reindexEpoch: Int = 0,
+        metadataOnlyReconnect: Bool = false
     ) {
         self.chatUuid = chatUuid
         self.robinId = robinId
@@ -1992,6 +1994,7 @@ struct ConversationWatermark: Equatable {
         self.latestShortUserTurnIdx = latestShortUserTurnIdx
         self.latestShortUserByteSize = latestShortUserByteSize
         self.reindexEpoch = reindexEpoch
+        self.metadataOnlyReconnect = metadataOnlyReconnect
     }
 
     var token: String {
@@ -2000,8 +2003,14 @@ struct ConversationWatermark: Equatable {
     }
 
     var reconnectToken: String? {
-        guard let sIdx = latestShortUserTurnIdx else { return nil }
-        return reindexEpoch > 0 ? "short:\(sIdx)#\(reindexEpoch)" : "short:\(sIdx)"
+        if let sIdx = latestShortUserTurnIdx {
+            return reindexEpoch > 0 ? "short:\(sIdx)#\(reindexEpoch)" : "short:\(sIdx)"
+        }
+        if metadataOnlyReconnect && lastUpdatedTime > 0 {
+            let updDeci = Int((lastUpdatedTime * 10.0).rounded())
+            return "meta:\(updDeci)"
+        }
+        return nil
     }
 }
 
@@ -2071,6 +2080,12 @@ final class ChatStoreMetaObserver {
 
     func shouldInspectForReconnect(sidebarId: String, hasUnreadBadge: Bool, lastInspectedWatermark: String?) -> Bool {
         if let wm = watermarksBySidebarId[sidebarId] {
+            if wm.metadataOnlyReconnect {
+                let bootUpd = bootLastUpdatedBySidebarId[sidebarId] ?? 0
+                guard wm.lastUpdatedTime > bootUpd + 0.5 else { return false }
+                guard let rTok = wm.reconnectToken else { return false }
+                return rTok != lastInspectedWatermark
+            }
             let bootMax = bootMaxMsgIdxBySidebarId[sidebarId] ?? Int.min
             guard wm.maxMsgIdx > bootMax else { return false }
             guard let shortIdx = wm.latestShortUserTurnIdx, shortIdx > bootMax else { return false }
@@ -2217,14 +2232,78 @@ final class ChatStoreMetaObserver {
                         let bytes = Int(sqlite3_column_int64(stmt, 3))
                         rows.append((idx, isUser, t, bytes))
                     }
-                    guard !rows.isEmpty else { continue }
-
                     var sidebarIds = ["sidebar.conversation.\(chat.uuid)"]
                     if !chat.robinId.isEmpty {
                         let robinSid = "sidebar.conversation.\(chat.robinId)"
                         if !sidebarIds.contains(robinSid) {
                             sidebarIds.append(robinSid)
                         }
+                    }
+
+                    if rows.isEmpty {
+                        guard !chat.robinId.isEmpty, chat.lastUpdated > 100_000_000 else { continue }
+                        var advancedMeta = false
+                        for sid in sidebarIds {
+                            if !hasSeededInitial || seedOnly {
+                                bootLastUpdatedBySidebarId[sid] = max(bootLastUpdatedBySidebarId[sid] ?? 0, chat.lastUpdated)
+                                latestLastUpdatedBySidebarId[sid] = max(latestLastUpdatedBySidebarId[sid] ?? 0, chat.lastUpdated)
+                            } else {
+                                let prevUpd = latestLastUpdatedBySidebarId[sid] ?? bootLastUpdatedBySidebarId[sid] ?? 0
+                                if prevUpd == 0 {
+                                    if (now.timeIntervalSinceReferenceDate - chat.lastUpdated) > 120.0 {
+                                        bootLastUpdatedBySidebarId[sid] = chat.lastUpdated
+                                        latestLastUpdatedBySidebarId[sid] = chat.lastUpdated
+                                    } else {
+                                        bootLastUpdatedBySidebarId[sid] = 0
+                                        latestLastUpdatedBySidebarId[sid] = chat.lastUpdated
+                                        remoteActivityConvIds.insert(sid)
+                                        remoteUserShortTurnConvIds.insert(sid)
+                                        let epoch = reindexEpochBySidebarId[sid] ?? 0
+                                        watermarksBySidebarId[sid] = ConversationWatermark(
+                                            chatUuid: chat.uuid,
+                                            robinId: chat.robinId,
+                                            lastUpdatedTime: chat.lastUpdated,
+                                            maxMsgIdx: -1,
+                                            latestIsUserTurn: false,
+                                            latestByteSize: 0,
+                                            latestCreatedTime: chat.lastUpdated,
+                                            latestShortUserTurnIdx: nil,
+                                            latestShortUserByteSize: 0,
+                                            reindexEpoch: epoch,
+                                            metadataOnlyReconnect: true
+                                        )
+                                        advancedMeta = true
+                                    }
+                                } else if chat.lastUpdated > prevUpd + 0.5 {
+                                    latestLastUpdatedBySidebarId[sid] = chat.lastUpdated
+                                    remoteActivityConvIds.insert(sid)
+                                    remoteUserShortTurnConvIds.insert(sid)
+                                    let epoch = reindexEpochBySidebarId[sid] ?? 0
+                                    watermarksBySidebarId[sid] = ConversationWatermark(
+                                        chatUuid: chat.uuid,
+                                        robinId: chat.robinId,
+                                        lastUpdatedTime: chat.lastUpdated,
+                                        maxMsgIdx: -1,
+                                        latestIsUserTurn: false,
+                                        latestByteSize: 0,
+                                        latestCreatedTime: chat.lastUpdated,
+                                        latestShortUserTurnIdx: nil,
+                                        latestShortUserByteSize: 0,
+                                        reindexEpoch: epoch,
+                                        metadataOnlyReconnect: true
+                                    )
+                                    advancedMeta = true
+                                } else if watermarksBySidebarId[sid] == nil {
+                                    bootLastUpdatedBySidebarId[sid] = max(bootLastUpdatedBySidebarId[sid] ?? 0, chat.lastUpdated)
+                                    latestLastUpdatedBySidebarId[sid] = max(latestLastUpdatedBySidebarId[sid] ?? 0, chat.lastUpdated)
+                                }
+                            }
+                        }
+                        if advancedMeta {
+                            let logSid = preferredSidebarIdForChat(uuid: chat.uuid, robinId: chat.robinId)
+                            log("META_EVENT remoteMetaUpdate [\(logSid)] lastUpdated=\(Int(chat.lastUpdated))")
+                        }
+                        continue
                     }
 
                     let latest = rows[0]
@@ -3032,7 +3111,7 @@ func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason:
         }
     }
 
-    // 末尾最后 1~2 个非空行剥离空白及首尾 Markdown 粗体/反引号修饰后精确等于重连指令
+    // 末尾最后 1~3 个非空行剥离空白、引号括号标点及首尾 Markdown 粗体/反引号修饰后精确等于重连指令
     let standaloneReconnectLines: Set<String> = [
         "重新上线", "重连上线", "重新连接上线", "客户端重新连接", "reconnect client"
     ]
@@ -3040,8 +3119,8 @@ func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason:
         .components(separatedBy: .newlines)
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
-    let mdTrimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*_`"))
-    for rawLine in nonEmptyTailLines.suffix(2).reversed() {
+    let mdTrimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*_`「」“”\"'『』【】。.!！:：-—•"))
+    for rawLine in nonEmptyTailLines.suffix(3).reversed() {
         let stripped = rawLine.trimmingCharacters(in: mdTrimChars)
         if standaloneReconnectLines.contains(stripped.lowercased()) {
             return ("assistant:standalone-reconnect | \(stripped)", false)
@@ -3074,6 +3153,40 @@ func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason:
     }
 
     return (nil, false)
+}
+
+private let scheduledActionFooterRegex = try? NSRegularExpression(
+    pattern: #"\bran\s+on\s+(?:[A-Za-z]+\s+\d{1,2}|\d{1,2}\s+[A-Za-z]+)\s+at\s+\d{1,2}:\d{2}\b"#,
+    options: [.caseInsensitive]
+)
+
+func isMessageFooterOrMetadataRow(rowTexts: [String], hasAllowOrDenyButton: Bool) -> Bool {
+    guard !hasAllowOrDenyButton, !rowTexts.isEmpty else { return false }
+    let joined = rowTexts
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+        .joined(separator: " ")
+    guard !joined.isEmpty else { return false }
+    if joined.count <= 320 {
+        if joined.contains("此任务的关联文件夹已备份")
+            || joined.localizedCaseInsensitiveContains("Files in your connected folders are backed up")
+            || joined.localizedCaseInsensitiveContains("Backups are available for up to") {
+            return true
+        }
+        if joined.contains("Gemini 是一款 AI 工具")
+            || joined.localizedCaseInsensitiveContains("Gemini is AI and can make mistakes")
+            || joined.localizedCaseInsensitiveContains("Gemini can make mistakes") {
+            return true
+        }
+    }
+    if joined.count <= 220,
+       firstRegexMatch(scheduledActionFooterRegex, in: joined) != nil {
+        let reconnectKeywords = ["重新上线", "离线", "断开", "disconnect", "offline"]
+        if !reconnectKeywords.contains(where: { joined.localizedCaseInsensitiveContains($0) }) {
+            return true
+        }
+    }
+    return false
 }
 
 // 两阶段快速扫描：
@@ -3427,8 +3540,8 @@ func scanWindow(
             }
             let isEmptySpacer = !sawHeading && !sawUserMarker && !sawAssistantMarker && rowTexts.isEmpty && rowButtons.isEmpty
             let isUserRow = sawUserMarker || (sawHeading && !sawAssistantMarker && rowTexts.isEmpty && rowButtons.isEmpty && !isThinkingHeading)
-            let isFooterInfoRow = rowTexts.contains(where: { $0.contains("此任务的关联文件夹已备份") || $0.contains("Gemini 是一款 AI 工具") }) && rowButtons.isEmpty
 
+            var rowMatchedAllow = false
             if !isUserRow && !sawUserMarker && !result.isSettingsWindow && !rowEvalCandidates.isEmpty {
                 var bestRowAllow: (el: AXUIElement, label: String, priority: Int)? = nil
                 for (candEl, var candIn) in rowEvalCandidates.reversed() {
@@ -3441,6 +3554,7 @@ func scanWindow(
                     }
                 }
                 if let chosen = bestRowAllow {
+                    rowMatchedAllow = true
                     result.allowButtons.append((chosen.el, chosen.label))
                     if stopOnFirstAllow {
                         foundAllow = true
@@ -3449,6 +3563,11 @@ func scanWindow(
                 }
             }
             if foundAllow { break }
+
+            let isFooterInfoRow = isMessageFooterOrMetadataRow(
+                rowTexts: rowTexts,
+                hasAllowOrDenyButton: rowHasDenyButton || rowMatchedAllow
+            )
 
             if isUserRow {
                 if result.latestUserText.isEmpty {
@@ -3485,7 +3604,7 @@ func scanWindow(
                     }
                     checkButton(btnEl, ident: btnId, inMessageRow: true, checkAllow: false)
                 }
-                if textRowsChecked < 6 && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError && (!rowTexts.isEmpty || hasSubstantiveBtnText) {
+                if textRowsChecked < 12 && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError && (!rowTexts.isEmpty || hasSubstantiveBtnText) {
                     textRowsChecked += 1
                     result.textRowsChecked += 1
                     if rowTexts.count > 1 {
@@ -11196,10 +11315,16 @@ func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessi
     let bootMaxIdx = resolvedSid.flatMap { metaObserver.bootMaxMsgIdxBySidebarId[$0] }
     let reindexEpoch = resolvedSid.flatMap { metaObserver.reindexEpochBySidebarId[$0] } ?? 0
     let reindexSuffix = reindexEpoch > 0 ? "#\(reindexEpoch)" : ""
-    let sig = "\(scan.latestUserIdent)|\(normalizedUserText)|\(shortMsgIdx)\(reindexSuffix)"
+    let curUpd = resolvedSid.flatMap { metaObserver.watermarksBySidebarId[$0]?.lastUpdatedTime }
+    let bootUpd = resolvedSid.flatMap { metaObserver.bootLastUpdatedBySidebarId[$0] }
+    let hasNewerLastUpdated = (curUpd != nil && bootUpd != nil && curUpd! > bootUpd! + 0.5)
+    let idxPart = (shortMsgIdx == -1 && hasNewerLastUpdated)
+        ? "meta:\(Int(((curUpd ?? 0) * 10.0).rounded()))"
+        : "\(shortMsgIdx)\(reindexSuffix)"
+    let sig = "\(scan.latestUserIdent)|\(normalizedUserText)|\(idxPart)"
 
     // 无 store 映射时，记录进程启动后首次看到的用户消息文本作为基线，避免重启回放历史消息
-    let isFirstUnmappedSight = (bootMaxIdx == nil && knownMsgIdx == -1 && seenBootReconnectBaseline[sessionKey] == nil)
+    let isFirstUnmappedSight = (bootMaxIdx == nil && knownMsgIdx == -1 && !hasNewerLastUpdated && seenBootReconnectBaseline[sessionKey] == nil)
     if isFirstUnmappedSight {
         seenBootReconnectBaseline[sessionKey] = normalizedUserText
         lastHandledReconnectSig[sessionKey] = sig
@@ -11212,10 +11337,6 @@ func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessi
     guard let trigger = matchRemoteReconnectTrigger(latestUserText: normalizedUserText, latestUserIdent: scan.latestUserIdent) else {
         return .noTrigger
     }
-
-    let curUpd = resolvedSid.flatMap { metaObserver.watermarksBySidebarId[$0]?.lastUpdatedTime }
-    let bootUpd = resolvedSid.flatMap { metaObserver.bootLastUpdatedBySidebarId[$0] }
-    let hasNewerLastUpdated = (curUpd != nil && bootUpd != nil && curUpd! > bootUpd! + 0.5)
 
     // 启动历史基线保护：若该会话在启动前已有历史消息且尚未产生新的短用户回合，记录基线不触发
     if let bootIdx = bootMaxIdx, shortMsgIdx <= bootIdx, !hasNewerLastUpdated {
@@ -11339,9 +11460,15 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
     let bootMaxIdx = resolvedSid.flatMap { metaObserver.bootMaxMsgIdxBySidebarId[$0] }
     let reindexEpoch = resolvedSid.flatMap { metaObserver.reindexEpochBySidebarId[$0] } ?? 0
     let reindexSuffix = reindexEpoch > 0 ? "#\(reindexEpoch)" : ""
-    let sig = "\(knownMsgIdx)\(reindexSuffix)|\(reason)|\(assistantTail)"
+    let curUpd = resolvedSid.flatMap { metaObserver.watermarksBySidebarId[$0]?.lastUpdatedTime }
+    let bootUpd = resolvedSid.flatMap { metaObserver.bootLastUpdatedBySidebarId[$0] }
+    let hasNewerLastUpdated = (curUpd != nil && bootUpd != nil && curUpd! > bootUpd! + 0.5)
+    let idxPart = (knownMsgIdx == -1 && hasNewerLastUpdated)
+        ? "meta:\(Int(((curUpd ?? 0) * 10.0).rounded()))"
+        : "\(knownMsgIdx)\(reindexSuffix)"
+    let sig = "\(idxPart)|\(reason)|\(assistantTail)"
 
-    let isFirstUnmappedSight = (bootMaxIdx == nil && knownMsgIdx == -1 && seenBootAssistantReconnectBaseline[sessionKey] == nil)
+    let isFirstUnmappedSight = (bootMaxIdx == nil && knownMsgIdx == -1 && !hasNewerLastUpdated && seenBootAssistantReconnectBaseline[sessionKey] == nil)
     if isFirstUnmappedSight {
         seenBootAssistantReconnectBaseline[sessionKey] = assistantTail
         lastHandledAssistantReconnectSig[sessionKey] = sig
@@ -11350,10 +11477,6 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
     if seenBootAssistantReconnectBaseline[sessionKey] == nil {
         seenBootAssistantReconnectBaseline[sessionKey] = assistantTail
     }
-
-    let curUpd = resolvedSid.flatMap { metaObserver.watermarksBySidebarId[$0]?.lastUpdatedTime }
-    let bootUpd = resolvedSid.flatMap { metaObserver.bootLastUpdatedBySidebarId[$0] }
-    let hasNewerLastUpdated = (curUpd != nil && bootUpd != nil && curUpd! > bootUpd! + 0.5)
 
     if let bootIdx = bootMaxIdx, knownMsgIdx <= bootIdx, !hasNewerLastUpdated {
         if lastHandledAssistantReconnectSig[sessionKey] != sig {
@@ -13293,6 +13416,74 @@ func runEventsSelfTest() -> Bool {
         "E57 SCROLL_BOTTOM 独立保底 postBudget(1.6..2.2s)、空文本至少 6 次重试及 SQLite 水位推进自动清零"
     )
 
+    // E58: Metadata-only remote sync (cnt=0 rows in ZCHATMESSAGESTOREDMODEL, ZLASTUPDATEDTIME advances)
+    let metaTmpDir = NSTemporaryDirectory() + "gemini_allow_meta_reconnect_\(getpid())_\(UUID().uuidString)"
+    let metaUserDir = metaTmpDir + "/user2"
+    let metaDbPath = metaUserDir + "/ChatInfo2.store"
+    try? fm.createDirectory(atPath: metaUserDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: metaTmpDir) }
+    var metaDb: OpaquePointer?
+    if sqlite3_open(metaDbPath, &metaDb) == SQLITE_OK, let metaHandle = metaDb {
+        defer { sqlite3_close(metaHandle) }
+        func execMetaSql(_ sql: String) { _ = sqlite3_exec(metaHandle, sql, nil, nil, nil) }
+        execMetaSql("CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZLASTUPDATEDTIME REAL);")
+        execMetaSql("CREATE TABLE ZCHATMESSAGESTOREDMODEL (ZCHATUUID TEXT, ZMESSAGEINDEX INTEGER, ZISUSERTURN INTEGER, ZCREATEDTIME REAL, ZBYTESIZE INTEGER);")
+        let metaNow = Date()
+        let baseUpd = metaNow.addingTimeInterval(-30.0).timeIntervalSinceReferenceDate
+        execMetaSql("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('uuid-meta-cloud', 'c_metacloud00001', \(baseUpd));")
+        execMetaSql("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('uuid-meta-draft', '', \(baseUpd));")
+        let metaObs = ChatStoreMetaObserver(cacheBase: metaTmpDir, refreshIntervalSec: 0.0)
+        let metaCloudSid = "sidebar.conversation.c_metacloud00001"
+        let metaDraftSid = "sidebar.conversation.uuid-meta-draft"
+        _ = metaObs.refreshIfNeeded(now: metaNow, seedOnly: true)
+        let seedEmpty = metaObs.takeRemoteUserShortTurnConvIds().isEmpty
+            && !metaObs.shouldInspectForReconnect(sidebarId: metaCloudSid, hasUnreadBadge: false, lastInspectedWatermark: nil)
+
+        execMetaSql("UPDATE ZCHATINFOSTOREDMODEL SET ZLASTUPDATEDTIME = \(baseUpd + 40.0) WHERE ZCHATUUID IN ('uuid-meta-cloud', 'uuid-meta-draft');")
+        _ = metaObs.refreshIfNeeded(now: metaNow.addingTimeInterval(5))
+        let metaHits1 = metaObs.takeRemoteUserShortTurnConvIds()
+        let wmMeta1 = metaObs.reconnectWatermarkToken(for: metaCloudSid)
+        let inspectBefore = metaObs.shouldInspectForReconnect(sidebarId: metaCloudSid, hasUnreadBadge: false, lastInspectedWatermark: nil)
+        let inspectDedup = !metaObs.shouldInspectForReconnect(sidebarId: metaCloudSid, hasUnreadBadge: true, lastInspectedWatermark: wmMeta1)
+
+        execMetaSql("UPDATE ZCHATINFOSTOREDMODEL SET ZLASTUPDATEDTIME = \(baseUpd + 80.0) WHERE ZCHATUUID = 'uuid-meta-cloud';")
+        _ = metaObs.refreshIfNeeded(now: metaNow.addingTimeInterval(10))
+        let metaHits2 = metaObs.takeRemoteUserShortTurnConvIds()
+        let inspectNext = metaObs.shouldInspectForReconnect(sidebarId: metaCloudSid, hasUnreadBadge: false, lastInspectedWatermark: wmMeta1)
+
+        check(
+            seedEmpty
+                && metaHits1.contains(metaCloudSid)
+                && !metaHits1.contains(metaDraftSid)
+                && inspectBefore
+                && (wmMeta1?.hasPrefix("meta:") ?? false)
+                && inspectDedup
+                && metaHits2.contains(metaCloudSid)
+                && inspectNext,
+            "E58 仅元信息更新 (cnt=0) 云端会话随 ZLASTUPDATEDTIME 推进触发重连与水位去重，空白草稿忽略"
+        )
+    } else {
+        check(false, "E58 无法创建临时 sqlite db")
+    }
+
+    // E59: English & Chinese backup/disclaimer & scheduled-action footer metadata filtering
+    let enBackupRow = ["info Files in your connected folders are backed up for this task. Backups are available for up to 24 hours or until you send your next prompt. View backups"]
+    let zhBackupRow = ["此任务的关联文件夹已备份，24 小时内有效。"]
+    let enDisclaimerRow = ["Gemini is AI and can make mistakes."]
+    let schedFooterRow = ["巡检推进3D互动场迭代 ran on 28 December at 15:05"]
+    let realDisconnectRow = ["Mac 客户端处于离线状态，ran on 28 December at 15:05，请重新上线"]
+    let longAssistantRow = [String(repeating: "详情说明 ", count: 80) + "Files in your connected folders are backed up for this task."]
+    check(
+        isMessageFooterOrMetadataRow(rowTexts: enBackupRow, hasAllowOrDenyButton: false)
+            && isMessageFooterOrMetadataRow(rowTexts: zhBackupRow, hasAllowOrDenyButton: false)
+            && isMessageFooterOrMetadataRow(rowTexts: enDisclaimerRow, hasAllowOrDenyButton: false)
+            && isMessageFooterOrMetadataRow(rowTexts: schedFooterRow, hasAllowOrDenyButton: false)
+            && !isMessageFooterOrMetadataRow(rowTexts: enBackupRow, hasAllowOrDenyButton: true)
+            && !isMessageFooterOrMetadataRow(rowTexts: realDisconnectRow, hasAllowOrDenyButton: false)
+            && !isMessageFooterOrMetadataRow(rowTexts: longAssistantRow, hasAllowOrDenyButton: false),
+        "E59 中英文备份横幅/免责声明/定时任务足迹精准过滤且绝不误伤含 Allow 按钮或真实断连正文行"
+    )
+
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
         return true
@@ -14089,6 +14280,20 @@ func runHealthAndMountSelfTest() -> Bool {
             && stallNilWhileLocked
             && wdUnlockedKick == .kick(pendingCount: 1, actionableCount: 1, stallSec: 0, pruneZombieGuard: false),
         "H97 派发守卫临时 STOP 不误释放 KEEP_AWAKE，且锁屏 AX 不可读时看门狗静默清告警、解锁后立即恢复 Kick"
+    )
+
+    let h98HitQuoted = matchAssistantReconnectCue("当前连接状态已同步。\n「重新上线」", isRemoteSynced: false)
+    let h98HitPunct = matchAssistantReconnectCue("已记录状态。\n重新上线。", isRemoteSynced: false)
+    let h98HitThird = matchAssistantReconnectCue("状态已同步\n重新上线\n详细日志如下\n请在完成后继续", isRemoteSynced: false)
+    let h98Meta = matchAssistantReconnectCue("规则说明：如果我发如下示例：\n「重新上线」", isRemoteSynced: false)
+    let h98Quota = matchAssistantReconnectCue("已达到用量上限，请稍后再试。\n「重新上线」", isRemoteSynced: false)
+    check(
+        (h98HitQuoted.reason?.hasPrefix("assistant:standalone-reconnect |") ?? false) && !h98HitQuoted.blockedByQuota
+            && (h98HitPunct.reason?.hasPrefix("assistant:standalone-reconnect |") ?? false) && !h98HitPunct.blockedByQuota
+            && (h98HitThird.reason?.hasPrefix("assistant:standalone-reconnect |") ?? false) && !h98HitThird.blockedByQuota
+            && h98Meta.reason == nil && !h98Meta.blockedByQuota
+            && h98Quota.reason == nil && h98Quota.blockedByQuota,
+        "H98 助手回复末尾引号/标点及倒数第3行独立「重新上线」命中，同时严格遵守元讨论与配额拦截"
     )
 
     if failures.isEmpty {
