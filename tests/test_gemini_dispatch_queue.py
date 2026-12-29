@@ -7240,6 +7240,126 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                 finally:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
+    def test_reconcile_skips_already_blocked_terminal_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            root = state_dir / "dispatch-queue"
+            q.ensure_dirs(root)
+            ledger_path = state_dir / "gemini-dispatched-tasks.json"
+            ledger_path.write_text(
+                json.dumps(
+                    {
+                        "tasks": [
+                            {
+                                "id": "c_blk1",
+                                "conversation_id": "c_blk1",
+                                "title": "[进行中][Review][BitDance]W94J",
+                                "status": "阻塞",
+                                "closed": True,
+                                "updated_at": 100.0,
+                            },
+                            {
+                                "id": "c_blk2",
+                                "conversation_id": "c_blk2",
+                                "title": "[进行中][Review][BitDance]W94H",
+                                "status": "阻塞",
+                                "closed": True,
+                                "updated_at": 100.0,
+                            },
+                        ]
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            rows = [
+                {
+                    "conversation_id": "c_blk1",
+                    "raw_label": "[阻塞][Review][BitDance]W94J (R3)",
+                    "title": "[阻塞][Review][BitDance]W94J (R3)",
+                },
+                {
+                    "conversation_id": "c_blk2",
+                    "raw_label": "[进行中][Review][BitDance]W94H",
+                    "title": "[进行中][Review][BitDance]W94H",
+                },
+            ]
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}, clear=False):
+                res = q.reconcile_sidebar_titles(root, dry_run=False, sidebar_rows=rows)
+            self.assertTrue(res["ok"], res)
+            cids = [c["conversation_id"] for c in res["candidates"]]
+            self.assertNotIn("c_blk1", cids)
+            self.assertIn("c_blk2", cids)
+
+    def test_drain_rename_delete_ignores_self_chatstore_mtime_while_dispatch_yields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            root = state_dir / "dispatch-queue"
+            repo = Path(tmp) / "repo"
+            q.ensure_dirs(root)
+            repo.mkdir(parents=True, exist_ok=True)
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}, clear=False):
+                for cid in ("c_d1", "c_d2"):
+                    rc, _ = q.cmd_delete(
+                        q.build_parser().parse_args(["delete", "--conversation-id", cid, "--allow-untagged"])
+                    )
+                    self.assertEqual(rc, 0)
+
+                mtime_state = {"t": 1000.0}
+
+                def fake_mtime():
+                    return mtime_state["t"]
+
+                def fake_run(job, opts):
+                    mtime_state["t"] += 1.0
+                    if q.job_kind(job) == "delete":
+                        return 0, json.dumps({"ok": True, "status": "deleted", "deleted_count": 1})
+                    return 0, json.dumps({"status": "dispatched", "conversation_id": "c_new_disp", "title": "[进行中][Demo]Dispatch"})
+
+                gates_ok = {"blocked_by": [], "dispatch_blocked_by": [], "open_dirs": set(), "open_tasks": 0, "max_open": 16, "details": {}}
+                opts = q.Options(max_jobs=10, min_idle=0, use_guard=True, backend="native-ax")
+                with mock.patch.object(q, "evaluate_global_gates", return_value=gates_ok), \
+                     mock.patch.object(q, "_latest_chatstore_mtime", side_effect=fake_mtime), \
+                     mock.patch.object(q, "native_ax_delete_executor", side_effect=lambda j, o: fake_run(j, o)), \
+                     mock.patch.object(q, "guard") as m_guard:
+                    m_guard.cmd_begin.return_value = {"ok": True, "blocked_by_quota": False}
+                    m_guard.get_paths.return_value = {"lock_file": state_dir / "g.lock", "queue_file": state_dir / "q.json", "stop_file": state_dir / "STOP"}
+                    m_guard.load_state.return_value = {"tasks": []}
+                    m_guard.is_guard_owned_stop_file.return_value = False
+                    summary = q.drain(opts)
+                self.assertEqual(len(summary["processed"]), 2)
+                self.assertFalse(summary.get("yielded_for_gemini_allow", False))
+
+                # Dispatch job MUST still yield when ChatStore mtime advances during execution
+                rc_d, _ = q.cmd_add(add_args(dir=str(repo), title="[进行中][Demo]DispYield", prompt="go"))
+                self.assertEqual(rc_d, 0)
+                with mock.patch.object(q, "evaluate_global_gates", return_value=gates_ok), \
+                     mock.patch.object(q, "_latest_chatstore_mtime", side_effect=fake_mtime), \
+                     mock.patch.object(q, "native_ax_dispatch_executor", side_effect=lambda j, p, o: fake_run(j, o)), \
+                     mock.patch.object(q, "resolve_gemini_allow_bin", return_value="/usr/local/bin/gemini-allow"), \
+                     mock.patch.object(q, "guard") as m_guard:
+                    m_guard.cmd_begin.return_value = {"ok": True, "blocked_by_quota": False}
+                    m_guard.get_paths.return_value = {"lock_file": state_dir / "g.lock", "queue_file": state_dir / "q.json", "stop_file": state_dir / "STOP"}
+                    m_guard.load_state.return_value = {"tasks": []}
+                    m_guard.is_guard_owned_stop_file.return_value = False
+                    summary_d = q.drain(opts)
+                self.assertTrue(summary_d.get("yielded_for_gemini_allow", False))
+
+    def test_rotate_launchd_stdout_log_in_place(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "gemini-dispatch-queue.stdout.log"
+            p.write_text("small", encoding="utf-8")
+            self.assertFalse(q._rotate_launchd_stdout_log(log_path=p, max_bytes=100))
+            self.assertEqual(p.read_text(encoding="utf-8"), "small")
+
+            payload = "A" * 250
+            p.write_text(payload, encoding="utf-8")
+            self.assertTrue(q._rotate_launchd_stdout_log(log_path=p, max_bytes=100))
+            bak = p.with_name(p.name + ".1")
+            self.assertTrue(bak.exists())
+            self.assertEqual(bak.read_text(encoding="utf-8"), payload)
+            self.assertEqual(p.stat().st_size, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

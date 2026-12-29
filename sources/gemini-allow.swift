@@ -2020,6 +2020,21 @@ func preferredSidebarIdForChat(uuid: String, robinId: String) -> String {
     return "sidebar.conversation.\(uuid)"
 }
 
+func shouldLogRemoteActivityEvent(
+    prev: (idx: Int, bytes: Int, time: Date)?,
+    idx: Int,
+    isUserTurn: Bool,
+    bytes: Int,
+    hasShortTurn: Bool,
+    now: Date
+) -> Bool {
+    guard let p = prev else { return true }
+    if p.idx != idx || isUserTurn || hasShortTurn { return true }
+    if (bytes - p.bytes) >= 8192 { return true }
+    if now.timeIntervalSince(p.time) >= 10.0 { return true }
+    return false
+}
+
 final class ChatStoreMetaObserver {
     private let geminiCacheBase: String
     private var lastRefreshTime: Date = .distantPast
@@ -2027,6 +2042,7 @@ final class ChatStoreMetaObserver {
     private var hasSeededInitial = false
     private var lastSeenRemoteSyncMsgIdx: [String: Int] = [:]
     private var lastTriggeredShortUserIdxBySidebarId: [String: Int] = [:]
+    private var lastLoggedActivityBySid: [String: (idx: Int, bytes: Int, time: Date)] = [:]
 
     var robinToSidebarId: [String: String] = [:]
     var remoteSyncedSidebarIds: Set<String> = []
@@ -2040,6 +2056,7 @@ final class ChatStoreMetaObserver {
     var reindexEpochBySidebarId: [String: Int] = [:]
     var watermarksBySidebarId: [String: ConversationWatermark] = [:]
     var remoteActivityConvIds: Set<String> = []
+    var remoteNewTurnConvIds: Set<String> = []
     var remoteUserShortTurnConvIds: Set<String> = []
     var completedAssistantTurnConvIds: Set<String> = []
 
@@ -2051,6 +2068,12 @@ final class ChatStoreMetaObserver {
     func takeRemoteActivityConvIds() -> Set<String> {
         let ids = remoteActivityConvIds
         remoteActivityConvIds.removeAll()
+        return ids
+    }
+
+    func takeRemoteNewTurnConvIds() -> Set<String> {
+        let ids = remoteNewTurnConvIds
+        remoteNewTurnConvIds.removeAll()
         return ids
     }
 
@@ -2257,6 +2280,7 @@ final class ChatStoreMetaObserver {
                                         bootLastUpdatedBySidebarId[sid] = 0
                                         latestLastUpdatedBySidebarId[sid] = chat.lastUpdated
                                         remoteActivityConvIds.insert(sid)
+                                        remoteNewTurnConvIds.insert(sid)
                                         remoteUserShortTurnConvIds.insert(sid)
                                         let epoch = reindexEpochBySidebarId[sid] ?? 0
                                         watermarksBySidebarId[sid] = ConversationWatermark(
@@ -2277,6 +2301,7 @@ final class ChatStoreMetaObserver {
                                 } else if chat.lastUpdated > prevUpd + 0.5 {
                                     latestLastUpdatedBySidebarId[sid] = chat.lastUpdated
                                     remoteActivityConvIds.insert(sid)
+                                    remoteNewTurnConvIds.insert(sid)
                                     remoteUserShortTurnConvIds.insert(sid)
                                     let epoch = reindexEpochBySidebarId[sid] ?? 0
                                     watermarksBySidebarId[sid] = ConversationWatermark(
@@ -2357,6 +2382,7 @@ final class ChatStoreMetaObserver {
                                     latestCreatedTimeBySidebarId[sid] = latest.t
                                     lastSeenRemoteSyncMsgIdx[sid] = maxIdx - 1
                                     remoteActivityConvIds.insert(sid)
+                                    remoteNewTurnConvIds.insert(sid)
                                     advancedAny = true
                                     if latest.isUser == 0 && latest.bytes >= 240 {
                                         completedAssistantTurnConvIds.insert(sid)
@@ -2394,6 +2420,9 @@ final class ChatStoreMetaObserver {
                                 latestByteSizeBySidebarId[sid] = latest.bytes
                                 lastSeenRemoteSyncMsgIdx[sid] = maxIdx - 1
                                 remoteActivityConvIds.insert(sid)
+                                if latest.t > prevCreated + 0.5 {
+                                    remoteNewTurnConvIds.insert(sid)
+                                }
                                 advancedAny = true
                                 if latest.isUser == 0 && latest.bytes >= 240 {
                                     completedAssistantTurnConvIds.insert(sid)
@@ -2402,6 +2431,7 @@ final class ChatStoreMetaObserver {
                                     bootMaxMsgIdxBySidebarId[sid] = min(bootMaxMsgIdxBySidebarId[sid] ?? Int.max, sRow.idx - 1)
                                     lastTriggeredShortUserIdxBySidebarId[sid] = sRow.idx
                                     remoteUserShortTurnConvIds.insert(sid)
+                                    remoteNewTurnConvIds.insert(sid)
                                     firedShortTurnIdx = sRow.idx
                                 }
                             } else {
@@ -2413,6 +2443,7 @@ final class ChatStoreMetaObserver {
                                 if prevMaxIdx == nil || maxIdx > prevMaxIdx! {
                                     latestMsgIdxBySidebarId[sid] = maxIdx
                                     remoteActivityConvIds.insert(sid)
+                                    remoteNewTurnConvIds.insert(sid)
                                     advancedAny = true
                                     if latest.isUser == 0 && latest.bytes >= 240 {
                                         completedAssistantTurnConvIds.insert(sid)
@@ -2425,6 +2456,7 @@ final class ChatStoreMetaObserver {
                                 if let sRow = latestShortUser, sRow.idx > prevShort && sRow.idx > bootMax {
                                     lastTriggeredShortUserIdxBySidebarId[sid] = sRow.idx
                                     remoteUserShortTurnConvIds.insert(sid)
+                                    remoteNewTurnConvIds.insert(sid)
                                     firedShortTurnIdx = sRow.idx
                                 }
                             }
@@ -2449,9 +2481,20 @@ final class ChatStoreMetaObserver {
                         let logSid = preferredSidebarIdForChat(uuid: chat.uuid, robinId: chat.robinId)
                         let sInfo = firedShortTurnIdx.map { " shortUserIdx=\($0)" } ?? ""
                         if let rx = reindexLogged {
+                            lastLoggedActivityBySid[logSid] = (rx.curIdx, wm.latestByteSize, now)
                             log("META_EVENT reindex [\(logSid)] prevIdx=\(rx.prevIdx) -> idx=\(rx.curIdx) lastUpdDelta=\(String(format: "%.1f", rx.deltaSec))s\(sInfo)")
                         } else if advancedAny || firedShortTurnIdx != nil {
-                            log("META_EVENT remoteActivity [\(logSid)] idx=\(maxIdx) userTurn=\(wm.latestIsUserTurn ? 1 : 0) bytes=\(wm.latestByteSize)\(sInfo)")
+                            if shouldLogRemoteActivityEvent(
+                                prev: lastLoggedActivityBySid[logSid],
+                                idx: maxIdx,
+                                isUserTurn: wm.latestIsUserTurn,
+                                bytes: wm.latestByteSize,
+                                hasShortTurn: firedShortTurnIdx != nil,
+                                now: now
+                            ) {
+                                lastLoggedActivityBySid[logSid] = (maxIdx, wm.latestByteSize, now)
+                                log("META_EVENT remoteActivity [\(logSid)] idx=\(maxIdx) userTurn=\(wm.latestIsUserTurn ? 1 : 0) bytes=\(wm.latestByteSize)\(sInfo)")
+                            }
                         }
                     }
 
@@ -2474,6 +2517,7 @@ final class ChatStoreMetaObserver {
                             if hasSeededInitial && !seedOnly && latest.idx > prevSeenIdx {
                                 newlyTriggered.insert(sid)
                                 remoteActivityConvIds.insert(sid)
+                                remoteNewTurnConvIds.insert(sid)
                             }
                             if latest.idx > prevSeenIdx {
                                 lastSeenRemoteSyncMsgIdx[sid] = latest.idx
@@ -3216,6 +3260,9 @@ func scanWindow(
     func matchTextForError(_ rawTxt: String) {
         let txt = rawTxt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !txt.isEmpty else { return }
+        if isMessageFooterOrMetadataRow(rowTexts: [txt], hasAllowOrDenyButton: false) {
+            return
+        }
         if result.latestTextSample.isEmpty {
             let flat = txt.replacingOccurrences(of: "\n", with: " ")
             result.latestTextSample = String(flat.suffix(180))
@@ -3408,7 +3455,7 @@ func scanWindow(
             var userTexts: [String] = []
             var sawAssistantMarker = false
             var rowTexts: [String] = []
-            var rowButtons: [(AXUIElement, String, Int)] = []
+            var rowButtons: [(AXUIElement, String, String)] = []
             var rowEvalCandidates: [(AXUIElement, ButtonEvalInput)] = []
             var rowHasDenyButton = false
 
@@ -3483,7 +3530,7 @@ func scanWindow(
                     } else if isRetryButton(trimmed, ident: ident) {
                         sawAssistantMarker = true
                     }
-                    rowButtons.append((el, ident, desc.count))
+                    rowButtons.append((el, ident, desc))
                     return
                 }
 
@@ -3598,8 +3645,9 @@ func scanWindow(
 
             if checkErrorText {
                 var hasSubstantiveBtnText = false
-                for (btnEl, btnId, btnDescLen) in rowButtons {
-                    if btnDescLen >= 24 && btnId != "copy-button" && btnId != "thumb-up-unselected" && btnId != "thumb-down-unselected" {
+                for (btnEl, btnId, btnDesc) in rowButtons {
+                    if btnDesc.count >= 24 && btnId != "copy-button" && btnId != "thumb-up-unselected" && btnId != "thumb-down-unselected" &&
+                       !isMessageFooterOrMetadataRow(rowTexts: [btnDesc], hasAllowOrDenyButton: false) {
                         hasSubstantiveBtnText = true
                     }
                     checkButton(btnEl, ident: btnId, inMessageRow: true, checkAllow: false)
@@ -7116,6 +7164,21 @@ func resolvePreferredAuthorizedMountTargetAX(
     return rawCanon
 }
 
+func deduplicateResolvedMountTargetsAX(folders: [String], authorizedFolders: Set<String>) -> [String] {
+    var result: [String] = []
+    var seen: Set<String> = []
+    for raw in folders {
+        let resolved = resolvePreferredAuthorizedMountTargetAX(targetFolder: raw, authorizedFolders: authorizedFolders)
+        let canon = canonicalizeMountPath(resolved)
+        guard !canon.isEmpty else { continue }
+        if !seen.contains(canon) {
+            seen.insert(canon)
+            result.append(canon)
+        }
+    }
+    return result
+}
+
 func matchesEllipsizedFolderPathAX(
     pattern: String,
     fullPath: String,
@@ -7810,8 +7873,18 @@ func drainPendingFolderDialogsAX(axApp: AXUIElement, window: AXUIElement, maxPas
     return actedCount
 }
 
-func handleFolderAllowSheetAX(window: AXUIElement, axApp: AXUIElement? = nil, expectedBasename: String, minExpectedCount: Int = 0) -> (ok: Bool, error: String?) {
+func handleFolderAllowSheetAX(
+    window: AXUIElement,
+    axApp: AXUIElement? = nil,
+    expectedBasename: String,
+    minExpectedCount: Int = 0,
+    alreadyAttachedBasenames: [String] = []
+) -> (ok: Bool, error: String?) {
     var rejectError: String? = nil
+    var expectedList = alreadyAttachedBasenames
+    if !expectedBasename.isEmpty && !expectedList.contains(expectedBasename) {
+        expectedList.append(expectedBasename)
+    }
     func verifyChipMounted() -> Bool {
         if hasAllFilesAndFoldersChipAX(in: window) { return true }
         let st = findFolderChipCountAX(in: window, expectedBasename: expectedBasename)
@@ -7819,7 +7892,7 @@ func handleFolderAllowSheetAX(window: AXUIElement, axApp: AXUIElement? = nil, ex
         if minExpectedCount > 0 {
             let curCount = countAttachedFolderChipsAX(
                 in: window,
-                expectedAttachedBasenames: expectedBasename.isEmpty ? [] : [expectedBasename]
+                expectedAttachedBasenames: expectedList
             )
             if curCount >= minExpectedCount {
                 return true
@@ -7869,7 +7942,8 @@ func handleFolderAllowSheetAX(window: AXUIElement, axApp: AXUIElement? = nil, ex
         if verifyChipMounted() {
             return (true, nil)
         }
-        return (false, "folder chip '\(expectedBasename)' did not attach after selection (minExpectedCount=\(minExpectedCount), curCount=\(countAttachedFolderChipsAX(in: window)))")
+        let curCount = countAttachedFolderChipsAX(in: window, expectedAttachedBasenames: expectedList)
+        return (false, "folder chip '\(expectedBasename)' did not attach after selection (minExpectedCount=\(minExpectedCount), curCount=\(curCount))")
     }
     return (true, nil)
 }
@@ -7881,7 +7955,8 @@ func completeOpenPanelFolderSelectionAX(
     targetFolder: String,
     snapshot: inout DesktopSnapshotAX?,
     didElevateFocus: inout Bool,
-    minExpectedCount: Int = 0
+    minExpectedCount: Int = 0,
+    alreadyAttachedBasenames: [String] = []
 ) -> (ok: Bool, code: String, error: String?) {
     let geminiPID = app.processIdentifier
     var openHandle: OpenPanelHandleAX? = nil
@@ -8140,7 +8215,13 @@ func completeOpenPanelFolderSelectionAX(
     }
 
     let folderBase = URL(fileURLWithPath: targetFolder).lastPathComponent
-    let allowRes = handleFolderAllowSheetAX(window: mainWindow, axApp: axApp, expectedBasename: folderBase, minExpectedCount: minExpectedCount)
+    let allowRes = handleFolderAllowSheetAX(
+        window: mainWindow,
+        axApp: axApp,
+        expectedBasename: folderBase,
+        minExpectedCount: minExpectedCount,
+        alreadyAttachedBasenames: alreadyAttachedBasenames
+    )
     return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
 }
 
@@ -8224,6 +8305,10 @@ func attachSingleFolderAX(
     let homeBase = URL(fileURLWithPath: homeCanon).lastPathComponent
     let beforeChipCount = countAttachedFolderChipsAX(in: window, expectedAttachedBasenames: alreadyAttachedBasenames)
     let nextMinChipCount = beforeChipCount + 1
+
+    if !folderBase.isEmpty && alreadyAttachedBasenames.contains(folderBase) && beforeChipCount >= 1 && !findFolderChipCountAX(in: window, expectedBasename: folderBase).hasFoldersZero {
+        return (true, "ok", nil)
+    }
 
     // 若目标单目录芯片已挂载在输入栏，直接短路返回成功
     let preChip = findFolderChipCountAX(in: window, expectedBasename: folderBase)
@@ -8693,7 +8778,8 @@ func attachSingleFolderAX(
             targetFolder: folderCanon,
             snapshot: &snapshot,
             didElevateFocus: &didElevateFocus,
-            minExpectedCount: nextMinChipCount
+            minExpectedCount: nextMinChipCount,
+            alreadyAttachedBasenames: alreadyAttachedBasenames
         )
         return (opRes.ok, opRes.code, opRes.error)
     }
@@ -8804,7 +8890,7 @@ func attachSingleFolderAX(
                     if let rs = reopen.sem { _ = rs.wait(timeout: .now() + 0.8) }
                     cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
                     if rErr == .success || rErr == .cannotComplete {
-                        let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: folderBase, minExpectedCount: max(1, beforeChipCount))
+                        let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: folderBase, minExpectedCount: max(1, beforeChipCount), alreadyAttachedBasenames: alreadyAttachedBasenames)
                         if allowRes.ok { return (true, "ok", nil) }
                     }
                 }
@@ -8815,7 +8901,7 @@ func attachSingleFolderAX(
                 guard pressErr == .success || pressErr == .cannotComplete else {
                     return (false, "ax_failed", "AXPress on folder menu item '\(exact.label)' failed (\(pressErr.rawValue))")
                 }
-                let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: folderBase, minExpectedCount: nextMinChipCount)
+                let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: folderBase, minExpectedCount: nextMinChipCount, alreadyAttachedBasenames: alreadyAttachedBasenames)
                 return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
             }
         }
@@ -8838,7 +8924,7 @@ func attachSingleFolderAX(
             if let s = attemptSem { _ = s.wait(timeout: .now() + 0.8) }
             cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
             if spErr == .success || spErr == .cannotComplete {
-                let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: pBase, minExpectedCount: nextMinChipCount)
+                let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: pBase, minExpectedCount: nextMinChipCount, alreadyAttachedBasenames: alreadyAttachedBasenames)
                 if allowRes.ok {
                     return (true, "ok", nil)
                 }
@@ -8858,7 +8944,8 @@ func attachSingleFolderAX(
                     targetFolder: folderCanon,
                     snapshot: &snapshot,
                     didElevateFocus: &didElevateFocus,
-                    minExpectedCount: nextMinChipCount
+                    minExpectedCount: nextMinChipCount,
+                    alreadyAttachedBasenames: alreadyAttachedBasenames
                 )
                 if opRes.ok {
                     return (true, "ok", nil)
@@ -8899,7 +8986,7 @@ func attachSingleFolderAX(
             if let s = attemptSem { _ = s.wait(timeout: .now() + 0.8) }
             cancelAllMenus(in: [window, axApp], targetPID: geminiPID)
             if pErr == .success || pErr == .cannotComplete {
-                let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: pBase, minExpectedCount: nextMinChipCount)
+                let allowRes = handleFolderAllowSheetAX(window: window, axApp: axApp, expectedBasename: pBase, minExpectedCount: nextMinChipCount, alreadyAttachedBasenames: alreadyAttachedBasenames)
                 return (allowRes.ok, allowRes.ok ? "ok" : "ax_failed", allowRes.error)
             }
         }
@@ -8926,7 +9013,8 @@ func attachSingleFolderAX(
                     targetFolder: folderCanon,
                     snapshot: &snapshot,
                     didElevateFocus: &didElevateFocus,
-                    minExpectedCount: nextMinChipCount
+                    minExpectedCount: nextMinChipCount,
+                    alreadyAttachedBasenames: alreadyAttachedBasenames
                 )
                 return (opRes.ok, opRes.code, opRes.error)
             }
@@ -10182,10 +10270,11 @@ func nativeDispatchTaskAX(
             return ["ok": false, "status": "failed", "code": "ax_failed", "error": "Folders button not found in Task mode"]
         }
 
-        // 3. 逐个挂载所需工作目录（ConnectedFolderNSMenu 菜单 & 搜索框优先 -> Swift 原生 NSOpenPanel 闭环兜底）
+        // 3. 逐个挂载所需工作目录（先收敛并去重已授权安全父目录，避免重复计数/反选已挂载 chip）
         let authorizedSet = Set(readAuthorizedConnectedFolders())
+        let resolvedFolders = deduplicateResolvedMountTargetsAX(folders: requiredFolders, authorizedFolders: authorizedSet)
         var mountedBasenames: [String] = []
-        for folder in requiredFolders {
+        for folder in resolvedFolders {
             let mountRes = attachSingleFolderAX(
                 app: app,
                 axApp: axApp,
@@ -10206,7 +10295,7 @@ func nativeDispatchTaskAX(
                     "error": mountRes.error ?? "failed to attach folder '\(folder)'",
                 ]
             }
-            let mountedBase = URL(fileURLWithPath: canonicalizeMountPath(folder)).lastPathComponent
+            let mountedBase = URL(fileURLWithPath: folder).lastPathComponent
             if !mountedBase.isEmpty && !mountedBasenames.contains(mountedBase) {
                 mountedBasenames.append(mountedBase)
             }
@@ -13471,6 +13560,7 @@ func runEventsSelfTest() -> Bool {
     let zhBackupRow = ["此任务的关联文件夹已备份，24 小时内有效。"]
     let enDisclaimerRow = ["Gemini is AI and can make mistakes."]
     let schedFooterRow = ["巡检推进3D互动场迭代 ran on 28 December at 15:05"]
+    let schedFooterObjRow = ["循环优化 PondHeist 锦池物语 ran on December 29 at 14:28\u{00a0}\u{fffc}"]
     let realDisconnectRow = ["Mac 客户端处于离线状态，ran on 28 December at 15:05，请重新上线"]
     let longAssistantRow = [String(repeating: "详情说明 ", count: 80) + "Files in your connected folders are backed up for this task."]
     check(
@@ -13478,10 +13568,64 @@ func runEventsSelfTest() -> Bool {
             && isMessageFooterOrMetadataRow(rowTexts: zhBackupRow, hasAllowOrDenyButton: false)
             && isMessageFooterOrMetadataRow(rowTexts: enDisclaimerRow, hasAllowOrDenyButton: false)
             && isMessageFooterOrMetadataRow(rowTexts: schedFooterRow, hasAllowOrDenyButton: false)
+            && isMessageFooterOrMetadataRow(rowTexts: schedFooterObjRow, hasAllowOrDenyButton: false)
             && !isMessageFooterOrMetadataRow(rowTexts: enBackupRow, hasAllowOrDenyButton: true)
             && !isMessageFooterOrMetadataRow(rowTexts: realDisconnectRow, hasAllowOrDenyButton: false)
             && !isMessageFooterOrMetadataRow(rowTexts: longAssistantRow, hasAllowOrDenyButton: false),
         "E59 中英文备份横幅/免责声明/定时任务足迹精准过滤且绝不误伤含 Allow 按钮或真实断连正文行"
+    )
+
+    // E60 & E61: Streaming byte growth preserves FLAG backoff, emits newTurn on actual turn change, and throttles logs
+    let streamTmpDir = NSTemporaryDirectory() + "gemini_allow_stream_backoff_\(getpid())_\(UUID().uuidString)"
+    let streamUserDir = streamTmpDir + "/user2"
+    let streamDbPath = streamUserDir + "/ChatInfo2.store"
+    try? fm.createDirectory(atPath: streamUserDir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(atPath: streamTmpDir) }
+    var streamDb: OpaquePointer?
+    if sqlite3_open(streamDbPath, &streamDb) == SQLITE_OK, let streamHandle = streamDb {
+        defer { sqlite3_close(streamHandle) }
+        func execStreamSql(_ sql: String) { _ = sqlite3_exec(streamHandle, sql, nil, nil, nil) }
+        execStreamSql("CREATE TABLE ZCHATINFOSTOREDMODEL (ZCHATUUID TEXT, ZROBINCONVERSATIONID TEXT, ZLASTUPDATEDTIME REAL);")
+        execStreamSql("CREATE TABLE ZCHATMESSAGESTOREDMODEL (ZCHATUUID TEXT, ZMESSAGEINDEX INTEGER, ZISUSERTURN INTEGER, ZCREATEDTIME REAL, ZBYTESIZE INTEGER);")
+        execStreamSql("INSERT INTO ZCHATINFOSTOREDMODEL VALUES ('uuid-stream-1', 'c_stream00000001', 700.0);")
+        execStreamSql("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('uuid-stream-1', 1, 1, 699.0, 2000);")
+        execStreamSql("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('uuid-stream-1', 2, 0, 700.0, 284);")
+        let streamObs = ChatStoreMetaObserver(cacheBase: streamTmpDir, refreshIntervalSec: 0.0)
+        let streamSid = "sidebar.conversation.c_stream00000001"
+        _ = streamObs.refreshIfNeeded(now: t0, seedOnly: true)
+        _ = streamObs.takeRemoteActivityConvIds()
+        _ = streamObs.takeRemoteNewTurnConvIds()
+
+        execStreamSql("UPDATE ZCHATMESSAGESTOREDMODEL SET ZBYTESIZE = 5416 WHERE ZCHATUUID = 'uuid-stream-1' AND ZMESSAGEINDEX = 2;")
+        _ = streamObs.refreshIfNeeded(now: t0.addingTimeInterval(2))
+        let actOnBytes = streamObs.takeRemoteActivityConvIds()
+        let newTurnOnBytes = streamObs.takeRemoteNewTurnConvIds()
+
+        execStreamSql("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES ('uuid-stream-1', 3, 1, 705.0, 24);")
+        execStreamSql("UPDATE ZCHATINFOSTOREDMODEL SET ZLASTUPDATEDTIME = 705.0 WHERE ZCHATUUID = 'uuid-stream-1';")
+        _ = streamObs.refreshIfNeeded(now: t0.addingTimeInterval(5))
+        let actOnTurn = streamObs.takeRemoteActivityConvIds()
+        let newTurnOnIdx3 = streamObs.takeRemoteNewTurnConvIds()
+        check(
+            actOnBytes.contains(streamSid)
+                && !newTurnOnBytes.contains(streamSid)
+                && actOnTurn.contains(streamSid)
+                && newTurnOnIdx3.contains(streamSid),
+            "E60 同索引流式字节增长仅触发 remoteActivity 而不清空 FLAG 冷却，新消息索引推进时触发 remoteNewTurn"
+        )
+    } else {
+        check(false, "E60 无法创建临时 sqlite db")
+    }
+
+    let logPrev = (idx: 40, bytes: 3809, time: t0)
+    check(
+        shouldLogRemoteActivityEvent(prev: nil, idx: 40, isUserTurn: false, bytes: 3809, hasShortTurn: false, now: t0)
+            && !shouldLogRemoteActivityEvent(prev: logPrev, idx: 40, isUserTurn: false, bytes: 4404, hasShortTurn: false, now: t0.addingTimeInterval(2))
+            && shouldLogRemoteActivityEvent(prev: logPrev, idx: 40, isUserTurn: false, bytes: 12002, hasShortTurn: false, now: t0.addingTimeInterval(2))
+            && shouldLogRemoteActivityEvent(prev: logPrev, idx: 40, isUserTurn: false, bytes: 4404, hasShortTurn: false, now: t0.addingTimeInterval(11))
+            && shouldLogRemoteActivityEvent(prev: logPrev, idx: 41, isUserTurn: false, bytes: 100, hasShortTurn: false, now: t0.addingTimeInterval(1))
+            && shouldLogRemoteActivityEvent(prev: logPrev, idx: 40, isUserTurn: true, bytes: 193, hasShortTurn: false, now: t0.addingTimeInterval(1)),
+        "E61 META_EVENT remoteActivity 对 10s 内 <8KB 的流式递增自动节流，新 idx/用户回合/大增量/超 10s 立即打点"
     )
 
     if failures.isEmpty {
@@ -14294,6 +14438,23 @@ func runHealthAndMountSelfTest() -> Bool {
             && h98Meta.reason == nil && !h98Meta.blockedByQuota
             && h98Quota.reason == nil && h98Quota.blockedByQuota,
         "H98 助手回复末尾引号/标点及倒数第3行独立「重新上线」命中，同时严格遵守元讨论与配额拦截"
+    )
+
+    let authSetH99: Set<String> = [
+        "/Users/lincoln.law",
+        "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono"
+    ]
+    let dedupedH99 = deduplicateResolvedMountTargetsAX(
+        folders: [
+            "/Users/lincoln.law",
+            "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono",
+            "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono/.codex-worktrees/pocketfun-web-tapp-deploy"
+        ],
+        authorizedFolders: authSetH99
+    )
+    check(
+        dedupedH99 == ["/Users/lincoln.law", "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono"],
+        "H99 deduplicateResolvedMountTargetsAX 将已授权父目录及其子 worktree 折叠去重为唯一挂载集合"
     )
 
     if failures.isEmpty {
@@ -16043,13 +16204,16 @@ while true {
         }()
         nextTickDbDirty = false
         let remoteActivityIds = metaObserver.takeRemoteActivityConvIds()
+        let remoteNewTurnIds = metaObserver.takeRemoteNewTurnConvIds()
         let completedAssistantIds = metaObserver.takeCompletedAssistantTurnConvIds()
         let shortUserTurnIds = metaObserver.takeRemoteUserShortTurnConvIds()
-        if !remoteActivityIds.isEmpty {
-            for cid in remoteActivityIds {
+        if !remoteNewTurnIds.isEmpty {
+            for cid in remoteNewTurnIds {
                 inspectedFlagWatermark.removeValue(forKey: cid)
                 sessionAttempts.removeValue(forKey: cid)
             }
+        }
+        if !remoteActivityIds.isEmpty {
             lastBurstUntil = max(lastBurstUntil, loopNow.addingTimeInterval(6.0))
         }
         if remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled {

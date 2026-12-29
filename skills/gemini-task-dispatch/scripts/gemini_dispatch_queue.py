@@ -3679,7 +3679,9 @@ def reconcile_sidebar_titles(
         if cid in chain_closed_map:
             target_arch = chain_closed_map[cid]
             needs_chain_fix = (not clean_title) or (not RENAME_TITLE_RE.match(clean_title))
-            if not needs_chain_fix:
+            if clean_title == target_arch or (target_arch.startswith("[阻塞]") and clean_title.startswith("[阻塞]")):
+                needs_chain_fix = False
+            elif not needs_chain_fix:
                 if target_arch.startswith("[阻塞]"):
                     needs_chain_fix = clean_title.startswith(("[进行中]", "[待开始]"))
                 else:
@@ -3716,6 +3718,8 @@ def reconcile_sidebar_titles(
             t_closed
             and expected_status in terminal_set
             and ACTIVE_TASK_STATUS_RE.match(clean_title) is not None
+            and not clean_title.startswith(f"[{expected_status}]")
+            and clean_title != expected_title
             and not is_ui_active
         )
         if is_unnamed_or_drifted:
@@ -12811,6 +12815,7 @@ def drain(opts: Options) -> dict[str, Any]:
                                 ignore_quota=True,
                             )
                         )
+                ran_kind = job_kind(job)
                 outcome = run_job(root, job, opts)
                 summary["processed"].append(outcome)
                 if umbrella_guard_id is not None and guard is not None:
@@ -12818,6 +12823,15 @@ def drain(opts: Options) -> dict[str, Any]:
                         guard.cmd_heartbeat(argparse.Namespace(id=umbrella_guard_id, ttl=300.0))
                 if umbrella_guard_id is not None and opts.executor is None:
                     cur_db_mtime = _latest_chatstore_mtime()
+                    if ran_kind in ("rename", "delete") and outcome.get("outcome") not in (
+                        "retry",
+                        "failed",
+                        "deferred_needs_focus",
+                        "quota",
+                        "deferred_user_draft",
+                    ):
+                        # Lightweight rename/delete actions write ChatInfo2.store themselves; don't yield to self-writes.
+                        umbrella_guard_db_mtime = max(umbrella_guard_db_mtime, cur_db_mtime)
                     held_s = max(0.0, time.time() - umbrella_guard_acquired_at)
                     yield_reason = ""
                     if umbrella_guard_db_mtime > 0 and cur_db_mtime > umbrella_guard_db_mtime:
@@ -12874,7 +12888,36 @@ def _maybe_periodic_sidebar_reconcile(opts: Options) -> Optional[dict[str, Any]]
     return None
 
 
+def _rotate_launchd_stdout_log(
+    log_path: Optional[Path] = None,
+    max_bytes: int = 2_000_000,
+) -> bool:
+    """Copy-and-truncate launchd stdout log in place once size exceeds max_bytes."""
+    if log_path is None:
+        default_real_state_dir = _real_user_home() / ".local" / "state" / "gemini-dispatch"
+        if os.environ.get("GEMINI_DISPATCH_QUEUE_QUIET") != "1" or state_dir_path() != default_real_state_dir:
+            return False
+        log_path = _real_user_home() / "Library" / "Logs" / "gemini-dispatch-queue.stdout.log"
+    try:
+        if not log_path.exists() or log_path.stat().st_size <= max_bytes:
+            return False
+        bak = log_path.with_name(log_path.name + ".1")
+        with open(log_path, "rb") as src, open(bak, "wb") as dst:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                dst.write(chunk)
+        # Truncate in place because launchd holds an open fd to StandardOutPath.
+        with open(log_path, "wb"):
+            pass
+        return True
+    except OSError:
+        return False
+
+
 def cmd_drain(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    _rotate_launchd_stdout_log()
     ignore_rc = bool(getattr(args, "ignore_runtime_config", False))
     eff_max_open, _, _ = resolve_effective_max_open(args.max_open, ignore_runtime_config=ignore_rc)
     eff_backend = resolve_effective_backend(args.backend, ignore_runtime_config=ignore_rc)
