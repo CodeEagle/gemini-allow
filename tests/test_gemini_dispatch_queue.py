@@ -7360,6 +7360,134 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
             self.assertEqual(bak.read_text(encoding="utf-8"), payload)
             self.assertEqual(p.stat().st_size, 0)
 
+    def test_should_yield_delete_batch_time_slice_and_real_chatstore_schema(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            root = tmp_path / "queue"
+            root.mkdir()
+            cache_base = tmp_path / "cache"
+            user2 = cache_base / "user2"
+            user2.mkdir(parents=True)
+            db_path = user2 / "ChatInfo2.store"
+
+            opts = q.Options(max_jobs=5, min_idle=0, use_guard=False, backend="native-ax")
+            # 1) Time-slice guard yields around max_hold even when no higher-priority jobs exist
+            with mock.patch.dict(os.environ, {"GEMINI_DELETE_BATCH_MAX_HOLD_SEC": "5.0", "GEMINI_CACHE_BASE": str(cache_base)}), \
+                 mock.patch.object(q, "evaluate_global_gates", return_value={"hard_blocked_by": [], "dispatch_blocked_by": [], "open_dirs": []}), \
+                 mock.patch.object(q, "eligible_jobs", return_value=([], {})):
+                reason_ts = q._should_yield_delete_batch(root, opts, time.time() - 6.5)
+                self.assertTrue(reason_ts.startswith("delete_batch_time_slice("), reason_ts)
+
+            # 2) ZCHATMESSAGESTOREDMODEL user short turn -> p0_remote_reconnect_short_turn_detected
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE ZCHATMESSAGESTOREDMODEL (Z_PK INTEGER PRIMARY KEY, ZISUSERTURN INTEGER, ZBYTESIZE INTEGER, ZCREATEDTIME REAL)"
+            )
+            now_cd = time.time() - 978307200.0
+            conn.execute("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES (1, 1, 24, ?)", (now_cd,))
+            conn.commit()
+            conn.close()
+
+            with mock.patch.dict(os.environ, {"GEMINI_DELETE_BATCH_MAX_HOLD_SEC": "60.0", "GEMINI_CACHE_BASE": str(cache_base)}), \
+                 mock.patch.object(q, "evaluate_global_gates", return_value={"hard_blocked_by": [], "dispatch_blocked_by": [], "open_dirs": []}), \
+                 mock.patch.object(q, "eligible_jobs", return_value=([], {})):
+                reason_user = q._should_yield_delete_batch(root, opts, time.time() - 1.0)
+                self.assertEqual(reason_user, "p0_remote_reconnect_short_turn_detected")
+
+            # 3) Fresh assistant reconnect/short turn -> p0_assistant_reconnect_turn_detected
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("DELETE FROM ZCHATMESSAGESTOREDMODEL")
+            conn.execute("INSERT INTO ZCHATMESSAGESTOREDMODEL VALUES (2, 0, 600, ?)", (now_cd,))
+            conn.commit()
+            conn.close()
+
+            with mock.patch.dict(os.environ, {"GEMINI_DELETE_BATCH_MAX_HOLD_SEC": "60.0", "GEMINI_CACHE_BASE": str(cache_base)}), \
+                 mock.patch.object(q, "evaluate_global_gates", return_value={"hard_blocked_by": [], "dispatch_blocked_by": [], "open_dirs": []}), \
+                 mock.patch.object(q, "eligible_jobs", return_value=([], {})):
+                reason_assist = q._should_yield_delete_batch(root, opts, time.time() - 1.0)
+                self.assertEqual(reason_assist, "p0_assistant_reconnect_turn_detected")
+
+    def test_delete_yield_decrements_max_delete_and_uses_breathing_backoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}):
+                q.ensure_dirs(q.queue_root())
+                rc_del, res_del = q.cmd_delete(
+                    argparse.Namespace(
+                        conversation_id="",
+                        match_title="",
+                        prefixes=["[已完成]"],
+                        max_delete=4,
+                        allow_global_prefix=True,
+                        allow_untagged=False,
+                        allow_retire_mgmt=False,
+                        close_tracker=False,
+                        summary="",
+                        owner="",
+                        priority=-100,
+                        delay_sec=0,
+                        urgent=False,
+                        depends_on=[],
+                        dedupe_key="",
+                        max_attempts=5,
+                        force=True,
+                    )
+                )
+                self.assertEqual(rc_del, 0, res_del)
+                root = q.queue_root()
+                jid = res_del["id"]
+                pending_path = q.job_file(root, "pending", jid)
+                self.assertTrue(pending_path.exists())
+                pending_job = json.loads(pending_path.read_text(encoding="utf-8"))
+
+                opts = q.Options(max_jobs=5, min_idle=0, use_guard=False, backend="native-ax")
+                t_before = time.time()
+                slice1_out = json.dumps(
+                    {
+                        "status": "yielded",
+                        "deleted_count": 2,
+                        "deleted": [
+                            {"conversation_id": "c_s1_1", "title": "[已完成][A]1"},
+                            {"conversation_id": "c_s1_2", "title": "[已完成][A]2"},
+                        ],
+                        "detail": "delete_batch_time_slice(18.2s)",
+                    }
+                )
+                with mock.patch.object(q, "native_ax_delete_executor", return_value=(0, slice1_out)):
+                    r1 = q.run_delete_job(root, pending_job, opts)
+                self.assertEqual(r1["outcome"], "yielded")
+                self.assertEqual(r1["deleted_count"], 2)
+
+                requeued = json.loads(q.job_file(root, "pending", jid).read_text(encoding="utf-8"))
+                self.assertEqual(requeued["max_delete"], 2)
+                self.assertEqual(requeued["batch_deleted_total"], 2)
+                self.assertGreaterEqual(requeued["not_before"], t_before + 10.0)
+
+                # Slice 2 yields 2 more rows, reaching remaining max_delete == 0 -> done with cumulative count 4
+                slice2_out = json.dumps(
+                    {
+                        "status": "yielded",
+                        "deleted_count": 2,
+                        "deleted": [
+                            {"conversation_id": "c_s2_1", "title": "[已完成][A]3"},
+                            {"conversation_id": "c_s2_2", "title": "[已完成][A]4"},
+                        ],
+                        "detail": "delete_batch_time_slice(18.5s)",
+                    }
+                )
+                with mock.patch.object(q, "native_ax_delete_executor", return_value=(0, slice2_out)):
+                    r2 = q.run_delete_job(root, requeued, opts)
+                self.assertEqual(r2["outcome"], "deleted")
+                self.assertEqual(r2["deleted_count"], 4)
+                done_path = q.job_file(root, "done", jid)
+                self.assertTrue(done_path.exists())
+                done_job = json.loads(done_path.read_text(encoding="utf-8"))
+                self.assertIsNotNone(done_job)
+                self.assertEqual(done_job["batch_deleted_total"], 4)
+                self.assertEqual(done_job["result"]["deleted_count"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11889,7 +11889,15 @@ def _perform_sidebar_row_delete_cua(
 
 
 def _should_yield_delete_batch(root: Path, opts: Options, started_at: float) -> str:
-    """Return non-empty reason if delete batch must yield immediately to P0 (重新上线/重新连接) or P1/P2 (dispatch/rename)."""
+    """Return non-empty reason if delete batch must yield immediately to time-slice, P0 (重新上线/重新连接), or P1/P2 (dispatch/rename)."""
+    max_hold_s = 18.0
+    with contextlib.suppress(Exception):
+        max_hold_s = max(5.0, float(os.environ.get("GEMINI_DELETE_BATCH_MAX_HOLD_SEC", "18.0") or "18.0"))
+    if started_at > 0:
+        held_s = time.time() - started_at
+        if held_s >= max_hold_s:
+            return f"delete_batch_time_slice({held_s:.1f}s)"
+
     # 1) Check if any eligible P1 dispatch or P2 rename job is waiting in pending/
     with contextlib.suppress(Exception):
         gates = evaluate_global_gates(opts)
@@ -11901,8 +11909,9 @@ def _should_yield_delete_batch(root: Path, opts: Options, started_at: float) -> 
                 if ck in ("dispatch", "rename"):
                     return f"higher_priority_{ck}_ready:{cand['id']}"
 
-    # 2) Check if gemini-allow has a fresh short user turn in ChatInfo2.store (P0 重新上线/重新连接 signal)
-    caches_root = Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS"
+    # 2) Check if gemini-allow has a fresh reconnect signal in ChatInfo2.store (P0 重新上线/重新连接 signal)
+    env_base = os.environ.get("GEMINI_CACHE_BASE", "").strip()
+    caches_root = Path(env_base).expanduser() if env_base else (Path.home() / "Library" / "Caches" / "com.google.GeminiMacOS")
     with contextlib.suppress(Exception):
         if caches_root.is_dir():
             # CoreData epoch is 2001-01-01 00:00:00 UTC (+978307200s from Unix epoch)
@@ -11915,13 +11924,21 @@ def _should_yield_delete_batch(root: Path, opts: Options, started_at: float) -> 
                 try:
                     cur = conn.cursor()
                     rows = cur.execute(
-                        "SELECT ZISUSERTURN, ZBYTESIZE, ZLASTUPDATEDTIME FROM ZCHATMESSAGE "
-                        "WHERE ZISUSERTURN = 1 AND ZBYTESIZE > 0 AND ZBYTESIZE <= 512 AND ZLASTUPDATEDTIME >= ? "
-                        "ORDER BY ZLASTUPDATEDTIME DESC LIMIT 1",
+                        "SELECT ZISUSERTURN, ZBYTESIZE, ZCREATEDTIME FROM ZCHATMESSAGESTOREDMODEL "
+                        "WHERE ZISUSERTURN = 1 AND ZBYTESIZE > 0 AND ZBYTESIZE <= 512 AND ZCREATEDTIME >= ? "
+                        "ORDER BY ZCREATEDTIME DESC LIMIT 1",
                         (coredata_cutoff,),
                     ).fetchall()
                     if rows:
                         return "p0_remote_reconnect_short_turn_detected"
+                    assist_rows = cur.execute(
+                        "SELECT ZISUSERTURN, ZBYTESIZE, ZCREATEDTIME FROM ZCHATMESSAGESTOREDMODEL "
+                        "WHERE ZISUSERTURN = 0 AND ZBYTESIZE > 0 AND ZBYTESIZE <= 4096 AND ZCREATEDTIME >= ? "
+                        "ORDER BY ZCREATEDTIME DESC LIMIT 1",
+                        (coredata_cutoff,),
+                    ).fetchall()
+                    if assist_rows:
+                        return "p0_assistant_reconnect_turn_detected"
                 finally:
                     conn.close()
     return ""
@@ -12343,17 +12360,40 @@ def run_delete_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
                 if cid:
                     _close_in_tracker_if_needed(job, cid, ctitle or "[已完成]")
         yield_detail = str((result or {}).get("detail") or "yielded_to_higher_priority")
+        prev_total = int(job.get("batch_deleted_total") or 0)
+        new_total = prev_total + len(deleted_list)
+        prev_max = max(1, int(job.get("max_delete") or 50))
+        remaining_max = prev_max - len(deleted_list)
+        if len(deleted_list) > 0 and remaining_max <= 0:
+            with queue_lock(root):
+                job["finished_at"] = time.time()
+                job["batch_deleted_total"] = new_total
+                job["result"] = {
+                    "deleted_count": new_total,
+                    "deleted": deleted_list,
+                    "detail": yield_detail,
+                }
+                add_history(job, "deleted", f"count={new_total} (slice_cap:{yield_detail})")
+                move_job(root, job, "running", "done")
+                cleanup_sidecars(root, jid)
+            log(f"QUEUE delete-done {jid} deleted_count={new_total}")
+            return {"id": jid, "kind": "delete", "outcome": "deleted", "deleted_count": new_total}
+        backoff_s = 12.0 if yield_detail.startswith(("p0_", "delete_batch_time_slice")) else 3.0
         with queue_lock(root):
-            job["not_before"] = time.time() + 3.0
-            add_history(job, "yielded", f"deleted={len(deleted_list)} reason={yield_detail}")
+            job["batch_deleted_total"] = new_total
+            if deleted_list:
+                job["max_delete"] = max(1, remaining_max)
+            job["not_before"] = time.time() + backoff_s
+            add_history(job, "yielded", f"deleted={len(deleted_list)} total={new_total} reason={yield_detail}")
             move_job(root, job, "running", "pending")
             cleanup_sidecars(root, jid)
-        log(f"QUEUE delete-yield {jid} partial_deleted={len(deleted_list)} reason={yield_detail}")
+        log(f"QUEUE delete-yield {jid} partial_deleted={len(deleted_list)} total_deleted={new_total} reason={yield_detail}")
         return {"id": jid, "kind": "delete", "outcome": "yielded", "deleted_count": len(deleted_list), "detail": yield_detail}
 
     if status == "deleted":
         deleted_list = list((result or {}).get("deleted") or [])
         deleted_count = int((result or {}).get("deleted_count", len(deleted_list)))
+        total_deleted_count = int(job.get("batch_deleted_total") or 0) + deleted_count
         closed_ids: list[str] = []
         if job.get("close_tracker", True):
             close_items = list(deleted_list)
@@ -12371,18 +12411,19 @@ def run_delete_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
                     if ok_c:
                         closed_ids.append(cid)
         job["finished_at"] = time.time()
+        job["batch_deleted_total"] = total_deleted_count
         job["result"] = {
-            "deleted_count": deleted_count,
+            "deleted_count": total_deleted_count,
             "deleted": deleted_list,
             "conversation_id": str((result or {}).get("conversation_id") or ""),
             "tracker_closed_ids": closed_ids,
             "detail": str((result or {}).get("detail") or ""),
         }
-        add_history(job, "deleted", f"count={deleted_count}")
+        add_history(job, "deleted", f"count={total_deleted_count}")
         move_job(root, job, "running", "done")
         cleanup_sidecars(root, jid)
-        log(f"QUEUE delete-done {jid} deleted_count={deleted_count}")
-        return {"id": jid, "kind": "delete", "outcome": "deleted", "deleted_count": deleted_count}
+        log(f"QUEUE delete-done {jid} deleted_count={total_deleted_count}")
+        return {"id": jid, "kind": "delete", "outcome": "deleted", "deleted_count": total_deleted_count}
 
     err_msg = extract_executor_error(out)
     detail = str((result or {}).get("detail") or (f"rc={rc}: {err_msg}" if err_msg else f"rc={rc}, unparseable output"))[:300]

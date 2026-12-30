@@ -11302,6 +11302,20 @@ func computePostScrollRescanBudget(deadlineRemaining: TimeInterval) -> TimeInter
     return max(1.6, min(2.2, deadlineRemaining))
 }
 
+func shouldClickScrollToBottomInRescan(
+    isStreaming: Bool,
+    allowButtonsEmpty: Bool,
+    hasErrorReason: Bool,
+    hasAssistantReconnectReason: Bool,
+    autoScrollCount: Int
+) -> Bool {
+    guard allowButtonsEmpty else { return false }
+    if isStreaming {
+        return autoScrollCount < 1
+    }
+    return !hasErrorReason && !hasAssistantReconnectReason && autoScrollCount < 2
+}
+
 func reconnectMaxUnloadedRetries(
     prio: Int,
     matchedTarget: Bool,
@@ -13626,6 +13640,16 @@ func runEventsSelfTest() -> Bool {
             && shouldLogRemoteActivityEvent(prev: logPrev, idx: 41, isUserTurn: false, bytes: 100, hasShortTurn: false, now: t0.addingTimeInterval(1))
             && shouldLogRemoteActivityEvent(prev: logPrev, idx: 40, isUserTurn: true, bytes: 193, hasShortTurn: false, now: t0.addingTimeInterval(1)),
         "E61 META_EVENT remoteActivity 对 10s 内 <8KB 的流式递增自动节流，新 idx/用户回合/大增量/超 10s 立即打点"
+    )
+
+    check(
+        shouldClickScrollToBottomInRescan(isStreaming: false, allowButtonsEmpty: true, hasErrorReason: false, hasAssistantReconnectReason: false, autoScrollCount: 0)
+            && shouldClickScrollToBottomInRescan(isStreaming: false, allowButtonsEmpty: true, hasErrorReason: false, hasAssistantReconnectReason: false, autoScrollCount: 1)
+            && !shouldClickScrollToBottomInRescan(isStreaming: false, allowButtonsEmpty: true, hasErrorReason: false, hasAssistantReconnectReason: false, autoScrollCount: 2)
+            && shouldClickScrollToBottomInRescan(isStreaming: true, allowButtonsEmpty: true, hasErrorReason: false, hasAssistantReconnectReason: false, autoScrollCount: 0)
+            && !shouldClickScrollToBottomInRescan(isStreaming: true, allowButtonsEmpty: true, hasErrorReason: false, hasAssistantReconnectReason: false, autoScrollCount: 1)
+            && !shouldClickScrollToBottomInRescan(isStreaming: true, allowButtonsEmpty: false, hasErrorReason: false, hasAssistantReconnectReason: false, autoScrollCount: 0),
+        "E62 rescanAfterSwitch 在假 streaming 仅保留 1 次触底补检，已见 Allow 按钮或达到次数上限时不再滚动"
     )
 
     if failures.isEmpty {
@@ -16029,8 +16053,13 @@ func rescanAfterSwitch(
             if rescan.isSettingsWindow { continue }
             if winIdx > 0 && lastWin != nil { break }
 
-            if rescan.allowButtons.isEmpty && rescan.errorReason == nil && rescan.assistantReconnectReason == nil && !rescan.isStreaming && autoScrollCount < 2,
-               let sb = rescan.scrollToBottomButton {
+            if shouldClickScrollToBottomInRescan(
+                isStreaming: rescan.isStreaming,
+                allowButtonsEmpty: rescan.allowButtons.isEmpty,
+                hasErrorReason: rescan.errorReason != nil,
+                hasAssistantReconnectReason: rescan.assistantReconnectReason != nil,
+                autoScrollCount: autoScrollCount
+            ), let sb = rescan.scrollToBottomButton {
                 if shouldYieldToDispatchOrStop() { return (nil, nil, false, true) }
                 autoScrollCount += 1
                 scrolledThisPass = true
