@@ -200,6 +200,9 @@ var remoteRestartNeedleRaw = "重启 Gemini|重启Gemini|重启 gemini|重启gem
 var remoteRestartReplyText = "Gemini 已重启并连接上了"
 var remoteRestartMaxMsgLen = 60
 var remoteRestartCooldownSec = 60
+var stuckReconnectAutoRestartEnabled = true
+var stuckReconnectRestartCooldownSec = 300
+var stuckReconnectBlankThreshold = 2
 // 备份上限确认卡片自动放行与 AX 性能退化自愈重启
 var autoDismissBackupLimitEnabled = true
 var autoRestartOnSlowEnabled = true
@@ -329,6 +332,14 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             case "REMOTE_RESTART_REPLY_TEXT": remoteRestartReplyText = val
             case "REMOTE_RESTART_MAX_MSG_LEN": if let n = Int(val), n >= 0 { remoteRestartMaxMsgLen = n }
             case "REMOTE_RESTART_COOLDOWN_SEC": if let n = Int(val), n > 0 { remoteRestartCooldownSec = n }
+            case "STUCK_RECONNECT_RESTART":
+                switch val.lowercased() {
+                    case "1", "true", "yes", "on": stuckReconnectAutoRestartEnabled = true
+                    case "0", "false", "no", "off": stuckReconnectAutoRestartEnabled = false
+                    default: break
+                }
+            case "STUCK_RECONNECT_RESTART_COOLDOWN_SEC": if let n = Int(val), n >= 60 { stuckReconnectRestartCooldownSec = n }
+            case "STUCK_RECONNECT_BLANK_THRESHOLD": if let n = Int(val), n >= 2 { stuckReconnectBlankThreshold = n }
             case "AUTO_DISMISS_BACKUP_LIMIT":
                 switch val.lowercased() {
                     case "1", "true", "yes", "on": autoDismissBackupLimitEnabled = true
@@ -375,6 +386,21 @@ if let conf = try? String(contentsOfFile: confPath, encoding: .utf8) {
             default: break
         }
     }
+}
+if let envRestart = ProcessInfo.processInfo.environment["GEMINI_ALLOW_STUCK_RECONNECT_RESTART"] {
+    switch envRestart.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1", "true", "yes", "on": stuckReconnectAutoRestartEnabled = true
+        case "0", "false", "no", "off": stuckReconnectAutoRestartEnabled = false
+        default: break
+    }
+}
+if let envCd = ProcessInfo.processInfo.environment["GEMINI_ALLOW_STUCK_RECONNECT_RESTART_COOLDOWN_SEC"],
+   let n = Int(envCd.trimmingCharacters(in: .whitespacesAndNewlines)) {
+    stuckReconnectRestartCooldownSec = max(60, n)
+}
+if let envThr = ProcessInfo.processInfo.environment["GEMINI_ALLOW_STUCK_RECONNECT_BLANK_THRESHOLD"],
+   let n = Int(envThr.trimmingCharacters(in: .whitespacesAndNewlines)) {
+    stuckReconnectBlankThreshold = max(2, n)
 }
 
 let allowNeedles = allowNeedleRaw.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -11451,6 +11477,8 @@ var pendingReconnectLastArmedAt: [String: Date] = [:]
 var lastSidebarScrollForReconnectAt: [String: Date] = [:]
 var lastDeepLinkReconnectAt: [String: Date] = [:]
 var deepLinkReconnectAttempts: [String: Int] = [:]
+var lastStuckReconnectRestartAt: Date = .distantPast
+var stuckReconnectRestartedWatermark: [String: String] = [:]
 var prevIgnoreQuotaLogged: Bool? = nil
 var lastQuotaStateResyncAt: Date = .distantPast
 var lastRemoteReconnectInspect: [String: Date] = [:]
@@ -11690,9 +11718,13 @@ func selectOffSidebarDeepLinkCandidate(
     robinToSidebarId: [String: String] = [:],
     now: Date,
     cooldownSec: TimeInterval = 45.0,
-    maxAttempts: Int = 2
+    maxAttempts: Int = 2,
+    inProgressCids: Set<String> = []
 ) -> String? {
     let canonVisible = Set(visibleCids.map {
+        canonicalReconnectSidebarId($0, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+    })
+    let canonInProgress = Set(inProgressCids.map {
         canonicalReconnectSidebarId($0, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
     })
     let canonCurrent = currentSid.map {
@@ -11711,6 +11743,7 @@ func selectOffSidebarDeepLinkCandidate(
     for cid in ordered {
         if let cur = canonCurrent, cid == cur { continue }
         if canonVisible.contains(cid) { continue }
+        if canonInProgress.contains(cid) { continue }
         guard buildGeminiConversationDeepLinkURL(sidebarId: cid) != nil else { continue }
         let aliases = aliasReconnectSidebarIds(for: cid, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
         if aliases.contains(where: { (attemptCountByCid[$0] ?? 0) >= maxAttempts }) { continue }
@@ -11777,6 +11810,40 @@ func openGeminiConversationDeepLinkInBackground(
         }
     }
     return openOk
+}
+
+enum StuckReconnectKind: Equatable {
+    case blankZeroState
+    case unreachableOffSidebar
+}
+
+func shouldAutoRestartGeminiForStuckReconnect(
+    enabled: Bool,
+    kind: StuckReconnectKind,
+    isRemotePending: Bool,
+    isTerminalTitle: Bool,
+    isAllowedTitle: Bool,
+    failureCount: Int,
+    threshold: Int,
+    watermarkToken: String,
+    lastRestartedWatermark: String?,
+    now: Date,
+    lastGlobalRestartAt: Date,
+    remoteRestartLastEpoch: Double,
+    globalCooldownSec: TimeInterval = 300.0,
+    dispatchBusy: Bool = false
+) -> Bool {
+    guard enabled, isRemotePending, !isTerminalTitle, !dispatchBusy else { return false }
+    if kind == .blankZeroState {
+        guard isAllowedTitle else { return false }
+    }
+    guard failureCount >= max(2, threshold) else { return false }
+    guard !watermarkToken.isEmpty, lastRestartedWatermark != watermarkToken else { return false }
+    guard now.timeIntervalSince(lastGlobalRestartAt) >= globalCooldownSec else { return false }
+    if remoteRestartLastEpoch > 0 && (now.timeIntervalSince1970 - remoteRestartLastEpoch) < globalCooldownSec {
+        return false
+    }
+    return true
 }
 
 func isReconnectTargetAlreadySelectedInWindow(
@@ -14392,6 +14459,186 @@ func runEventsSelfTest() -> Bool {
         "E68 离屏会话后台 Deep-Link URL 构造、优先级/冷却/重试门禁与切窗命中判定精确可靠"
     )
 
+    let srOkBlank = shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .blankZeroState,
+        isRemotePending: true,
+        isTerminalTitle: false,
+        isAllowedTitle: true,
+        failureCount: 2,
+        threshold: 2,
+        watermarkToken: "meta:8203336850",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: t0.addingTimeInterval(-600),
+        remoteRestartLastEpoch: t0.addingTimeInterval(-600).timeIntervalSince1970
+    )
+    let srBelowThr = shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .blankZeroState,
+        isRemotePending: true,
+        isTerminalTitle: false,
+        isAllowedTitle: true,
+        failureCount: 1,
+        threshold: 2,
+        watermarkToken: "meta:8203336850",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: .distantPast,
+        remoteRestartLastEpoch: 0
+    )
+    let srSameWm = shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .blankZeroState,
+        isRemotePending: true,
+        isTerminalTitle: false,
+        isAllowedTitle: true,
+        failureCount: 2,
+        threshold: 2,
+        watermarkToken: "meta:8203336850",
+        lastRestartedWatermark: "meta:8203336850",
+        now: t0,
+        lastGlobalRestartAt: .distantPast,
+        remoteRestartLastEpoch: 0
+    )
+    let srCooldownGlobal = shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .blankZeroState,
+        isRemotePending: true,
+        isTerminalTitle: false,
+        isAllowedTitle: true,
+        failureCount: 2,
+        threshold: 2,
+        watermarkToken: "meta:8203336860",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: t0.addingTimeInterval(-60),
+        remoteRestartLastEpoch: 0
+    )
+    let srCooldownRemoteState = shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .blankZeroState,
+        isRemotePending: true,
+        isTerminalTitle: false,
+        isAllowedTitle: true,
+        failureCount: 2,
+        threshold: 2,
+        watermarkToken: "meta:8203336860",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: .distantPast,
+        remoteRestartLastEpoch: t0.addingTimeInterval(-120).timeIntervalSince1970
+    )
+    let srNotRemoteOrTerminalOrBusy = shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .blankZeroState,
+        isRemotePending: false,
+        isTerminalTitle: false,
+        isAllowedTitle: true,
+        failureCount: 3,
+        threshold: 2,
+        watermarkToken: "meta:1",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: .distantPast,
+        remoteRestartLastEpoch: 0
+    ) || shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .blankZeroState,
+        isRemotePending: true,
+        isTerminalTitle: true,
+        isAllowedTitle: true,
+        failureCount: 3,
+        threshold: 2,
+        watermarkToken: "meta:1",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: .distantPast,
+        remoteRestartLastEpoch: 0
+    ) || shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .blankZeroState,
+        isRemotePending: true,
+        isTerminalTitle: false,
+        isAllowedTitle: true,
+        failureCount: 3,
+        threshold: 2,
+        watermarkToken: "meta:1",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: .distantPast,
+        remoteRestartLastEpoch: 0,
+        dispatchBusy: true
+    )
+    let srUnreachableOk = shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .unreachableOffSidebar,
+        isRemotePending: true,
+        isTerminalTitle: false,
+        isAllowedTitle: false,
+        failureCount: 2,
+        threshold: 2,
+        watermarkToken: "dl:1",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: .distantPast,
+        remoteRestartLastEpoch: 0
+    )
+    let srUnreachableCd = shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .unreachableOffSidebar,
+        isRemotePending: true,
+        isTerminalTitle: false,
+        isAllowedTitle: false,
+        failureCount: 2,
+        threshold: 2,
+        watermarkToken: "dl:1",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: t0.addingTimeInterval(-30),
+        remoteRestartLastEpoch: 0
+    )
+    check(
+        srOkBlank
+            && !srBelowThr
+            && !srSameWm
+            && !srCooldownGlobal
+            && !srCooldownRemoteState
+            && !srNotRemoteOrTerminalOrBusy
+            && srUnreachableOk
+            && !srUnreachableCd,
+        "E69 重连卡死/无法加载自动重启防抖与同水印/冷却/忙时门禁准确"
+    )
+
+    let dlSkippedInProgress = selectOffSidebarDeepLinkCandidate(
+        pendingRemoteCids: ["sidebar.conversation.c_robin1", "sidebar.conversation.c_trueidle"],
+        pendingAssistantCids: [],
+        visibleCids: [],
+        currentSid: nil,
+        lastAttemptByCid: [:],
+        attemptCountByCid: [:],
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest,
+        now: t0,
+        inProgressCids: ["sidebar.conversation.c_chat1"]
+    )
+    let dlOnlyInProgress = selectOffSidebarDeepLinkCandidate(
+        pendingRemoteCids: ["sidebar.conversation.c_robin1"],
+        pendingAssistantCids: [],
+        visibleCids: [],
+        currentSid: nil,
+        lastAttemptByCid: [:],
+        attemptCountByCid: [:],
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest,
+        now: t0,
+        inProgressCids: ["sidebar.conversation.c_chat1"]
+    )
+    check(
+        dlSkippedInProgress == "sidebar.conversation.c_trueidle" && dlOnlyInProgress == nil,
+        "E70 离屏 Deep-Link 候选选择跳过正在运行 (inProgressCids) 的会话及其别名"
+    )
+
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
         return true
@@ -16356,6 +16603,7 @@ func pruneStaleState(now: Date = Date()) {
         if unloadedRetryCount.count > 200 { unloadedRetryCount = unloadedRetryCount.filter { activeIds.contains($0.key) } }
         if autoTagUnloadedRetryCount.count > 200 { autoTagUnloadedRetryCount = autoTagUnloadedRetryCount.filter { activeIds.contains($0.key) } }
         if remoteReconnectUnloadedRetry.count > 200 { remoteReconnectUnloadedRetry = remoteReconnectUnloadedRetry.filter { activeIds.contains($0.key) } }
+        if stuckReconnectRestartedWatermark.count > 200 { stuckReconnectRestartedWatermark = stuckReconnectRestartedWatermark.filter { activeIds.contains($0.key) } }
     }
     let activeTitleKeys = Set(metaObserver.titleKeyToSidebarId.keys)
     if !activeTitleKeys.isEmpty {
@@ -16950,6 +17198,54 @@ func clearPendingReconnectAliases(
             lastRemoteReconnectInspect[a] = ts
         }
     }
+}
+
+@discardableResult
+func triggerStuckReconnectRestart(
+    cid: String,
+    title: String,
+    reason: String,
+    watermarkToken: String,
+    now: Date
+) -> Bool {
+    let canonCid = canonicalReconnectSidebarId(
+        cid,
+        watermarks: metaObserver.watermarksBySidebarId,
+        robinToSidebarId: metaObserver.robinToSidebarId
+    )
+    let aliases = aliasReconnectSidebarIds(
+        for: canonCid,
+        watermarks: metaObserver.watermarksBySidebarId,
+        robinToSidebarId: metaObserver.robinToSidebarId
+    )
+    lastStuckReconnectRestartAt = now
+    for a in aliases {
+        stuckReconnectRestartedWatermark[a] = watermarkToken
+    }
+    remoteRestartState.lastRestartEpoch = now.timeIntervalSince1970
+    saveRemoteRestartState(remoteRestartState)
+    let label = title.isEmpty ? canonCid : String(title.prefix(40))
+    log("RECONNECT_STUCK_RESTART 检测到会话卡死/无法加载 [\(label)] cid=\(canonCid) reason=\(reason) wm=\(watermarkToken) -> 后台重启 Gemini.app 并保留待重连复检")
+    let launched = restartGeminiApplication(reason: "stuck_reconnect:\(reason):\(canonCid)", backgroundLaunch: true)
+    let afterNow = Date()
+    for a in aliases {
+        pendingRemoteReconnectConvIds.remove(a)
+        pendingRemoteReconnectSince.removeValue(forKey: a)
+        pendingAssistantReconnectConvIds.remove(a)
+        pendingAssistantReconnectSince.removeValue(forKey: a)
+        pendingReconnectLastArmedAt.removeValue(forKey: a)
+        remoteReconnectUnloadedRetry.removeValue(forKey: a)
+        lastSidebarScrollForReconnectAt.removeValue(forKey: a)
+        lastDeepLinkReconnectAt.removeValue(forKey: a)
+        deepLinkReconnectAttempts.removeValue(forKey: a)
+        inspectedReconnectWatermark.removeValue(forKey: a)
+        lastRemoteReconnectInspect.removeValue(forKey: a)
+    }
+    pendingRemoteReconnectConvIds.insert(canonCid)
+    pendingRemoteReconnectSince[canonCid] = afterNow
+    pendingReconnectLastArmedAt[canonCid] = afterNow
+    postResumeSettleUntil = afterNow.addingTimeInterval(6.0)
+    return launched
 }
 var hasSeenGeminiRunning = false
 var lastCrashRelaunchHandledMtime: Date = Date()
@@ -17569,6 +17865,42 @@ while true {
                                 let nextUnloaded = (remoteReconnectUnloadedRetry[sid] ?? 0) + 1
                                 remoteReconnectUnloadedRetry[sid] = nextUnloaded
                                 lastRemoteReconnectInspect[sid] = now
+                                if scan.composerInput == nil
+                                    && scan.textRowsChecked == 0
+                                    && scan.latestUserText.isEmpty
+                                    && !scan.isStreaming
+                                    && !scan.hasDenyError {
+                                    let isRemotePend = curAliases.contains(where: { pendingRemoteReconnectConvIds.contains($0) })
+                                    let wmTok = metaObserver.reconnectWatermarkToken(for: sid)
+                                        ?? metaObserver.watermarkToken(for: sid)
+                                        ?? "blank:\(Int(now.timeIntervalSince1970 / 300))"
+                                    if shouldAutoRestartGeminiForStuckReconnect(
+                                        enabled: remoteReconnectEnabled && stuckReconnectAutoRestartEnabled,
+                                        kind: .blankZeroState,
+                                        isRemotePending: isRemotePend,
+                                        isTerminalTitle: isTerminalArchivedSessionTitle(curKey),
+                                        isAllowedTitle: isRemoteReconnectAllowedTitle(curKey),
+                                        failureCount: nextUnloaded,
+                                        threshold: stuckReconnectBlankThreshold,
+                                        watermarkToken: wmTok,
+                                        lastRestartedWatermark: stuckReconnectRestartedWatermark[sid],
+                                        now: now,
+                                        lastGlobalRestartAt: lastStuckReconnectRestartAt,
+                                        remoteRestartLastEpoch: remoteRestartState.lastRestartEpoch,
+                                        globalCooldownSec: TimeInterval(stuckReconnectRestartCooldownSec),
+                                        dispatchBusy: isDispatchQueueBusy() || shouldYieldToDispatchOrStop()
+                                    ) {
+                                        _ = triggerStuckReconnectRestart(
+                                            cid: sid,
+                                            title: curKey,
+                                            reason: "cur_blank_zerostate",
+                                            watermarkToken: wmTok,
+                                            now: now
+                                        )
+                                        didHealthRestart = true
+                                        break
+                                    }
+                                }
                                 if nextUnloaded >= 5 {
                                     let wm = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
                                     clearPendingReconnectAliases(for: sid, markWatermark: wm, markInspectNow: now)
@@ -17747,9 +18079,15 @@ while true {
                         var didRestartApp = false
                         var hadTransientSendFail = false
                         var recMatchedTarget = false
+                        var recComposerInputNil = false
                         var recTextRowsChecked = 0
                         var recLatestUserTextEmpty = true
                         var recHasDenyError = false
+                        let targetHasRemotePending = aliasReconnectSidebarIds(
+                            for: target.cid,
+                            watermarks: metaObserver.watermarksBySidebarId,
+                            robinToSidebarId: metaObserver.robinToSidebarId
+                        ).contains(where: { pendingRemoteReconnectConvIds.contains($0) })
                         if !recHitAllow, let wr = recRescan, let ww = recWin {
                             stillStreamingRec = wr.isStreaming
                             if wr.isStreaming {
@@ -17767,6 +18105,7 @@ while true {
                                 selectedSidebarTitle: wr.selectedSidebarTitle
                             )
                             recMatchedTarget = matchedTarget
+                            recComposerInputNil = (wr.composerInput == nil)
                             recTextRowsChecked = wr.textRowsChecked
                             recLatestUserTextEmpty = wr.latestUserText.isEmpty
                             recHasDenyError = wr.hasDenyError
@@ -17833,6 +18172,47 @@ while true {
                             let nextUnloaded = (remoteReconnectUnloadedRetry[target.cid] ?? 0) + 1
                             remoteReconnectUnloadedRetry[target.cid] = nextUnloaded
                             lastRemoteReconnectInspect[target.cid] = Date()
+                            if recMatchedTarget
+                                && recComposerInputNil
+                                && recTextRowsChecked == 0
+                                && recLatestUserTextEmpty
+                                && !stillStreamingRec
+                                && !recHasDenyError {
+                                let canonCid = canonicalReconnectSidebarId(
+                                    target.cid,
+                                    watermarks: metaObserver.watermarksBySidebarId,
+                                    robinToSidebarId: metaObserver.robinToSidebarId
+                                )
+                                let wmTok = metaObserver.reconnectWatermarkToken(for: canonCid)
+                                    ?? metaObserver.watermarkToken(for: canonCid)
+                                    ?? "blank:\(Int(Date().timeIntervalSince1970 / 300))"
+                                if shouldAutoRestartGeminiForStuckReconnect(
+                                    enabled: remoteReconnectEnabled && stuckReconnectAutoRestartEnabled,
+                                    kind: .blankZeroState,
+                                    isRemotePending: targetHasRemotePending,
+                                    isTerminalTitle: isTerminalArchivedSessionTitle(target.rk),
+                                    isAllowedTitle: isRemoteReconnectAllowedTitle(target.rk),
+                                    failureCount: nextUnloaded,
+                                    threshold: stuckReconnectBlankThreshold,
+                                    watermarkToken: wmTok,
+                                    lastRestartedWatermark: stuckReconnectRestartedWatermark[canonCid],
+                                    now: Date(),
+                                    lastGlobalRestartAt: lastStuckReconnectRestartAt,
+                                    remoteRestartLastEpoch: remoteRestartState.lastRestartEpoch,
+                                    globalCooldownSec: TimeInterval(stuckReconnectRestartCooldownSec),
+                                    dispatchBusy: isDispatchQueueBusy() || shouldYieldToDispatchOrStop()
+                                ) {
+                                    _ = triggerStuckReconnectRestart(
+                                        cid: canonCid,
+                                        title: target.rk,
+                                        reason: "blank_zerostate",
+                                        watermarkToken: wmTok,
+                                        now: Date()
+                                    )
+                                    didHealthRestart = true
+                                    break
+                                }
+                            }
                             let maxUnloaded = reconnectMaxUnloadedRetries(
                                 prio: target.prio,
                                 matchedTarget: recMatchedTarget,
@@ -17883,7 +18263,8 @@ while true {
                                       attemptCountByCid: deepLinkReconnectAttempts,
                                       watermarks: metaObserver.watermarksBySidebarId,
                                       robinToSidebarId: metaObserver.robinToSidebarId,
-                                      now: now
+                                      now: now,
+                                      inProgressCids: scan.inProgressConvIds
                                   ),
                                   let dlUrl = buildGeminiConversationDeepLinkURL(sidebarId: dlCid) {
                             if ensureSecondaryWorkerBeforeCrossChatJump() {
@@ -17894,6 +18275,7 @@ while true {
                             if !geminiFront && currentUserHIDIdleSeconds() < 2.0 {
                                 continue
                             }
+                            let dlHasRemotePending = pendingRemoteReconnectConvIds.contains(dlCid)
                             let prevWinTitle = str(w, "AXTitle")
                             let prevSelSid = scan.selectedSidebarId
                             lastDeepLinkReconnectAt[dlCid] = now
@@ -18004,15 +18386,109 @@ while true {
                                             expectsAssistantTurn: expectsAssistDl
                                         )
                                         if hadTransientDl { loadedDl = false }
+                                        if !didSendDl
+                                            && !loadedDl
+                                            && wr.composerInput == nil
+                                            && wr.textRowsChecked == 0
+                                            && wr.latestUserText.isEmpty
+                                            && nextAttempt >= stuckReconnectBlankThreshold {
+                                            let dlBlankWm = metaObserver.reconnectWatermarkToken(for: dlCid)
+                                                ?? metaObserver.watermarkToken(for: dlCid)
+                                                ?? "dl_blank:\(Int(Date().timeIntervalSince1970 / 300))"
+                                            if shouldAutoRestartGeminiForStuckReconnect(
+                                                enabled: remoteReconnectEnabled && stuckReconnectAutoRestartEnabled,
+                                                kind: .blankZeroState,
+                                                isRemotePending: dlHasRemotePending,
+                                                isTerminalTitle: isTerminalArchivedSessionTitle(liveNormTitle),
+                                                isAllowedTitle: isRemoteReconnectAllowedTitle(liveNormTitle),
+                                                failureCount: nextAttempt,
+                                                threshold: stuckReconnectBlankThreshold,
+                                                watermarkToken: dlBlankWm,
+                                                lastRestartedWatermark: stuckReconnectRestartedWatermark[dlCid],
+                                                now: Date(),
+                                                lastGlobalRestartAt: lastStuckReconnectRestartAt,
+                                                remoteRestartLastEpoch: remoteRestartState.lastRestartEpoch,
+                                                globalCooldownSec: TimeInterval(stuckReconnectRestartCooldownSec),
+                                                dispatchBusy: isDispatchQueueBusy() || shouldYieldToDispatchOrStop()
+                                            ) {
+                                                _ = triggerStuckReconnectRestart(
+                                                    cid: dlCid,
+                                                    title: liveNormTitle,
+                                                    reason: "deeplink_blank_zerostate",
+                                                    watermarkToken: dlBlankWm,
+                                                    now: Date()
+                                                )
+                                                didHealthRestart = true
+                                                break
+                                            }
+                                        }
                                         if didSendDl || loadedDl || nextAttempt >= 2 {
                                             clearPendingReconnectAliases(for: dlCid, markWatermark: wm, markInspectNow: Date())
                                         }
                                     }
                                 } else if nextAttempt >= 2 {
+                                    let dlUnmatchedWm = metaObserver.reconnectWatermarkToken(for: dlCid)
+                                        ?? metaObserver.watermarkToken(for: dlCid)
+                                        ?? "dl_unmatched:\(Int(Date().timeIntervalSince1970 / 300))"
+                                    if shouldAutoRestartGeminiForStuckReconnect(
+                                        enabled: remoteReconnectEnabled && stuckReconnectAutoRestartEnabled,
+                                        kind: .unreachableOffSidebar,
+                                        isRemotePending: dlHasRemotePending,
+                                        isTerminalTitle: false,
+                                        isAllowedTitle: true,
+                                        failureCount: nextAttempt,
+                                        threshold: 2,
+                                        watermarkToken: dlUnmatchedWm,
+                                        lastRestartedWatermark: stuckReconnectRestartedWatermark[dlCid],
+                                        now: Date(),
+                                        lastGlobalRestartAt: lastStuckReconnectRestartAt,
+                                        remoteRestartLastEpoch: remoteRestartState.lastRestartEpoch,
+                                        globalCooldownSec: TimeInterval(stuckReconnectRestartCooldownSec),
+                                        dispatchBusy: isDispatchQueueBusy() || shouldYieldToDispatchOrStop()
+                                    ) {
+                                        _ = triggerStuckReconnectRestart(
+                                            cid: dlCid,
+                                            title: dlCid,
+                                            reason: "deeplink_unreachable",
+                                            watermarkToken: dlUnmatchedWm,
+                                            now: Date()
+                                        )
+                                        didHealthRestart = true
+                                        break
+                                    }
                                     let wm = metaObserver.reconnectWatermarkToken(for: dlCid) ?? metaObserver.watermarkToken(for: dlCid) ?? "deeplink_unmatched"
                                     clearPendingReconnectAliases(for: dlCid, markWatermark: wm, markInspectNow: Date())
                                 }
                             } else if nextAttempt >= 2 {
+                                let dlNilWm = metaObserver.reconnectWatermarkToken(for: dlCid)
+                                    ?? metaObserver.watermarkToken(for: dlCid)
+                                    ?? "dl_unmatched:\(Int(Date().timeIntervalSince1970 / 300))"
+                                if shouldAutoRestartGeminiForStuckReconnect(
+                                    enabled: remoteReconnectEnabled && stuckReconnectAutoRestartEnabled,
+                                    kind: .unreachableOffSidebar,
+                                    isRemotePending: dlHasRemotePending,
+                                    isTerminalTitle: false,
+                                    isAllowedTitle: true,
+                                    failureCount: nextAttempt,
+                                    threshold: 2,
+                                    watermarkToken: dlNilWm,
+                                    lastRestartedWatermark: stuckReconnectRestartedWatermark[dlCid],
+                                    now: Date(),
+                                    lastGlobalRestartAt: lastStuckReconnectRestartAt,
+                                    remoteRestartLastEpoch: remoteRestartState.lastRestartEpoch,
+                                    globalCooldownSec: TimeInterval(stuckReconnectRestartCooldownSec),
+                                    dispatchBusy: isDispatchQueueBusy() || shouldYieldToDispatchOrStop()
+                                ) {
+                                    _ = triggerStuckReconnectRestart(
+                                        cid: dlCid,
+                                        title: dlCid,
+                                        reason: "deeplink_unreachable",
+                                        watermarkToken: dlNilWm,
+                                        now: Date()
+                                    )
+                                    didHealthRestart = true
+                                    break
+                                }
                                 let wm = metaObserver.reconnectWatermarkToken(for: dlCid) ?? metaObserver.watermarkToken(for: dlCid) ?? "deeplink_nil"
                                 clearPendingReconnectAliases(for: dlCid, markWatermark: wm, markInspectNow: Date())
                             }
