@@ -38,10 +38,11 @@ if CommandLine.arguments.contains("--help") || CommandLine.arguments.contains("-
       --sidebar-scroll <v>  Read ('read') or set ('0.0'..'1.0') sidebar AXVerticalScrollBar position as JSON and exit.
       --window-ids          List on-screen Gemini.app & OpenAndSavePanelService CGWindowIDs as JSON and exit.
       --list-sidebar        List sidebar conversations as JSON and exit (native AX, no cua-driver; add --ensure-window to wake window).
-      --ax-rename           Rename a sidebar conversation via native AX (requires --title and --conv-id or --match-title).
+      --ax-rename           Rename a sidebar conversation via native AX (requires --title and --conv-id or --match-title; optional --allow-retire-mgmt/--pin/--unpin).
       --ax-delete           Delete a terminal sidebar conversation via native AX with 4-layer safety firewall.
-      --ax-dispatch         Dispatch a new Task conversation via native AX (--dir, --title, --prompt-file, [--model neon|carbon|helium|hydrogen|auto], native NSOpenPanel mount).
-      --no-focus-steal      Keep AX subcommands (--ax-dispatch/--ax-rename/--ax-delete) strictly background without app.activate/AXRaise (default; returns code=needs_focus if foreground is required).
+      --ax-send             Send a prompt file to an existing sidebar conversation via native AX (requires --prompt-file and --conv-id or --match-title).
+      --ax-dispatch         Dispatch a new Task conversation via native AX (--dir, --title, --prompt-file, [--model neon|carbon|helium|hydrogen|auto], [--pin], native NSOpenPanel mount).
+      --no-focus-steal      Keep AX subcommands (--ax-dispatch/--ax-rename/--ax-delete/--ax-send) strictly background without app.activate/AXRaise (default; returns code=needs_focus if foreground is required).
       --allow-focus-steal   Allow short focus elevation with desktop snapshot/restore when background AX fails.
       --probe               Probe Gemini UI elements, list flagged sessions and allow buttons, then exit.
       --probe-chat <id>     Switch to sidebar conversation <id>, inspect latest rows and exit.
@@ -95,6 +96,7 @@ let dispatchTrackerLedgerFile = dispatchStateDir + "/gemini-dispatched-tasks.jso
 let dispatchModelBlocksFile = dispatchStateDir + "/model-quota-state.json"
 let dispatchGuardYieldPath = dispatchStateDir + "/guard-yield.until"
 let dispatchStallAlertPath = dispatchStateDir + "/dispatch-stall-alert.json"
+let mgmtSessionsPath = dispatchStateDir + "/mgmt-sessions.json"
 let dispatchQueueBinPath = home + "/.local/bin/gemini-dispatch-queue"
 let dispatchGuardBinPath = home + "/.local/bin/gemini-dispatch-guard"
 let dispatchTrackerBinPath = home + "/.local/bin/gemini-task-tracker"
@@ -124,8 +126,9 @@ let listSidebarFlag = CommandLine.arguments.contains("--list-sidebar")
 let ensureWindowFlag = CommandLine.arguments.contains("--ensure-window")
 let axRenameFlag = CommandLine.arguments.contains("--ax-rename")
 let axDeleteFlag = CommandLine.arguments.contains("--ax-delete")
+let axSendFlag = CommandLine.arguments.contains("--ax-send")
 let axDispatchFlag = CommandLine.arguments.contains("--ax-dispatch")
-let hasNativeAXSubcommand = (sidebarScrollArg != nil) || listSidebarFlag || ensureWindowFlag || axRenameFlag || axDeleteFlag || axDispatchFlag
+let hasNativeAXSubcommand = (sidebarScrollArg != nil) || listSidebarFlag || ensureWindowFlag || axRenameFlag || axDeleteFlag || axSendFlag || axDispatchFlag
 
 // 默认值，实际从 ~/.gemini-allow.conf 读取；改配置不必重编译。支持用 `|` 分隔多个匹配特征。
 var allowNeedleRaw = "允许，键盘快捷键为 Command Return|允许, keyboard shortcut Command Return|允许，keyboard shortcut Command Return|允许一次，键盘快捷键为 Command Return|允许一次, keyboard shortcut Command Return|允许一次，键盘快捷键为 Command Return|继续，键盘快捷键为 Command Return|继续, keyboard shortcut Command Return|继续，keyboard shortcut Command Return|Allow，键盘快捷键为 Command Return|Allow, keyboard shortcut Command Return|Allow once, keyboard shortcut Command Return|Allow once，键盘快捷键为 Command Return|Continue, keyboard shortcut Command Return|Continue，键盘快捷键为 Command Return"
@@ -1699,6 +1702,29 @@ func matchRemoteRestartTrigger(latestUserText: String, latestUserIdent: String) 
     for needle in remoteRestartNeedles {
         if trimmed.localizedCaseInsensitiveContains(needle) {
             return needle
+        }
+    }
+    return nil
+}
+
+func matchMgmtRelayTrigger(latestUserText: String, maxLen: Int = 36) -> String? {
+    let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "!！?？。.~～,，、"))
+    let cleaned = latestUserText.trimmingCharacters(in: trimSet)
+    guard !cleaned.isEmpty, cleaned.count <= maxLen else { return nil }
+    let candidates = [
+        "一键relay",
+        "一键 relay",
+        "管理接力",
+        "管理relay",
+        "管理 relay",
+        "/relay",
+        "relay交接",
+        "接力交接",
+    ]
+    let lower = cleaned.lowercased()
+    for cand in candidates {
+        if lower == cand.lowercased() {
+            return cand
         }
     }
     return nil
@@ -4325,6 +4351,10 @@ func isTerminalDeletableTitle(_ title: String) -> Bool {
     return t.hasPrefix("[已完成]") || t.hasPrefix("[已完结]") || t.hasPrefix("[完结]") || t.hasPrefix("[已废弃]")
 }
 
+func canRetireMgmtRenameAX(oldTitle: String, newTitle: String, hasExplicitConvId: Bool, allowRetireMgmt: Bool) -> Bool {
+    return allowRetireMgmt && hasExplicitConvId && isProtectedMgmtTitle(oldTitle) && isTerminalDeletableTitle(newTitle)
+}
+
 func isActiveProtectedSidebarLabel(_ rawLabel: String) -> Bool {
     let t = rawLabel.trimmingCharacters(in: .whitespacesAndNewlines)
     if t.hasPrefix("[进行中]") || t.hasPrefix("[待开始]") || t.hasPrefix("[阻塞]") {
@@ -6020,7 +6050,9 @@ func nativeRenameConversationAX(
     convId: String?,
     matchTitle: String?,
     newTitle: String,
-    allowMgmtRename: Bool
+    allowMgmtRename: Bool,
+    allowRetireMgmt: Bool = false,
+    pinAction: String? = nil
 ) -> [String: Any] {
     let cleanNew = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !cleanNew.isEmpty else {
@@ -6063,8 +6095,15 @@ func nativeRenameConversationAX(
             "error": "sidebar conversation not found: \(convId ?? matchTitle ?? "")",
         ]
     }
+    let hasExplicitConvId = !(convId ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let retireMgmtAllowed = canRetireMgmtRenameAX(
+        oldTitle: row.cleanLabel,
+        newTitle: cleanNew,
+        hasExplicitConvId: hasExplicitConvId,
+        allowRetireMgmt: allowRetireMgmt
+    )
     if isProtectedMgmtTitle(row.cleanLabel) {
-        if !isProtectedMgmtTitle(cleanNew) {
+        if !isProtectedMgmtTitle(cleanNew) && !retireMgmtAllowed {
             return [
                 "ok": false,
                 "status": "failed",
@@ -6072,7 +6111,7 @@ func nativeRenameConversationAX(
                 "error": "refused_protected_mgmt: cannot rename [管理] row '\(row.cleanLabel)' to non-[管理] title",
             ]
         }
-        if row.cleanLabel != cleanNew && !allowMgmtRename {
+        if row.cleanLabel != cleanNew && !allowMgmtRename && !retireMgmtAllowed {
             return [
                 "ok": false,
                 "status": "failed",
@@ -6081,7 +6120,27 @@ func nativeRenameConversationAX(
             ]
         }
     }
+    func performBestEffortPinActionAX(targetConvId: String, fallbackTitle: String) -> Bool? {
+        guard let act = pinAction, act == "pin" || act == "unpin" else { return nil }
+        let needles = (act == "unpin") ? ["取消置顶", "Unpin"] : ["置顶", "Pin"]
+        let rowsFresh = listSidebarRowsAX(in: activeWin)
+        guard let freshRow = matchSidebarRow(rowsFresh, convId: targetConvId, matchTitle: fallbackTitle) else {
+            return false
+        }
+        return triggerContextMenuItemAX(
+            app: app,
+            axApp: axApp,
+            window: activeWin,
+            rowBtn: freshRow.el,
+            targetSidebarId: freshRow.id,
+            needles: needles,
+            snapshot: &snapshot,
+            didElevateFocus: &didElevateFocus,
+            expectDialog: false
+        )
+    }
     if row.cleanLabel == cleanNew {
+        _ = performBestEffortPinActionAX(targetConvId: row.convId, fallbackTitle: cleanNew)
         return ["ok": true, "status": "renamed", "conversation_id": row.convId, "title": cleanNew, "unchanged": true]
     }
     guard triggerContextMenuItemAX(
@@ -6266,7 +6325,114 @@ func nativeRenameConversationAX(
             "error": "rename verification failed (observed='\(verifiedTitle)', expected='\(cleanNew)')",
         ]
     }
+    _ = performBestEffortPinActionAX(targetConvId: row.convId, fallbackTitle: cleanNew)
     return ["ok": true, "status": "renamed", "conversation_id": row.convId, "title": cleanNew]
+}
+
+func nativeSendToConversationAX(
+    app: NSRunningApplication,
+    axApp: AXUIElement,
+    window: AXUIElement,
+    convId: String?,
+    matchTitle: String?,
+    prompt: String
+) -> [String: Any] {
+    let cleanPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleanPrompt.isEmpty else {
+        return ["ok": false, "status": "failed", "code": "invalid_args", "error": "empty prompt"]
+    }
+    var activeWin = window
+    dismissStaleDialogsAX(axApp: axApp, geminiPID: app.processIdentifier, window: activeWin)
+
+    var found: (row: NativeSidebarRow?, scrolled: Bool, scrollBefore: Double?) = (nil, false, nil)
+    for candWin in candidateSidebarWindowsAX(in: axApp, preferred: window) {
+        _ = ensureSidebarVisibleAX(in: candWin, axApp: CFEqual(candWin, window) ? axApp : nil)
+        let probe = findSidebarRowWithScrollAX(window: candWin, convId: convId, matchTitle: matchTitle)
+        if probe.row != nil {
+            activeWin = candWin
+            found = probe
+            break
+        }
+        if probe.scrolled, let sb = probe.scrollBefore {
+            _ = setSidebarScrollPos(in: candWin, value: sb)
+        }
+    }
+    defer {
+        if found.scrolled, let sb = found.scrollBefore {
+            _ = setSidebarScrollPos(in: activeWin, value: sb)
+        }
+    }
+    guard let row = found.row else {
+        return [
+            "ok": false,
+            "status": "failed",
+            "code": "sidebar_row_not_found",
+            "error": "sidebar conversation not found: \(convId ?? matchTitle ?? "")",
+        ]
+    }
+    if !row.selected {
+        let pressErr = AXUIElementPerformAction(row.el, "AXPress" as CFString)
+        if pressErr != .success {
+            return ["ok": false, "status": "failed", "code": "ax_failed", "error": "failed to select target conversation row (err=\(pressErr.rawValue))"]
+        }
+        _ = axWaitUntil(timeoutSec: 4.5, intervalMs: 120) {
+            let sw = scanWindow(activeWin, collectFlags: false, collectSelectionOnly: true, maxNodes: 1200, timeBudgetSec: 0.7)
+            let wt = str(activeWin, "AXTitle").replacingOccurrences(of: "\n", with: " ")
+            let matched = isSwitchTargetMatched(
+                targetCid: row.id,
+                targetRk: normalizeSessionKey(row.cleanLabel),
+                windowTitle: wt,
+                selectedSidebarId: sw.selectedSidebarId,
+                selectedSidebarTitle: sw.selectedSidebarTitle
+            )
+            return matched && sw.composerInput != nil
+        }
+    }
+    let curScan = scanWindow(activeWin, collectFlags: false, collectSelectionOnly: true, maxNodes: 1600, timeBudgetSec: 1.2)
+    if curScan.isStreaming {
+        return ["ok": false, "status": "busy_streaming", "code": "conversation_streaming", "error": "conversation is currently streaming"]
+    }
+    if hasUserDraft(curScan) {
+        return ["ok": false, "status": "deferred_user_draft", "code": "deferred_user_draft", "error": "unsent user draft in composer"]
+    }
+    guard let inputEl = curScan.composerInput, isAttributeSettable(inputEl, "AXValue") else {
+        return ["ok": false, "status": "failed", "code": "composer_unavailable", "error": "composer input not ready or not settable"]
+    }
+    let setErr = AXUIElementSetAttributeValue(inputEl, "AXValue" as CFString, cleanPrompt as CFTypeRef)
+    guard setErr == .success else {
+        return ["ok": false, "status": "failed", "code": "ax_failed", "error": "failed to set composer AXValue (err=\(setErr.rawValue))"]
+    }
+    usleep(180_000)
+    var sendBtn: AXUIElement? = nil
+    for delayMs in [0, 200, 300, 400] {
+        if delayMs > 0 { usleep(useconds_t(delayMs * 1000)) }
+        if let btn = findEnabledSendButton(in: activeWin) {
+            sendBtn = btn
+            break
+        }
+    }
+    if sendBtn == nil, let sb = curScan.sendButton, isElementEnabled(sb) {
+        sendBtn = sb
+    }
+    guard let activeSendBtn = sendBtn else {
+        _ = AXUIElementSetAttributeValue(inputEl, "AXValue" as CFString, "" as CFTypeRef)
+        return ["ok": false, "status": "failed", "code": "send_button_unavailable", "error": "enabled send button not found"]
+    }
+    let pressSendErr = AXUIElementPerformAction(activeSendBtn, "AXPress" as CFString)
+    usleep(450_000)
+    let postVal = str(inputEl, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+    let streamingNow = isStopButtonPresent(in: activeWin)
+    let delivered = pressSendErr == .success && (postVal.isEmpty || streamingNow || postVal != cleanPrompt) && postVal != cleanPrompt
+    guard delivered else {
+        _ = AXUIElementSetAttributeValue(inputEl, "AXValue" as CFString, "" as CFTypeRef)
+        return ["ok": false, "status": "failed", "code": "send_not_confirmed", "error": "send press did not clear composer (err=\(pressSendErr.rawValue))"]
+    }
+    return [
+        "ok": true,
+        "status": "sent",
+        "conversation_id": row.convId,
+        "title": row.cleanLabel,
+    ]
 }
 
 func nativeDeleteConversationAX(
@@ -10049,7 +10215,8 @@ func nativeDispatchTaskAX(
     prompt: String,
     extraDirs: [String],
     needsHome: Bool,
-    requestedModel: GeminiModelKindAX? = nil
+    requestedModel: GeminiModelKindAX? = nil,
+    pinAfterDispatch: Bool = false
 ) -> [String: Any] {
     let initialWindow = window
     var activeWindow = window
@@ -10512,7 +10679,8 @@ func nativeDispatchTaskAX(
         convId: created.convId,
         matchTitle: nil,
         newTitle: title,
-        allowMgmtRename: false
+        allowMgmtRename: false,
+        pinAction: pinAfterDispatch ? "pin" : nil
     )
     if ((renRes["ok"] as? Bool) ?? false) == false {
         // 刚发送的新会话行右键菜单/标题同步可能有短暂延迟，等待 1.2s 后刷新 conversation_id 与所属窗口重试一次
@@ -10534,7 +10702,8 @@ func nativeDispatchTaskAX(
             convId: retryConvId,
             matchTitle: nil,
             newTitle: title,
-            allowMgmtRename: false
+            allowMgmtRename: false,
+            pinAction: pinAfterDispatch ? "pin" : nil
         )
     }
     restoreParentIfNeeded()
@@ -11775,6 +11944,12 @@ var remoteRestartState: RemoteRestartState = loadRemoteRestartState()
 var seenBootRestartBaseline: [String: String] = [:]
 var lastRestartCooldownLog: [String: Date] = [:]
 var previousInProgressConvIds: Set<String> = []
+var seenBootMgmtRelayBaseline: [String: String] = [:]
+var lastHandledMgmtRelaySig: [String: String] = [:]
+var mgmtRelayAttempts: [String: Date] = [:]
+var knownMgmtSessionsByConvId: [String: String] = [:]
+var lastMgmtSnapshotWriteAt: Date = .distantPast
+var lastMgmtSnapshotPayloadHash: String = ""
 
 func targetApps() -> [NSRunningApplication] {
     var apps: [NSRunningApplication] = []
@@ -12654,6 +12829,122 @@ func tryRemoteRestart(window: AXUIElement, scan: WindowScan, pid: Int32, session
     seenBootRestartBaseline[sessionKey] = normalizedUserText
     log("RESTART_GEMINI[触发][\(tag)] [\(sessionKey.prefix(50))] trigger=\(trigger) -> restarting")
     _ = restartGeminiApplication(reason: "chat:\(tag):\(trigger)")
+    return true
+}
+
+func writeMgmtSessionsSnapshotIfNeeded(sidebarTitleMap: [String: String], metaObserver: ChatStoreMetaObserver, now: Date) {
+    guard !sidebarTitleMap.isEmpty else { return }
+    var changed = false
+    for (titleKey, rawSid) in sidebarTitleMap {
+        let convId = rawSid.replacingOccurrences(of: "sidebar.conversation.", with: "")
+        guard !convId.isEmpty else { continue }
+        if isProtectedMgmtTitle(titleKey) {
+            if knownMgmtSessionsByConvId[convId] != titleKey {
+                knownMgmtSessionsByConvId[convId] = titleKey
+                changed = true
+            }
+        } else if knownMgmtSessionsByConvId.removeValue(forKey: convId) != nil {
+            changed = true
+        }
+    }
+    guard changed || now.timeIntervalSince(lastMgmtSnapshotWriteAt) >= 15.0 else { return }
+    let sessions: [[String: Any]] = knownMgmtSessionsByConvId
+        .sorted(by: { $0.value < $1.value })
+        .map { (cid, title) in
+            let sid = cid.hasPrefix("sidebar.conversation.") ? cid : "sidebar.conversation.\(cid)"
+            let maxIdx = metaObserver.latestMsgIdxBySidebarId[sid] ?? 0
+            return [
+                "conversation_id": cid,
+                "title": title,
+                "max_idx": maxIdx,
+            ]
+        }
+    let payload: [String: Any] = [
+        "updated_at": now.timeIntervalSince1970,
+        "sessions": sessions,
+    ]
+    guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+          let jsonText = String(data: data, encoding: .utf8) else { return }
+    let sig = sessions.map { "\($0["conversation_id"] ?? "")=\($0["title"] ?? "")#\($0["max_idx"] ?? 0)" }.joined(separator: "|")
+    if sig == lastMgmtSnapshotPayloadHash && now.timeIntervalSince(lastMgmtSnapshotWriteAt) < 30.0 {
+        return
+    }
+    let tmpPath = mgmtSessionsPath + ".tmp.\(getpid())"
+    try? FileManager.default.createDirectory(atPath: dispatchStateDir, withIntermediateDirectories: true)
+    do {
+        try jsonText.write(toFile: tmpPath, atomically: true, encoding: .utf8)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: mgmtSessionsPath) {
+            _ = try? fm.replaceItemAt(URL(fileURLWithPath: mgmtSessionsPath), withItemAt: URL(fileURLWithPath: tmpPath))
+        } else {
+            try fm.moveItem(atPath: tmpPath, toPath: mgmtSessionsPath)
+        }
+        lastMgmtSnapshotWriteAt = now
+        lastMgmtSnapshotPayloadHash = sig
+    } catch {
+        try? FileManager.default.removeItem(atPath: tmpPath)
+    }
+}
+
+@discardableResult
+func tryMgmtRelayChatTrigger(window: AXUIElement, scan: WindowScan, pid: Int32, sessionKey: String, sidebarId: String?, tag: String) -> Bool {
+    _ = pid
+    _ = window
+    guard isProtectedMgmtTitle(sessionKey),
+          !scan.isStreaming,
+          scan.allowButtons.isEmpty,
+          !hasUserDraft(scan) else { return false }
+
+    let normalizedUserText = scan.latestUserText.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !normalizedUserText.isEmpty else { return false }
+
+    let resolvedSid = sidebarId ?? scan.selectedSidebarId ?? metaObserver.titleKeyToSidebarId[sessionKey]
+    let knownMsgIdx = resolvedSid.flatMap { metaObserver.latestMsgIdxBySidebarId[$0] } ?? -1
+    let shortMsgIdx = resolvedSid.flatMap { metaObserver.watermarksBySidebarId[$0]?.latestShortUserTurnIdx } ?? knownMsgIdx
+    let bootMaxIdx = resolvedSid.flatMap { metaObserver.bootMaxMsgIdxBySidebarId[$0] }
+    let reindexEpoch = resolvedSid.flatMap { metaObserver.reindexEpochBySidebarId[$0] } ?? 0
+    let reindexSuffix = reindexEpoch > 0 ? "#\(reindexEpoch)" : ""
+    let sig = "\(scan.latestUserIdent)|\(normalizedUserText)|\(shortMsgIdx)\(reindexSuffix)"
+
+    if bootMaxIdx == nil && knownMsgIdx == -1 && seenBootMgmtRelayBaseline[sessionKey] == nil {
+        seenBootMgmtRelayBaseline[sessionKey] = normalizedUserText
+        lastHandledMgmtRelaySig[sessionKey] = sig
+        return false
+    }
+    if seenBootMgmtRelayBaseline[sessionKey] == nil {
+        seenBootMgmtRelayBaseline[sessionKey] = normalizedUserText
+    }
+    let curUpd = resolvedSid.flatMap { metaObserver.watermarksBySidebarId[$0]?.lastUpdatedTime }
+    let bootUpd = resolvedSid.flatMap { metaObserver.bootLastUpdatedBySidebarId[$0] }
+    let hasNewerLastUpdated = (curUpd != nil && bootUpd != nil && curUpd! > bootUpd! + 0.5)
+    if let bootIdx = bootMaxIdx, shortMsgIdx <= bootIdx, !hasNewerLastUpdated {
+        return false
+    }
+    guard let trigger = matchMgmtRelayTrigger(latestUserText: normalizedUserText) else { return false }
+    if lastHandledMgmtRelaySig[sessionKey] == sig { return false }
+    let now = Date()
+    if let lastAt = mgmtRelayAttempts[sessionKey], now.timeIntervalSince(lastAt) < 120.0 {
+        return false
+    }
+    let rawCid = (resolvedSid ?? "").replacingOccurrences(of: "sidebar.conversation.", with: "")
+    guard rawCid.hasPrefix("c_") || !rawCid.isEmpty else { return false }
+    lastHandledMgmtRelaySig[sessionKey] = sig
+    mgmtRelayAttempts[sessionKey] = now
+    seenBootMgmtRelayBaseline[sessionKey] = normalizedUserText
+
+    DispatchQueue.global(qos: .utility).async {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: dispatchQueueBinPath)
+        p.arguments = ["mgmt-relay", "trigger", "--conv-id", rawCid, "--title", sessionKey, "--source", "chat"]
+        var env = ProcessInfo.processInfo.environment
+        env["GEMINI_DISPATCH_STATE_DIR"] = dispatchStateDir
+        p.environment = env
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+    }
+    log("MGMT_RELAY_CHAT_TRIGGER[\(tag)] [\(sessionKey.prefix(40))] trigger=\(trigger) conv=\(rawCid) -> enqueued")
     return true
 }
 
@@ -13652,6 +13943,16 @@ func runEventsSelfTest() -> Bool {
         "E62 rescanAfterSwitch 在假 streaming 仅保留 1 次触底补检，已见 Allow 按钮或达到次数上限时不再滚动"
     )
 
+    check(
+        matchMgmtRelayTrigger(latestUserText: "一键relay") != nil
+            && matchMgmtRelayTrigger(latestUserText: "一键 relay！") != nil
+            && matchMgmtRelayTrigger(latestUserText: "管理接力。") != nil
+            && matchMgmtRelayTrigger(latestUserText: "/relay") != nil
+            && matchMgmtRelayTrigger(latestUserText: "请帮我检查一下今天为什么一键relay有点慢，能不能优化一下呢？需要超过三十六个字符") == nil
+            && matchMgmtRelayTrigger(latestUserText: "继续") == nil,
+        "E63 matchMgmtRelayTrigger 精准识别短口令且严格拦截长讨论文本"
+    )
+
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
         return true
@@ -14479,6 +14780,15 @@ func runHealthAndMountSelfTest() -> Bool {
     check(
         dedupedH99 == ["/Users/lincoln.law", "/Volumes/ORICO/Development/TryJoy.c/TryJoyMono"],
         "H99 deduplicateResolvedMountTargetsAX 将已授权父目录及其子 worktree 折叠去重为唯一挂载集合"
+    )
+
+    check(
+        !canRetireMgmtRenameAX(oldTitle: "[管理] BitDance", newTitle: "[已完成][管理归档] BitDance (Gen 1)", hasExplicitConvId: false, allowRetireMgmt: true)
+            && !canRetireMgmtRenameAX(oldTitle: "[管理] BitDance", newTitle: "[已完成][管理归档] BitDance (Gen 1)", hasExplicitConvId: true, allowRetireMgmt: false)
+            && !canRetireMgmtRenameAX(oldTitle: "[管理] BitDance", newTitle: "[进行中][管理归档] BitDance", hasExplicitConvId: true, allowRetireMgmt: true)
+            && !canRetireMgmtRenameAX(oldTitle: "[进行中][BitDance] 测试", newTitle: "[已完成][BitDance] 测试", hasExplicitConvId: true, allowRetireMgmt: true)
+            && canRetireMgmtRenameAX(oldTitle: "[管理] BitDance", newTitle: "[已完成][管理归档] BitDance (Gen 1)", hasExplicitConvId: true, allowRetireMgmt: true),
+        "H100 canRetireMgmtRenameAX 仅在显式 conv_id + --allow-retire-mgmt + 终态标题三条件齐备时允许归档老 [管理] 会话"
     )
 
     if failures.isEmpty {
@@ -15685,8 +15995,8 @@ func cliFlagValues(_ flag: String) -> [String] {
     return out
 }
 
-if listSidebarFlag || ensureWindowFlag || axRenameFlag || axDeleteFlag || axDispatchFlag {
-    let isMutatingOp = axRenameFlag || axDeleteFlag || axDispatchFlag
+if listSidebarFlag || ensureWindowFlag || axRenameFlag || axDeleteFlag || axSendFlag || axDispatchFlag {
+    let isMutatingOp = axRenameFlag || axDeleteFlag || axSendFlag || axDispatchFlag
     let allowEnsureWin = isMutatingOp || ensureWindowFlag
 
     let runSubcommand: () -> Never = {
@@ -15729,6 +16039,7 @@ if listSidebarFlag || ensureWindowFlag || axRenameFlag || axDeleteFlag || axDisp
                 let errCode = resolved.errorCode ?? "no_chat_window"
                 emitJSONAndExit(["ok": false, "code": errCode, "error": resolved.errorDetail ?? "no readable Gemini.app chat window"], code: 1)
             }
+            let pinAfterDispatch = CommandLine.arguments.contains("--pin")
             let res = nativeDispatchTaskAX(
                 app: app,
                 axApp: axApp,
@@ -15739,7 +16050,8 @@ if listSidebarFlag || ensureWindowFlag || axRenameFlag || axDeleteFlag || axDisp
                 prompt: prompt,
                 extraDirs: extraDirs,
                 needsHome: needsHome,
-                requestedModel: requestedModel
+                requestedModel: requestedModel,
+                pinAfterDispatch: pinAfterDispatch
             )
             let ok = (res["ok"] as? Bool) ?? false
             emitJSONAndExit(res, code: ok ? 0 : 1)
@@ -15775,7 +16087,7 @@ if listSidebarFlag || ensureWindowFlag || axRenameFlag || axDeleteFlag || axDisp
             ])
         }
 
-        if ensureWindowFlag && !axRenameFlag && !axDeleteFlag && !axDispatchFlag {
+        if ensureWindowFlag && !axRenameFlag && !axDeleteFlag && !axSendFlag && !axDispatchFlag {
             emitJSONAndExit([
                 "ok": true,
                 "pid": app.processIdentifier,
@@ -15783,11 +16095,35 @@ if listSidebarFlag || ensureWindowFlag || axRenameFlag || axDeleteFlag || axDisp
             ])
         }
 
+        if axSendFlag {
+            let convId = cliFlagValue("--conv-id")
+            let matchTitle = cliFlagValue("--match-title")
+            let promptFile = cliFlagValue("--prompt-file") ?? ""
+            guard !promptFile.isEmpty,
+                  let prompt = try? String(contentsOfFile: promptFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                  !prompt.isEmpty,
+                  !(convId ?? "").isEmpty || !(matchTitle ?? "").isEmpty else {
+                emitJSONAndExit(["ok": false, "code": "invalid_args", "error": "--ax-send requires readable --prompt-file and --conv-id or --match-title"], code: 2)
+            }
+            let res = nativeSendToConversationAX(
+                app: app,
+                axApp: axApp,
+                window: picked.window,
+                convId: convId,
+                matchTitle: matchTitle,
+                prompt: prompt
+            )
+            let ok = (res["ok"] as? Bool) ?? false
+            emitJSONAndExit(res, code: ok ? 0 : 1)
+        }
+
         if axRenameFlag {
             let convId = cliFlagValue("--conv-id")
             let matchTitle = cliFlagValue("--match-title")
             let newTitle = cliFlagValue("--title") ?? ""
             let allowMgmt = CommandLine.arguments.contains("--allow-mgmt-rename")
+            let allowRetireMgmt = CommandLine.arguments.contains("--allow-retire-mgmt")
+            let pinAction: String? = CommandLine.arguments.contains("--unpin") ? "unpin" : (CommandLine.arguments.contains("--pin") ? "pin" : nil)
             let res = nativeRenameConversationAX(
                 app: app,
                 axApp: axApp,
@@ -15795,7 +16131,9 @@ if listSidebarFlag || ensureWindowFlag || axRenameFlag || axDeleteFlag || axDisp
                 convId: convId,
                 matchTitle: matchTitle,
                 newTitle: newTitle,
-                allowMgmtRename: allowMgmt
+                allowMgmtRename: allowMgmt,
+                allowRetireMgmt: allowRetireMgmt,
+                pinAction: pinAction
             )
             let ok = (res["ok"] as? Bool) ?? false
             emitJSONAndExit(res, code: ok ? 0 : 1)
@@ -16496,6 +16834,7 @@ while true {
                     }
                 }
                 let nowLoop = Date()
+                writeMgmtSessionsSnapshotIfNeeded(sidebarTitleMap: scan.sidebarTitleMap, metaObserver: metaObserver, now: nowLoop)
                 for (_, _, name, _) in scan.autoTagIdleSessions {
                     let ak = normalizeSessionKey(name)
                     if !ak.isEmpty && autoTagIdleSince[ak] == nil {
@@ -16627,6 +16966,11 @@ while true {
                        !hasUserDraft(scan) {
                         if tryRemoteRestart(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: curSid, tag: "当前") {
                             break
+                        }
+                    }
+                    if checkCurrentErrorText, !hasUserDraft(scan), isProtectedMgmtTitle(curKey) {
+                        if tryMgmtRelayChatTrigger(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: curSid, tag: "当前") {
+                            continue
                         }
                     }
                     if checkCurrentErrorText, (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(curKey)) || (assistantReconnectEnabled && isAssistantReconnectAllowedTitle(curKey)),
@@ -16913,6 +17257,9 @@ while true {
                                 if remoteRestartEnabled && isRemoteRestartAllowedTitle(target.rk),
                                    tryRemoteRestart(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后") {
                                     didRestartApp = true
+                                } else if isProtectedMgmtTitle(target.rk),
+                                          tryMgmtRelayChatTrigger(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后") {
+                                    continue
                                 } else {
                                     let userOutcome: ReconnectAttemptOutcome = (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(target.rk) && !wr.hasDenyError)
                                         ? tryRemoteReconnect(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后")

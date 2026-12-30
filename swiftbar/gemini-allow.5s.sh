@@ -150,6 +150,17 @@ case "$1" in
         fi
         exit 0
         ;;
+    mgmt-relay)
+        if [ -x "$QUEUE_BIN" ] && [ -n "$2" ]; then
+            if [ -n "$3" ]; then
+                GEMINI_DISPATCH_STATE_DIR="$STATE_DIR" "$QUEUE_BIN" mgmt-relay trigger --conv-id "$2" --title "$3" --source swiftbar >/dev/null 2>&1 || true
+            else
+                GEMINI_DISPATCH_STATE_DIR="$STATE_DIR" "$QUEUE_BIN" mgmt-relay trigger --conv-id "$2" --source swiftbar >/dev/null 2>&1 || true
+            fi
+            (GEMINI_DISPATCH_STATE_DIR="$STATE_DIR" "$QUEUE_BIN" drain --min-idle 0 >/dev/null 2>&1 &)
+        fi
+        exit 0
+        ;;
     ios-crash-pull)
         if [ -x "$CRASH_BIN" ]; then
             ("$CRASH_BIN" trigger --since-hours 24 --timeout 30 >/dev/null 2>&1 &)
@@ -448,6 +459,99 @@ else:
 
 if counts["failed"] > 0 or counts["done"] > 0:
     print(f"LINE|队列累计：已完成 {counts['done']} · 失败/取消 {counts['failed']} | size=10 color=gray")
+
+# 5) [管理] 一键 Relay 列表（零 UI，基于 mgmt-sessions.json + ChatInfo2.store 只读统计）
+import sqlite3
+mgmt_snap = read_json(os.path.join(state_dir, "mgmt-sessions.json")) or {}
+mgmt_raw = [x for x in (mgmt_snap.get("sessions") or []) if isinstance(x, dict) and str(x.get("title") or "").startswith("[管理]")]
+db_stats = {}
+caches_root = os.path.expanduser("~/Library/Caches/com.google.GeminiMacOS")
+if os.path.isdir(caches_root) and mgmt_raw:
+    store_files = []
+    for root_dir, _, fnames in os.walk(caches_root):
+        if "ChatInfo2.store" in fnames:
+            fp = os.path.join(root_dir, "ChatInfo2.store")
+            try:
+                store_files.append((os.path.getmtime(fp), fp))
+            except OSError:
+                pass
+    store_files.sort(reverse=True)
+    for _, dbp in store_files[:4]:
+        try:
+            conn = sqlite3.connect(f"file:{dbp}?mode=ro", uri=True, timeout=0.3)
+            cur = conn.cursor()
+            cols = {r[1] for r in cur.execute("PRAGMA table_info(ZCHATMESSAGESTOREDMODEL)")}
+            bexpr = "COALESCE(SUM(ZBYTESIZE), 0)" if "ZBYTESIZE" in cols else "0"
+            for r_id, u_id, cnt, midx, bsum in cur.execute(
+                f"SELECT c.ZROBINCONVERSATIONID, c.ZCHATUUID, COUNT(m.Z_PK), COALESCE(MAX(m.ZMESSAGEINDEX), 0), {bexpr} "
+                "FROM ZCHATINFOSTOREDMODEL c LEFT JOIN ZCHATMESSAGESTOREDMODEL m ON c.ZCHATUUID = m.ZCHATUUID "
+                "GROUP BY c.ZCHATUUID, c.ZROBINCONVERSATIONID"
+            ):
+                ent = (int(cnt or 0), int(midx or 0), int(bsum or 0))
+                for k in (str(r_id or "").strip(), str(u_id or "").strip()):
+                    if k and (k not in db_stats or ent[0] > db_stats[k][0]):
+                        db_stats[k] = ent
+            conn.close()
+        except Exception:
+            pass
+
+active_relay_cids = set()
+active_relay_titles = set()
+for grp in (rename_active, dispatch_active):
+    for item in grp:
+        t_str = str(item.get("title") or "")
+        if "mgmt-relay" in t_str or t_str.startswith("[管理]"):
+            active_relay_titles.add(t_str)
+for st_dir in ("running", "pending"):
+    sdp = os.path.join(qroot, st_dir)
+    if os.path.isdir(sdp):
+        try:
+            for e in os.scandir(sdp):
+                if e.name.startswith("q_") and e.name.endswith(".json"):
+                    jb = read_json(e.path) or {}
+                    if jb.get("mgmt_relay_slug"):
+                        if jb.get("conversation_id"):
+                            active_relay_cids.add(str(jb["conversation_id"]))
+                        if jb.get("match_title"):
+                            active_relay_titles.add(str(jb["match_title"]))
+                        if jb.get("title"):
+                            active_relay_titles.add(str(jb["title"]))
+        except Exception:
+            pass
+
+mgmt_items = []
+for s in mgmt_raw:
+    cid = str(s.get("conversation_id") or "").strip().replace("sidebar.conversation.", "", 1)
+    title = str(s.get("title") or "").strip()
+    if not cid or not title:
+        continue
+    cnt, midx, bsum = db_stats.get(cid, (0, int(s.get("max_idx") or 0), 0))
+    eff_cnt = cnt if cnt > 0 else midx
+    if eff_cnt >= 150 or bsum >= 2_500_000:
+        sev, icon = "red", "🔴"
+    elif eff_cnt >= 60 or bsum >= 800_000:
+        sev, icon = "orange", "🟡"
+    else:
+        sev, icon = "green", "🟢"
+    busy_flag = (cid in active_relay_cids) or (title in active_relay_titles)
+    mgmt_items.append((sev == "red", eff_cnt, bsum, cid, title, sev, icon, busy_flag))
+
+mgmt_items.sort(key=lambda x: (-x[1], -x[2], x[4]))
+if mgmt_items:
+    long_cnt = sum(1 for x in mgmt_items if x[5] in ("red", "orange"))
+    hdr_col = "red" if any(x[5] == "red" for x in mgmt_items) else ("orange" if long_cnt > 0 else "cyan")
+    hdr_hint = f" · 偏长 {long_cnt}" if long_cnt > 0 else ""
+    print(f"MGMT|🔄 [管理] 一键接力（{len(mgmt_items)} 个{hdr_hint}） | size=12 color={hdr_col}")
+    for _, eff_cnt, bsum, cid, title, sev, icon, busy_flag in mgmt_items[:12]:
+        mb_str = f" · {bsum / 1_000_000:.1f}MB" if bsum >= 100_000 else ""
+        safe_title = title.replace('"', "").replace("|", "｜").replace("\n", " ").strip()
+        disp_title = clean(title.replace("[管理]", "").strip(), 26)
+        if busy_flag:
+            print(f"MGMT|--⏳ {disp_title}（接力进行中…） | size=11 color=orange")
+        else:
+            print(f'MGMT|--{icon} {disp_title}（{eff_cnt}条{mb_str}）→ 点此接力 | size=11 color={sev} bash="__SELF__" param1=mgmt-relay param2={cid} param3="{safe_title}" terminal=false refresh=true')
+else:
+    print("MGMT|🔄 [管理] 一键接力（等待守护扫描会话…） | size=11 color=gray")
 PY
 )
     STATS_LINE=$(printf '%s\n' "$PY_OUT" | /usr/bin/grep '^STATS|' | /usr/bin/head -n 1)
@@ -462,6 +566,7 @@ EOF
         GUARD_ACTIVE_COUNT=$(printf '%s' "$META_LINE" | /usr/bin/cut -d'|' -f3)
     fi
     QUEUE_MENU_LINES=$(printf '%s\n' "$PY_OUT" | /usr/bin/grep '^LINE|' | /usr/bin/sed 's/^LINE|//')
+    MGMT_MENU_LINES=$(printf '%s\n' "$PY_OUT" | /usr/bin/grep '^MGMT|' | /usr/bin/sed 's/^MGMT|//')
 fi
 
 case "$QUEUE_ACTIVE_COUNT" in
@@ -531,6 +636,10 @@ fi
 if [ -n "$QUEUE_MENU_LINES" ]; then
     printf -- '---\n'
     printf '%s\n' "$QUEUE_MENU_LINES"
+fi
+if [ -n "$MGMT_MENU_LINES" ]; then
+    printf -- '---\n'
+    printf '%s\n' "$MGMT_MENU_LINES" | /usr/bin/sed "s|__SELF__|$SELF|g"
 fi
 
 printf -- '---\n'

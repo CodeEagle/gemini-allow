@@ -203,6 +203,34 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["dir"],
         },
     },
+    {
+        "name": "mgmt_relay",
+        "description": "长对话 [管理] 会话一键无损 Relay：支持 list（列出 [管理] 会话与上下文长度）、trigger（发交接指令给老会话并入队换代）及 commit（Gen N 归档取消置顶 + 拉起全新 Gen N+1）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "trigger", "commit"],
+                    "default": "list",
+                    "description": "子动作：list / trigger / commit",
+                },
+                "conv_id": {"type": "string", "description": "目标 [管理] 会话 ID（c_...）"},
+                "title": {"type": "string", "description": "目标 [管理] 会话完整标题（必须以 [管理] 开头）"},
+                "slug": {"type": "string", "description": "可选管理轨道英文 slug（留空自动根据标题派生）"},
+                "dir": {"type": "string", "description": "可选工作目录（默认用户主目录 ~）"},
+                "model": {
+                    "type": "string",
+                    "enum": ["neon", "carbon", "helium", "hydrogen", "auto"],
+                    "description": "可选指定新一代 [管理] 会话模型（默认不传，沿用客户端当前模型）",
+                },
+                "keep_history": {"type": "integer", "default": 1, "description": "侧边栏保留最近几代已归档 [管理归档] 会话（默认 1）"},
+                "delay_sec": {"type": "number", "default": 15.0, "description": "归档旧窗口前延迟秒数（默认 15.0）"},
+                "no_ui": {"type": "boolean", "default": False, "description": "list 时仅读本地快照/SQLite，不唤醒 Gemini.app UI"},
+                "source": {"type": "string", "default": "mcp", "description": "触发来源标记"},
+            },
+        },
+    },
 ]
 
 
@@ -353,6 +381,32 @@ def _call_resolve_mount(args: dict[str, Any]) -> dict[str, Any]:
     return _run_json_cmd(cmd, ok_exit_codes=(0, 1))
 
 
+def _call_mgmt_relay(args: dict[str, Any]) -> dict[str, Any]:
+    action = str(args.get("action") or "list").strip().lower()
+    cmd = [sys.executable, str(_queue_bin()), "mgmt-relay", action]
+    if args.get("conv_id"):
+        cmd.extend(["--conv-id", str(args["conv_id"])])
+    if args.get("title"):
+        cmd.extend(["--title", str(args["title"])])
+    if args.get("slug"):
+        cmd.extend(["--slug", str(args["slug"])])
+    if args.get("dir"):
+        cmd.extend(["--dir", str(args["dir"])])
+    if args.get("model"):
+        cmd.extend(["--model", str(args["model"])])
+    if args.get("keep_history") is not None:
+        cmd.extend(["--keep-history", str(int(args["keep_history"]))])
+    if args.get("delay_sec") is not None:
+        cmd.extend(["--delay-sec", str(float(args["delay_sec"]))])
+    if args.get("source"):
+        cmd.extend(["--source", str(args["source"])])
+    elif action == "trigger":
+        cmd.extend(["--source", "mcp"])
+    if args.get("no_ui"):
+        cmd.append("--no-ui")
+    return _run_json_cmd(cmd)
+
+
 def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
     method = req.get("method")
     req_id = req.get("id")
@@ -387,6 +441,7 @@ def handle_request(req: dict[str, Any]) -> dict[str, Any] | None:
             "rename": _call_rename,
             "delete": _call_delete,
             "resolve_mount": _call_resolve_mount,
+            "mgmt_relay": _call_mgmt_relay,
         }
         fn = handlers.get(str(name))
         if fn is None:

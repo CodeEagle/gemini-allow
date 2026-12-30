@@ -37,7 +37,7 @@ class GeminiDispatchMCPTests(unittest.TestCase):
         tools_by_name = {t["name"]: t for t in tools_resp["result"]["tools"]}
         self.assertEqual(
             set(tools_by_name.keys()),
-            {"dispatch", "review_task", "status", "patrol", "rename", "delete", "resolve_mount"},
+            {"dispatch", "review_task", "status", "patrol", "rename", "delete", "resolve_mount", "mgmt_relay"},
         )
         disp_props = tools_by_name["dispatch"]["inputSchema"]["properties"]
         self.assertIn("model", disp_props)
@@ -184,6 +184,26 @@ class GeminiDispatchMCPTests(unittest.TestCase):
             })
             self.assertFalse(r_rm["result"].get("isError", False))
 
+            r_mr_list = mcp.handle_request({
+                "jsonrpc": "2.0",
+                "id": 16,
+                "method": "tools/call",
+                "params": {"name": "mgmt_relay", "arguments": {"action": "list", "no_ui": True}},
+            })
+            self.assertFalse(r_mr_list["result"].get("isError", False))
+            self.assertIn("mgmt-relay", calls[-1])
+            self.assertIn("--no-ui", calls[-1])
+
+            r_mr_trig = mcp.handle_request({
+                "jsonrpc": "2.0",
+                "id": 17,
+                "method": "tools/call",
+                "params": {"name": "mgmt_relay", "arguments": {"action": "trigger", "conv_id": "c_mgmt1", "title": "[管理] BitDance"}},
+            })
+            self.assertFalse(r_mr_trig["result"].get("isError", False))
+            self.assertEqual(calls[-1][calls[-1].index("--conv-id") + 1], "c_mgmt1")
+            self.assertEqual(calls[-1][calls[-1].index("--source") + 1], "mcp")
+
     def test_unknown_tool_missing_arg_and_subprocess_env(self) -> None:
         unk = mcp.handle_request({"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "nope", "arguments": {}}})
         self.assertEqual(unk["error"]["code"], -32601)
@@ -227,7 +247,7 @@ class GeminiDispatchMCPTests(unittest.TestCase):
         resps = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
         self.assertEqual(len(resps), 2)
         self.assertEqual(resps[0]["result"]["serverInfo"]["name"], "gemini-dispatch")
-        self.assertEqual(len(resps[1]["result"]["tools"]), 7)
+        self.assertEqual(len(resps[1]["result"]["tools"]), 8)
 
 
 if __name__ == "__main__":

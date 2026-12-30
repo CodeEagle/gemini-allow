@@ -246,8 +246,8 @@ JSON
   )"
   MCP_RC=$?
   set -e
-  if [[ "$MCP_RC" -eq 0 ]] && echo "$MCP_OUT" | grep -q '"gemini-dispatch"' && echo "$MCP_OUT" | grep -q '"resolve_mount"'; then
-    ok "gemini_dispatch_mcp.py stdio 握手通过 (6 tools)"
+  if [[ "$MCP_RC" -eq 0 ]] && echo "$MCP_OUT" | grep -q '"gemini-dispatch"' && echo "$MCP_OUT" | grep -q '"mgmt_relay"'; then
+    ok "gemini_dispatch_mcp.py stdio 握手通过 (8 tools)"
   else
     fail "gemini_dispatch_mcp.py stdio 握手失败 (rc=${MCP_RC})"
   fi

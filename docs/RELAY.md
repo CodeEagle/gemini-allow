@@ -155,5 +155,17 @@ GEMINI_DISPATCH_STATE_DIR="/Users/<user>/.local/state/gemini-dispatch" \
 ### 3. 无损恢复接力（在 `[管理]` 会话发送）
 
 ```text
-移除 `<track-slug>` 轨道的 PAUSE 文件，读取它最新的 `base_contract.md`、`handoff.json` 和 `next_wave_spec.md`（如需调整下一波方向：先按【你的新要求】更新 `next_wave_spec.md`），用 `gemini-dispatch-queue add` 重新派发续跑下一波 `[进行中][Relay]` 会话。
+移除 `<track-slug>` 轨道的 PAUSE 文件，读取它最新的 `base_contract.md`、`handoff.md` 和 `next_wave_spec.md`（如需调整下一波方向：先按【你的新要求】更新 `next_wave_spec.md`），用 `gemini-dispatch-queue add` 重新派发续跑下一波 `[进行中][Relay]` 会话。
 ```
+
+## 六、`[管理]` 会话本身的一键无损 Relay（防止主控/管理对话过长）
+
+除工程 `[Relay]` 轨道外，置顶 `[管理]` 主控会话本身也支持两阶段无损自动换代（状态落盘于 `~/tasks/mgmt_relay/<slug>/`）：
+
+1. **四种触发入口**
+   - **SwiftBar 菜单栏一键触发**：点击菜单内 `🔄 [管理] 一键接力`（显示各 `[管理]` 会话消息条数与体积，超长自动标红/黄）直接入队 Stage-1 交接。
+   - **聊天短口令触发**：直接在对应 `[管理]` 会话发送 `一键relay`、`管理接力` 或 `/relay`（<=36 字，`gemini-allow` 守护即时识别并触发）。
+   - **CLI / MCP**：运行 `gemini-dispatch-queue mgmt-relay list --no-ui`、`trigger --conv-id <c_...> --title "[管理] ..."`（或调用 `gemini-dispatch` MCP 的 `mgmt_relay` 工具）。
+2. **两阶段无缝交接流程**
+   - **Stage-1（发送交接指令给老会话）**：后台 `send` 任务唤醒老 `[管理]` 会话，要求其整理长期边界到 `base_contract.md`、把最新现场写到 `handoff.md`，并调用 `gemini-dispatch-queue mgmt-relay commit`。
+   - **Stage-2（归档老窗 + 开新置顶窗，不占 `open_cap`）**：`commit` 在单锁内入队延迟重命名老会话为 `[已完成][管理归档] <名称> (Gen N)` 并尝试取消置顶（按 `--keep-history 1` 自动清理更早归档代次），随后拉起携带完整规范、现场快照与 `tracker` 活跃任务的全新 `[管理] <名称>`（Gen `N+1`）并尝试置顶。新窗免受工作区 `open_cap` 与 `worktree_busy` 限制，也不会被全局 worker 的 `--model neon` 强制覆盖。

@@ -301,6 +301,13 @@ GEMINI_DISPATCH_STATE_DIR=/Users/lincoln/.local/state/gemini-dispatch \
      - **Changes Requested (`--phase rework`)**: Persists concrete file/line issues to `<state_dir>/review-chains/<chain_id>-R<round>-feedback.md` (never polluting the business git repo!), archives Carbon's session to `[已完成][Review][BitDance]... (R<round>打回)`, and automatically dispatches `[进行中][Fix-R<round+1>][BitDance]...` (`--model neon`) carrying original requirements + Carbon's itemized feedback + instructions to re-submit via `--phase submit`. If `round >= max_review_rounds`, the circuit breaker renames the session to `[阻塞][Review][BitDance]... (达到最大打回轮次R<round>)` and preserves the scene for human review.
    - **Read-Only Chain Inspection & MCP Support**: Inspect chains via `gemini-dispatch-queue review --list` or `gemini-dispatch-queue review --chain-id <chain_id> --phase status` (exposed in `gemini_dispatch_mcp.py` via `dispatch` / `review_task`).
 
+### Workflow G: `[管理]` Conversation One-Click Relay (`mgmt-relay`)
+
+For long-running `[管理]` coordinator conversations, trigger lossless two-stage handoff without code edits (`~/tasks/mgmt_relay/<slug>/`):
+- **Four triggers**: SwiftBar `🔄 [管理] 一键接力` menu item, short chat message `一键relay` / `管理接力` / `/relay` (detected by `gemini-allow`), CLI `gemini-dispatch-queue mgmt-relay list|trigger|commit`, or MCP tool `mgmt_relay`.
+- **Stage 1 (`trigger`)**: Enqueues a `kind="send"` job to instruct the existing `[管理]` chat to update `base_contract.md` + `handoff.md` and run `gemini-dispatch-queue mgmt-relay commit`.
+- **Stage 2 (`commit`)**: Archives Gen `N` via `rename` (`allow_retire_mgmt=True`, `pin_action="unpin"`) to `[已完成][管理归档] <name> (Gen N)`, prunes generations beyond `--keep-history 1`, and spawns Gen `N+1` `[管理] <name>` (`allow_mgmt_title=True`, `pin_after_dispatch=True`, exempt from `open_cap` / `worktree_busy`, preserving default model unless `--model` is passed).
+
 ## 4. Safety Guardrails
 
 1. **Seatbelt Path Requirement for Gemini Desktop**: Physical scripts and state files must reside under `~/.local/share/gemini-task-dispatch/` and `~/.local/state/gemini-dispatch/` (with symlinks at `~/.gemini/...`), because Gemini Desktop's Seatbelt blocks `~/.gemini/**`.

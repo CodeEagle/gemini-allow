@@ -36,6 +36,7 @@ import os
 import plistlib
 import re
 import secrets
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -202,8 +203,8 @@ SIDEBAR_RECONCILE_INTERVAL_SEC = 600.0
 FOCUS_ELEVATION_MIN_IDLE_SEC = float(os.environ.get("GEMINI_QUEUE_FOCUS_IDLE_SEC", "15.0"))
 UMBRELLA_GUARD_MAX_HOLD_SEC = float(os.environ.get("GEMINI_QUEUE_GUARD_YIELD_SEC", "15.0"))
 UMBRELLA_GUARD_YIELD_COOLDOWN_SEC = float(os.environ.get("GEMINI_QUEUE_GUARD_YIELD_COOLDOWN_SEC", "8.0"))
-# Global scheduling priority: P1 dispatch (0) > P2 rename (1) > P3 delete (2, lowest)
-JOB_KIND_PRIORITY_TIER: dict[str, int] = {"dispatch": 0, "rename": 1, "delete": 2}
+# Global scheduling priority: P1 send/rename/dispatch tier -> P2 delete (lowest)
+JOB_KIND_PRIORITY_TIER: dict[str, int] = {"send": 0, "dispatch": 0, "rename": 1, "delete": 2}
 RECONNECT_PREEMPT_RE = re.compile(
     r"(重新连接上线|重连上线|重新上线|重新连接|客户端重连|客户端上线|恢复本机连接|恢复本地连接|连上本机|连接本机|桌面端重连|reconnect client)",
     re.IGNORECASE,
@@ -865,7 +866,7 @@ def norm_dir(path: str) -> str:
 
 def job_kind(job: dict[str, Any]) -> str:
     raw = str(job.get("kind") or "").strip().lower()
-    if raw in ("rename", "delete"):
+    if raw in ("rename", "delete", "send"):
         return raw
     return "dispatch"
 
@@ -890,6 +891,7 @@ def _counts_by_kind(root: Path) -> dict[str, dict[str, int]]:
         "dispatch": {s: 0 for s in STATES},
         "rename": {s: 0 for s in STATES},
         "delete": {s: 0 for s in STATES},
+        "send": {s: 0 for s in STATES},
     }
     for s in STATES:
         for j in list_jobs(root, s):
@@ -3028,17 +3030,18 @@ def eligible_jobs(
     open_dirs: set[str],
     *,
     allow_dispatch: bool = True,
+    allow_mgmt_dispatch: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     now = time.time()
     done_ids = {j["id"] for j in list_jobs(root, "done")}
     failed_aux_ids = {
-        j["id"] for j in list_jobs(root, "failed") if job_kind(j) in ("rename", "delete")
+        j["id"] for j in list_jobs(root, "failed") if job_kind(j) in ("rename", "delete", "send")
     }
     satisfied_dep_ids = done_ids | failed_aux_ids
     running_dirs = {
         norm_dir(str(j.get("dir") or ""))
         for j in list_jobs(root, "running")
-        if job_kind(j) == "dispatch" and j.get("dir")
+        if job_kind(j) == "dispatch" and j.get("dir") and not j.get("allow_mgmt_title")
     }
     busy = running_dirs | open_dirs
     active_model_blocks = load_active_model_blocks(now=now)
@@ -3065,7 +3068,8 @@ def eligible_jobs(
             skipped[jid] = "waiting_for:" + ",".join(deps)
             continue
         if kind == "dispatch":
-            if not allow_dispatch:
+            is_mgmt_dispatch = bool(job.get("allow_mgmt_title"))
+            if not allow_dispatch and not (allow_mgmt_dispatch and is_mgmt_dispatch):
                 skipped[jid] = "dispatch_gated"
                 continue
             eff_m = _effective_job_model(job, ignore_runtime_config=ignore_rc)
@@ -3082,7 +3086,7 @@ def eligible_jobs(
             elif opts.executor is None and target_dir and not resolve_execution_mount_dir(job):
                 skipped[jid] = "dir_not_ready"
                 continue
-            if target_dir in busy and target_dir not in shared_monorepo_dirs:
+            if not is_mgmt_dispatch and target_dir in busy and target_dir not in shared_monorepo_dirs:
                 skipped[jid] = "worktree_busy"
                 continue
         ready.append(job)
@@ -5056,6 +5060,616 @@ def cmd_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     }
 
 
+def _mgmt_relay_root() -> Path:
+    raw = os.environ.get("GEMINI_MGMT_RELAY_ROOT", "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return (_real_user_home() / "tasks" / "mgmt_relay").resolve()
+
+
+def _mgmt_bare_name(title: str) -> str:
+    return re.sub(r"^\[管理\]\s*", "", str(title or "").strip()).strip()
+
+
+def _mgmt_relay_slug(title: str) -> str:
+    bare = _mgmt_bare_name(title)
+    ascii_part = re.sub(r"[^A-Za-z0-9._-]+", "-", bare).strip("-._").lower()
+    if ascii_part and ascii_part == bare.lower() and re.fullmatch(r"[a-z0-9._-]{1,48}", ascii_part):
+        return ascii_part
+    h = hashlib.sha1((bare or str(title)).encode("utf-8")).hexdigest()[:6]
+    if ascii_part:
+        return f"{ascii_part[:32]}-{h}"
+    return f"mgmt-{h}"
+
+
+def _read_mgmt_chatstore_stats() -> dict[str, dict[str, Any]]:
+    stats: dict[str, dict[str, Any]] = {}
+    env_base = os.environ.get("GEMINI_CACHE_BASE", "").strip()
+    caches_root = Path(env_base).expanduser() if env_base else (_real_user_home() / "Library" / "Caches" / "com.google.GeminiMacOS")
+    if not _safe_is_dir(caches_root):
+        return stats
+    stores = sorted(caches_root.glob("**/ChatInfo2.store"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for db_path in stores[:4]:
+        with contextlib.suppress(Exception):
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=0.5)
+            try:
+                cur = conn.cursor()
+                cols = {r[1] for r in cur.execute("PRAGMA table_info(ZCHATMESSAGESTOREDMODEL)")}
+                byte_expr = "COALESCE(SUM(ZBYTESIZE), 0)" if "ZBYTESIZE" in cols else "0"
+                sql = (
+                    "SELECT c.ZROBINCONVERSATIONID, c.ZCHATUUID, COUNT(m.Z_PK), COALESCE(MAX(m.ZMESSAGEINDEX), 0), "
+                    f"{byte_expr}, COALESCE(c.ZLASTUPDATEDTIME, 0) "
+                    "FROM ZCHATINFOSTOREDMODEL c "
+                    "LEFT JOIN ZCHATMESSAGESTOREDMODEL m ON c.ZCHATUUID = m.ZCHATUUID "
+                    "GROUP BY c.ZCHATUUID, c.ZROBINCONVERSATIONID"
+                )
+                for robin_id, uuid, cnt, max_idx, total_b, upd in cur.execute(sql).fetchall():
+                    entry = {
+                        "msg_count": int(cnt or 0),
+                        "max_idx": int(max_idx or 0),
+                        "total_bytes": int(total_b or 0),
+                        "last_updated": float(upd or 0),
+                    }
+                    for key in (str(robin_id or "").strip(), str(uuid or "").strip()):
+                        if key and (key not in stats or entry["msg_count"] > stats[key]["msg_count"]):
+                            stats[key] = entry
+            finally:
+                conn.close()
+    return stats
+
+
+def _mgmt_severity(msg_count: int, total_bytes: int) -> str:
+    if msg_count >= 150 or total_bytes >= 2_500_000:
+        return "red"
+    if msg_count >= 60 or total_bytes >= 800_000:
+        return "orange"
+    return "green"
+
+
+def _load_mgmt_sessions_raw(*, no_ui: bool = False) -> list[dict[str, Any]]:
+    snap_path = state_dir_path() / "mgmt-sessions.json"
+    sessions: list[dict[str, Any]] = []
+    snap = read_json(snap_path)
+    if isinstance(snap, dict) and isinstance(snap.get("sessions"), list):
+        for item in snap["sessions"]:
+            if not isinstance(item, dict):
+                continue
+            cid = str(item.get("conversation_id") or "").strip().replace("sidebar.conversation.", "", 1)
+            title = str(item.get("title") or "").strip()
+            if cid and MGMT_TITLE_RE.match(title):
+                sessions.append({"conversation_id": cid, "title": title, "max_idx": int(item.get("max_idx") or 0)})
+    if not sessions and not no_ui:
+        rc_ls, ls_data, _ = _run_gemini_allow_json(["--list-sidebar"], timeout_s=30.0)
+        if rc_ls == 0 and isinstance(ls_data, dict) and ls_data.get("ok"):
+            for r in ls_data.get("rows") or []:
+                cid = str(r.get("conversation_id") or "").strip()
+                title = str(r.get("title") or "").strip()
+                if cid and MGMT_TITLE_RE.match(title):
+                    sessions.append({"conversation_id": cid, "title": title, "max_idx": 0})
+    return sessions
+
+
+def _build_mgmt_relay_stage1_prompt(
+    *,
+    title: str,
+    cid: str,
+    slug: str,
+    relay_dir: Path,
+    base_contract_path: Path,
+    handoff_path: Path,
+    directory: str,
+    keep_history: int,
+    delay_sec: float,
+    explicit_model: str,
+) -> str:
+    state_dir = str(state_dir_path())
+    home_dir = str(_real_user_home())
+    model_flag = f" \\\n  --model {shlex.quote(explicit_model)}" if explicit_model else ""
+    commit_cmd = (
+        f"HOME={shlex.quote(home_dir)} GEMINI_DISPATCH_STATE_DIR={shlex.quote(state_dir)} "
+        f"~/.local/bin/gemini-dispatch-queue mgmt-relay commit \\\n"
+        f"  --slug {shlex.quote(slug)} \\\n"
+        f"  --current-conv-id {shlex.quote(cid)} \\\n"
+        f"  --title {shlex.quote(title)} \\\n"
+        f"  --dir {shlex.quote(directory)} \\\n"
+        f"  --keep-history {keep_history} \\\n"
+        f"  --delay-sec {delay_sec}{model_flag}"
+    )
+    return (
+        f"# [管理] 会话一键无损接力交接指令（{title}）\n\n"
+        "当前管理会话上下文已较长，正在执行「一键 Relay 无损换代」。\n"
+        "**禁止改动任何业务代码或新建开发派发**，请按以下 4 步一次性完成交接：\n\n"
+        f"1. **检查并补充长期铁律 `{base_contract_path}`**：\n"
+        "   如果该文件尚不存在或不完整，写入或更新本管理轨道的长期项目边界、仓库与 worktree 布局、"
+        "用户偏好、验收标准与派发规范；如已存在且无新增长期规则，保留原有核心条款即可。\n"
+        f"2. **写入当前现场快照 `{handoff_path}`**（不少于 120 字 Markdown）：\n"
+        "   必须概括当前全盘状态：\n"
+        "   - 正在推进的 `[进行中]` 任务与分支/worktree；\n"
+        "   - 现存 `[阻塞]` 项及阻塞原因；\n"
+        "   - 最近已合入的波次、发布包（Build/Tag）与核心量化结论；\n"
+        "   - 尚未决定的用户问题与下一代接手后应立刻核查/推进的事项。\n"
+        "3. **调用以下单条原子交接命令**（不要修改参数）：\n\n"
+        f"```bash\n{commit_cmd}\n```\n\n"
+        "4. 命令返回 `\"ok\": true` 后，输出不超过 3 行的交接完成摘要即可停止（后台队列会在延迟后自动归档本窗口并拉起新一代 `[管理]` 会话）。\n"
+    )
+
+
+def _build_mgmt_relay_stage2_prompt(
+    *,
+    title: str,
+    next_gen: int,
+    prev_cid: str,
+    slug: str,
+    relay_dir: Path,
+    base_contract_text: str,
+    handoff_text: str,
+    open_tasks_lines: list[str],
+    directory: str,
+    explicit_model: str,
+) -> str:
+    state_dir = str(state_dir_path())
+    home_dir = str(_real_user_home())
+    trigger_cmd = (
+        f"HOME={shlex.quote(home_dir)} GEMINI_DISPATCH_STATE_DIR={shlex.quote(state_dir)} "
+        f"~/.local/bin/gemini-dispatch-queue mgmt-relay trigger --slug {shlex.quote(slug)}"
+    )
+    open_block = "\n".join(open_tasks_lines) if open_tasks_lines else "- 当前 tracker 暂无活跃 `[进行中]` 任务。"
+    contract_section = (
+        base_contract_text.strip()
+        if base_contract_text.strip()
+        else "（首次交接暂未生成独立 `base_contract.md`，请沿用上方交接快照中的项目边界与派发规范。）"
+    )
+    return (
+        f"# {title} — Gen {next_gen} 无损接力就位\n\n"
+        f"你已从上一代管理会话（`{prev_cid}`，轨道 `{slug}`）无损接棒，工作目录：`{directory}`。\n\n"
+        "## 一、长期项目规范与边界（`base_contract.md`）\n\n"
+        f"{contract_section}\n\n"
+        "## 二、上一代实时现场交接快照（`handoff.md`）\n\n"
+        f"{handoff_text.strip()}\n\n"
+        "## 三、当前 `gemini-task-tracker` 活跃任务快览\n\n"
+        f"{open_block}\n\n"
+        "## 四、接手要求与下次换代触发方式\n"
+        "- 如需只读确认进度，先使用 `~/.local/bin/gemini-dispatch-queue status` / `patrol --no-ui` 核对当前状态后向用户简短报到：已就位、摘要当前在途与待决策项。\n"
+        "- 若后续对话再次过长，用户可在顶部 SwiftBar 菜单点一键接力、在对话发送「一键relay」，或让你执行：\n"
+        f"  `{trigger_cmd}`\n"
+    )
+
+
+def _mgmt_relay_list(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    no_ui = bool(getattr(args, "no_ui", False))
+    raw_sessions = _load_mgmt_sessions_raw(no_ui=no_ui)
+    db_stats = _read_mgmt_chatstore_stats()
+    relay_root = _mgmt_relay_root()
+    out_items: list[dict[str, Any]] = []
+    for item in raw_sessions:
+        cid = item["conversation_id"]
+        title = item["title"]
+        slug = _mgmt_relay_slug(title)
+        st = read_json(relay_root / slug / "state.json") or {}
+        st_info = db_stats.get(cid) or {}
+        msg_count = int(st_info.get("msg_count") or item.get("max_idx") or 0)
+        max_idx = int(st_info.get("max_idx") or item.get("max_idx") or 0)
+        total_bytes = int(st_info.get("total_bytes") or 0)
+        sev = _mgmt_severity(msg_count, total_bytes)
+        out_items.append(
+            {
+                "conversation_id": cid,
+                "title": title,
+                "bare_name": _mgmt_bare_name(title),
+                "slug": slug,
+                "generation": int(st.get("generation") or 1),
+                "msg_count": msg_count,
+                "max_idx": max_idx,
+                "total_bytes": total_bytes,
+                "severity": sev,
+                "state_file": str(relay_root / slug / "state.json"),
+            }
+        )
+    out_items.sort(key=lambda x: (-x["msg_count"], -x["total_bytes"], x["title"]))
+    return 0, {
+        "ok": True,
+        "action": "mgmt-relay",
+        "subaction": "list",
+        "count": len(out_items),
+        "sessions": out_items,
+    }
+
+
+def _mgmt_relay_trigger(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    conv_id = str(getattr(args, "conv_id", "") or "").strip().replace("sidebar.conversation.", "", 1)
+    title = str(getattr(args, "title", "") or "").strip()
+    slug_arg = str(getattr(args, "slug", "") or "").strip()
+    directory = str(getattr(args, "dir", "") or "").strip() or str(_real_user_home())
+    model_raw = str(getattr(args, "model", "") or "").strip()
+    source = str(getattr(args, "source", "") or "cli").strip()
+    keep_history = max(0, int(getattr(args, "keep_history", 1) if getattr(args, "keep_history", None) is not None else 1))
+    delay_sec = max(5.0, float(getattr(args, "delay_sec", 15.0) if getattr(args, "delay_sec", None) is not None else 15.0))
+
+    if slug_arg and (not conv_id or not title):
+        st_existing = read_json(_mgmt_relay_root() / slug_arg / "state.json") or {}
+        if not title:
+            title = str(st_existing.get("title") or "").strip()
+        if not conv_id:
+            conv_id = str(st_existing.get("current_conv_id") or "").strip()
+
+    if not conv_id or not title:
+        raw_sessions = _load_mgmt_sessions_raw(no_ui=False)
+        for item in raw_sessions:
+            if conv_id and item["conversation_id"] == conv_id and not title:
+                title = item["title"]
+                break
+            if title and not conv_id and (item["title"] == title or _mgmt_bare_name(item["title"]) == _mgmt_bare_name(title)):
+                conv_id = item["conversation_id"]
+                title = item["title"]
+                break
+            if slug_arg and _mgmt_relay_slug(item["title"]) == slug_arg:
+                conv_id = conv_id or item["conversation_id"]
+                title = title or item["title"]
+                break
+
+    if not conv_id:
+        return 2, {"ok": False, "action": "mgmt-relay", "subaction": "trigger", "error": "--conv-id is required (or resolvable from --title/--slug)"}
+    if not title or not MGMT_TITLE_RE.match(title):
+        return 2, {"ok": False, "action": "mgmt-relay", "subaction": "trigger", "error": f"target title must start with [管理]: {title!r}"}
+
+    eff_model = ""
+    if model_raw:
+        try:
+            eff_model = normalize_gemini_model(model_raw)
+        except ValueError as exc:
+            return 2, {"ok": False, "action": "mgmt-relay", "subaction": "trigger", "error": str(exc)}
+
+    slug = slug_arg or _mgmt_relay_slug(title)
+    relay_dir = _mgmt_relay_root() / slug
+    relay_dir.mkdir(parents=True, exist_ok=True)
+    state_file = relay_dir / "state.json"
+    base_contract_path = relay_dir / "base_contract.md"
+    handoff_path = relay_dir / "handoff.md"
+    now = time.time()
+    prev_state = read_json(state_file) or {}
+    gen = max(1, int(prev_state.get("generation") or 1))
+    state_payload = {
+        **prev_state,
+        "slug": slug,
+        "title": title,
+        "bare_name": _mgmt_bare_name(title),
+        "generation": gen,
+        "current_conv_id": conv_id,
+        "dir": directory,
+        "stage": "triggered",
+        "last_source": source,
+        "updated_at": now,
+    }
+    write_json_atomic(state_file, state_payload)
+
+    prompt = _build_mgmt_relay_stage1_prompt(
+        title=title,
+        cid=conv_id,
+        slug=slug,
+        relay_dir=relay_dir,
+        base_contract_path=base_contract_path,
+        handoff_path=handoff_path,
+        directory=directory,
+        keep_history=keep_history,
+        delay_sec=delay_sec,
+        explicit_model=eff_model,
+    )
+
+    root = queue_root()
+    ensure_dirs(root)
+    window_bucket = int(now // 120)
+    dedupe_key = hashlib.sha1(f"mgmt-relay-trigger\0{conv_id}\0{window_bucket}".encode("utf-8")).hexdigest()[:16]
+    with queue_lock(root):
+        dup = next(
+            (
+                (st, j)
+                for st in ("pending", "running", "review", "done")
+                for j in list_jobs(root, st)
+                if j.get("dedupe_key") == dedupe_key
+            ),
+            None,
+        )
+        if dup is not None:
+            dup_state, dup_job = dup
+            return 0, {
+                "ok": True,
+                "action": "mgmt-relay",
+                "subaction": "trigger",
+                "duplicate": True,
+                "id": dup_job["id"],
+                "state": dup_state,
+                "slug": slug,
+                "conversation_id": conv_id,
+                "title": title,
+                "generation": gen,
+            }
+        reserved_ids = {j["id"] for st in STATES for j in list_jobs(root, st)}
+        jid = _new_unique_job_id(reserved_ids)
+        job: dict[str, Any] = {
+            "version": 1,
+            "kind": "send",
+            "id": jid,
+            "created_at": now,
+            "priority": 92,
+            "urgent": True,
+            "title": f"mgmt-relay:{title}",
+            "conversation_id": conv_id,
+            "match_title": title,
+            "prompt": prompt,
+            "dir": "",
+            "owner": f"mgmt-relay:{source}",
+            "mgmt_relay_slug": slug,
+            "mgmt_relay_stage": "trigger",
+            "depends_on": [],
+            "dedupe_key": dedupe_key,
+            "attempts": 0,
+            "max_attempts": DEFAULT_MAX_ATTEMPTS,
+            "not_before": 0,
+            "history": [],
+        }
+        add_history(job, "added", f"mgmt-relay trigger {slug} source={source} Gen{gen}")
+        write_json_atomic(job_file(root, "pending", jid), job)
+    log(f"QUEUE mgmt-relay-trigger {slug} jid={jid} conv={conv_id} Gen={gen} source={source}")
+    return 0, {
+        "ok": True,
+        "action": "mgmt-relay",
+        "subaction": "trigger",
+        "duplicate": False,
+        "id": jid,
+        "slug": slug,
+        "conversation_id": conv_id,
+        "title": title,
+        "generation": gen,
+        "relay_dir": str(relay_dir),
+    }
+
+
+def _mgmt_relay_commit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    slug = str(getattr(args, "slug", "") or "").strip()
+    conv_id = str(getattr(args, "conv_id", "") or getattr(args, "current_conv_id", "") or "").strip().replace("sidebar.conversation.", "", 1)
+    title = str(getattr(args, "title", "") or "").strip()
+    directory = str(getattr(args, "dir", "") or "").strip() or str(_real_user_home())
+    model_raw = str(getattr(args, "model", "") or "").strip()
+    keep_history = max(0, int(getattr(args, "keep_history", 1) if getattr(args, "keep_history", None) is not None else 1))
+    delay_sec = max(5.0, float(getattr(args, "delay_sec", 15.0) if getattr(args, "delay_sec", None) is not None else 15.0))
+
+    if not slug:
+        slug = _mgmt_relay_slug(title) if title else ""
+    if not slug:
+        return 2, {"ok": False, "action": "mgmt-relay", "subaction": "commit", "error": "--slug or --title is required"}
+
+    relay_dir = _mgmt_relay_root() / slug
+    state_file = relay_dir / "state.json"
+    prev_state = read_json(state_file) or {}
+    if not title:
+        title = str(prev_state.get("title") or "").strip()
+    if not conv_id:
+        conv_id = str(prev_state.get("current_conv_id") or "").strip()
+    if not conv_id:
+        return 2, {"ok": False, "action": "mgmt-relay", "subaction": "commit", "error": "--current-conv-id is required"}
+    if not title or not MGMT_TITLE_RE.match(title):
+        return 2, {"ok": False, "action": "mgmt-relay", "subaction": "commit", "error": f"--title must start with [管理]: {title!r}"}
+
+    eff_model = ""
+    if model_raw:
+        try:
+            eff_model = normalize_gemini_model(model_raw)
+        except ValueError as exc:
+            return 2, {"ok": False, "action": "mgmt-relay", "subaction": "commit", "error": str(exc)}
+
+    handoff_path = relay_dir / "handoff.md"
+    if not handoff_path.is_file():
+        return 2, {"ok": False, "action": "mgmt-relay", "subaction": "commit", "error": f"handoff.md not found: {handoff_path}"}
+    handoff_text = handoff_path.read_text(encoding="utf-8", errors="replace").strip()
+    if len(re.sub(r"\s+", "", handoff_text)) < 80:
+        return 2, {"ok": False, "action": "mgmt-relay", "subaction": "commit", "error": f"handoff.md too short (<80 non-space chars): {handoff_path}"}
+
+    base_contract_path = relay_dir / "base_contract.md"
+    base_contract_text = ""
+    if base_contract_path.is_file():
+        base_contract_text = base_contract_path.read_text(encoding="utf-8", errors="replace")
+
+    open_tasks_lines: list[str] = []
+    if tracker is not None:
+        with contextlib.suppress(Exception), _with_tracker_state_dir():
+            t_paths = tracker.get_paths()
+            ledger = tracker.load_ledger(t_paths["ledger_file"])
+            for entry in ledger.get("tasks", []):
+                if isinstance(entry, dict) and not entry.get("closed"):
+                    open_tasks_lines.append(
+                        f"- {entry.get('title') or entry.get('conversation_id')} (dir={entry.get('dir') or '-'}, conv={entry.get('conversation_id') or '-'})"
+                    )
+                    if len(open_tasks_lines) >= 20:
+                        break
+
+    gen = max(1, int(prev_state.get("generation") or 1))
+    next_gen = gen + 1
+    bare = _mgmt_bare_name(title)
+    archive_title = f"[已完成][管理归档] {bare} (Gen {gen})"
+    now = time.time()
+    next_prompt = _build_mgmt_relay_stage2_prompt(
+        title=title,
+        next_gen=next_gen,
+        prev_cid=conv_id,
+        slug=slug,
+        relay_dir=relay_dir,
+        base_contract_text=base_contract_text,
+        handoff_text=handoff_text,
+        open_tasks_lines=open_tasks_lines,
+        directory=directory,
+        explicit_model=eff_model,
+    )
+
+    root = queue_root()
+    ensure_dirs(root)
+    delete_job_ids: list[str] = []
+    with queue_lock(root):
+        reserved_ids = {j["id"] for st in STATES for j in list_jobs(root, st)}
+        rename_job_id = _new_unique_job_id(reserved_ids)
+        rename_dedupe = hashlib.sha1(f"mgmt-relay-rename\0{slug}\0{gen}\0{conv_id}".encode("utf-8")).hexdigest()[:16]
+        rename_job: dict[str, Any] = {
+            "version": 1,
+            "kind": "rename",
+            "id": rename_job_id,
+            "created_at": now,
+            "priority": 92,
+            "urgent": True,
+            "title": archive_title,
+            "conversation_id": conv_id,
+            "match_title": title,
+            "allow_mgmt_rename": True,
+            "allow_retire_mgmt": True,
+            "pin_action": "unpin",
+            "close_tracker": False,
+            "summary": f"mgmt-relay {slug} archive Gen {gen}",
+            "dir": "",
+            "owner": f"mgmt-relay:{slug}",
+            "mgmt_relay_slug": slug,
+            "mgmt_relay_stage": "archive",
+            "depends_on": [],
+            "dedupe_key": rename_dedupe,
+            "attempts": 0,
+            "max_attempts": DEFAULT_MAX_ATTEMPTS,
+            "not_before": now + delay_sec,
+            "history": [],
+        }
+        add_history(rename_job, "added", f"mgmt-relay {slug} Gen{gen} archive+unpin")
+        write_json_atomic(job_file(root, "pending", rename_job_id), rename_job)
+
+        raw_hist = prev_state.get("archived_history")
+        archived_history: list[dict[str, Any]] = [
+            dict(it) for it in (raw_hist if isinstance(raw_hist, list) else []) if isinstance(it, dict)
+        ]
+        archived_history.append(
+            {
+                "generation": gen,
+                "title": archive_title,
+                "conv_id": conv_id,
+                "rename_job_id": rename_job_id,
+                "archived_at": now,
+            }
+        )
+        retained = [it for it in archived_history if not it.get("delete_job_id")]
+        prune_count = max(0, len(retained) - keep_history)
+        for old_item in retained[:prune_count]:
+            old_title = str(old_item.get("title") or "").strip()
+            old_cid = str(old_item.get("conv_id") or "").strip()
+            if not old_title or not DELETABLE_TERMINAL_RE.match(old_title) or _is_protected_mgmt_label(old_title):
+                continue
+            del_job_id = _new_unique_job_id(reserved_ids)
+            del_deps = [rename_job_id] if old_item.get("rename_job_id") == rename_job_id else []
+            del_dedupe = hashlib.sha1(f"mgmt-relay-delete\0{slug}\0{old_item.get('generation')}\0{old_cid}".encode("utf-8")).hexdigest()[:16]
+            del_job: dict[str, Any] = {
+                "version": 1,
+                "kind": "delete",
+                "id": del_job_id,
+                "created_at": now,
+                "priority": DEFAULT_DELETE_PRIORITY,
+                "urgent": False,
+                "title": f"delete:{old_title}",
+                "conversation_id": old_cid,
+                "match_title": old_title,
+                "prefix": "",
+                "prefixes": [],
+                "max_delete": 1,
+                "allow_global_prefix": False,
+                "allow_untagged": False,
+                "allow_retire_mgmt": True,
+                "close_tracker": False,
+                "summary": f"mgmt-relay {slug} prune Gen{old_item.get('generation')}",
+                "dir": "",
+                "owner": f"mgmt-relay:{slug}",
+                "depends_on": del_deps,
+                "dedupe_key": del_dedupe,
+                "attempts": 0,
+                "max_attempts": DEFAULT_MAX_ATTEMPTS,
+                "not_before": now + delay_sec + 10.0,
+                "history": [],
+            }
+            add_history(del_job, "added", f"mgmt-relay {slug} prune Gen{old_item.get('generation')}")
+            write_json_atomic(job_file(root, "pending", del_job_id), del_job)
+            old_item["delete_job_id"] = del_job_id
+            old_item["pruned_at"] = now
+            delete_job_ids.append(del_job_id)
+
+        next_job_id = _new_unique_job_id(reserved_ids)
+        next_dedupe = hashlib.sha1(f"mgmt-relay-next\0{slug}\0{next_gen}\0{title}".encode("utf-8")).hexdigest()[:16]
+        next_job: dict[str, Any] = {
+            "version": 1,
+            "kind": "dispatch",
+            "id": next_job_id,
+            "created_at": now,
+            "priority": 95,
+            "urgent": False,
+            "title": title,
+            "dir": directory,
+            "branch": "",
+            "extra_dirs": [str(relay_dir)],
+            "needs_home": True,
+            "allow_mgmt_title": True,
+            "pin_after_dispatch": True,
+            "mgmt_relay_slug": slug,
+            "mgmt_relay_stage": "spawn_next",
+            "owner": f"mgmt-relay:{slug}",
+            "depends_on": [rename_job_id],
+            "dedupe_key": next_dedupe,
+            "prompt": next_prompt,
+            "attempts": 0,
+            "max_attempts": DEFAULT_MAX_ATTEMPTS,
+            "not_before": now + delay_sec + 4.0,
+            "history": [],
+        }
+        if eff_model:
+            next_job["model"] = eff_model
+        add_history(next_job, "added", f"mgmt-relay {slug} spawn Gen{next_gen}")
+        write_json_atomic(job_file(root, "pending", next_job_id), next_job)
+
+        new_state = {
+            "slug": slug,
+            "title": title,
+            "bare_name": bare,
+            "generation": next_gen,
+            "prev_conv_id": conv_id,
+            "current_conv_id": "",
+            "dir": directory,
+            "model": eff_model,
+            "stage": "committed",
+            "rename_job_id": rename_job_id,
+            "delete_job_ids": delete_job_ids,
+            "next_job_id": next_job_id,
+            "archived_history": archived_history,
+            "updated_at": now,
+        }
+        write_json_atomic(state_file, new_state)
+
+    log(f"QUEUE mgmt-relay-commit {slug} Gen{gen}->Gen{next_gen} rename={rename_job_id} delete={delete_job_ids} next={next_job_id}")
+    return 0, {
+        "ok": True,
+        "action": "mgmt-relay",
+        "subaction": "commit",
+        "slug": slug,
+        "title": title,
+        "archived_title": archive_title,
+        "generation_from": gen,
+        "generation_to": next_gen,
+        "rename_job_id": rename_job_id,
+        "delete_job_ids": delete_job_ids,
+        "next_job_id": next_job_id,
+        "state_file": str(state_file),
+    }
+
+
+def cmd_mgmt_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    sub = str(getattr(args, "mgmt_action", "list") or "list").strip().lower()
+    if sub == "list":
+        return _mgmt_relay_list(args)
+    if sub == "trigger":
+        return _mgmt_relay_trigger(args)
+    if sub == "commit":
+        return _mgmt_relay_commit(args)
+    return 2, {"ok": False, "action": "mgmt-relay", "error": f"unknown mgmt-relay subaction: {sub}"}
+
+
 def _close_open_tracker_for_worktree_or_conv(
     directory: str,
     current_conv_id: str,
@@ -5687,12 +6301,22 @@ def _summarize_job(j: dict[str, Any], *, state: Optional[str] = None) -> dict[st
         item["conversation_id"] = j.get("conversation_id") or ""
         item["match_title"] = j.get("match_title") or ""
         item["close_tracker"] = bool(j.get("close_tracker"))
+    elif kind == "send":
+        item["conversation_id"] = j.get("conversation_id") or ""
+        item["match_title"] = j.get("match_title") or ""
+        if j.get("mgmt_relay_slug"):
+            item["mgmt_relay_slug"] = j.get("mgmt_relay_slug")
+            item["mgmt_relay_stage"] = j.get("mgmt_relay_stage") or ""
     elif kind == "delete":
         item["conversation_id"] = j.get("conversation_id") or ""
         item["match_title"] = j.get("match_title") or ""
         item["prefixes"] = list(j.get("prefixes") or [])
         item["max_delete"] = int(j.get("max_delete") or 80)
         item["close_tracker"] = bool(j.get("close_tracker", True))
+    if j.get("allow_mgmt_title"):
+        item["allow_mgmt_title"] = True
+        if j.get("mgmt_relay_slug"):
+            item["mgmt_relay_slug"] = j.get("mgmt_relay_slug")
     return item
 
 
@@ -5901,6 +6525,7 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     except OSError:
         launchd_installed = None
     rename_queue: list[dict[str, Any]] = []
+    send_queue: list[dict[str, Any]] = []
     delete_queue: list[dict[str, Any]] = []
     dispatch_queue: list[dict[str, Any]] = []
     for state in ("running", "pending", "review"):
@@ -5908,6 +6533,8 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             entry = dict(item, state=state)
             if entry.get("kind") == "rename":
                 rename_queue.append(entry)
+            elif entry.get("kind") == "send":
+                send_queue.append(entry)
             elif entry.get("kind") == "delete":
                 delete_queue.append(entry)
             else:
@@ -5922,6 +6549,7 @@ def cmd_status(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "counts": listing["counts"],
         "counts_by_kind": listing["counts_by_kind"],
         "rename_queue": rename_queue,
+        "send_queue": send_queue,
         "delete_queue": delete_queue,
         "dispatch_queue": dispatch_queue,
         "pending": listing["jobs"].get("pending", []),
@@ -9596,7 +10224,7 @@ def native_ax_dispatch_executor(
     home_norm = norm_dir(str(_real_user_home()))
     req_model, _ = resolve_effective_task_model(
         str(job.get("model") or ""),
-        ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False)),
+        ignore_runtime_config=bool(getattr(opts, "ignore_runtime_config", False)) or bool(job.get("allow_mgmt_title")),
     )
     args = [
         "--ax-dispatch",
@@ -9609,6 +10237,8 @@ def native_ax_dispatch_executor(
     ]
     if req_model:
         args.extend(["--model", req_model])
+    if job.get("pin_after_dispatch"):
+        args.append("--pin")
     if not bool(job.get("needs_home", True)):
         args.append("--no-home")
     for rf in req_folders:
@@ -9687,6 +10317,10 @@ def native_ax_rename_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
         args.extend(["--match-title", match_title])
     if job.get("allow_mgmt_rename"):
         args.append("--allow-mgmt-rename")
+    if job.get("allow_retire_mgmt"):
+        args.append("--allow-retire-mgmt")
+    if job.get("pin_action") in ("pin", "unpin"):
+        args.append(f"--{job['pin_action']}")
     rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=75.0)
     if deferred_focus:
         return 1, json.dumps(data, ensure_ascii=False)
@@ -10031,7 +10665,7 @@ def parse_executor_output(stdout: str) -> Optional[dict[str, Any]]:
     top = _first_json_object(text)
     if top is None:
         return None
-    valid = ("dispatched", "renamed", "deleted", "yielded", "quota_exhausted", "model_unavailable", "deferred_user_draft", "deferred_needs_focus", "failed")
+    valid = ("dispatched", "renamed", "deleted", "sent", "busy_streaming", "yielded", "quota_exhausted", "model_unavailable", "deferred_user_draft", "deferred_needs_focus", "failed")
     if "status" in top and top.get("status") in valid:
         return top
     structured = top.get("structured_output")
@@ -10138,7 +10772,7 @@ def guard_yield_until_path() -> Path:
 def _effective_job_model(job: dict[str, Any], *, ignore_runtime_config: bool = False) -> str:
     eff_m, _ = resolve_effective_task_model(
         str(job.get("model") or ""),
-        ignore_runtime_config=ignore_runtime_config,
+        ignore_runtime_config=ignore_runtime_config or bool(job.get("allow_mgmt_title")),
     )
     return eff_m
 
@@ -11965,15 +12599,17 @@ def _should_yield_delete_batch(root: Path, opts: Options, started_at: float) -> 
         if held_s >= max_hold_s:
             return f"delete_batch_time_slice({held_s:.1f}s)"
 
-    # 1) Check if any eligible P1 dispatch or P2 rename job is waiting in pending/
+    # 1) Check if any eligible P1 dispatch, send, or rename job is waiting in pending/
     with contextlib.suppress(Exception):
         gates = evaluate_global_gates(opts)
         if not (gates.get("hard_blocked_by") or []):
-            allow_disp = not bool(gates.get("dispatch_blocked_by"))
-            ready, _ = eligible_jobs(root, opts, gates["open_dirs"], allow_dispatch=allow_disp)
+            disp_blocked = gates.get("dispatch_blocked_by") or []
+            allow_disp = not bool(disp_blocked)
+            allow_mgmt_disp = not any(not str(b).startswith("open_cap(") for b in disp_blocked)
+            ready, _ = eligible_jobs(root, opts, gates["open_dirs"], allow_dispatch=allow_disp, allow_mgmt_dispatch=allow_mgmt_disp)
             for cand in ready:
                 ck = job_kind(cand)
-                if ck in ("dispatch", "rename"):
+                if ck in ("dispatch", "rename", "send"):
                     return f"higher_priority_{ck}_ready:{cand['id']}"
 
     # 2) Check if gemini-allow has a fresh reconnect signal in ChatInfo2.store (P0 重新上线/重新连接 signal)
@@ -12514,6 +13150,114 @@ def run_delete_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, 
     return {"id": jid, "kind": "delete", "outcome": to}
 
 
+def native_ax_send_executor(job: dict[str, Any], prompt_path: Path, opts: Options) -> tuple[int, str]:
+    _ = opts
+    conv_id = str(job.get("conversation_id") or "").strip()
+    match_title = str(job.get("match_title") or "").strip()
+    args = ["--ax-send", "--prompt-file", str(prompt_path)]
+    if conv_id:
+        args.extend(["--conv-id", conv_id])
+    if match_title:
+        args.extend(["--match-title", match_title])
+    rc, data, err, deferred_focus = _run_gemini_allow_with_focus_policy(args, job, timeout_s=90.0)
+    if deferred_focus:
+        return 1, json.dumps(data, ensure_ascii=False)
+    status = str(data.get("status") or "")
+    code = str(data.get("code") or "")
+    if rc == 0 and data.get("ok") and status == "sent":
+        return 0, json.dumps(
+            {
+                "status": "sent",
+                "conversation_id": str(data.get("conversation_id") or conv_id),
+                "title": str(data.get("title") or match_title),
+                "backend": "native-ax",
+            },
+            ensure_ascii=False,
+        )
+    if status in ("deferred_user_draft", "busy_streaming") or code in ("deferred_user_draft", "conversation_streaming"):
+        norm_status = "busy_streaming" if ("streaming" in status or "streaming" in code) else "deferred_user_draft"
+        return 1, json.dumps(
+            {
+                "status": norm_status,
+                "code": code or norm_status,
+                "detail": str(data.get("detail") or data.get("error") or err or norm_status),
+            },
+            ensure_ascii=False,
+        )
+    nat_err = str(data.get("detail") or data.get("error") or err or "").strip()
+    return 1, json.dumps(
+        {
+            "status": "failed",
+            "code": code or "ax_failed",
+            "detail": nat_err or f"native-ax send failed (rc={rc})",
+        },
+        ensure_ascii=False,
+    )
+
+
+def run_send_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
+    _reset_active_trace()
+    jid = job["id"]
+    ppath = prompt_file(root, jid)
+    ppath.write_text(str(job.get("prompt") or ""), encoding="utf-8")
+    with queue_lock(root):
+        if not job_file(root, "pending", jid).exists():
+            return {"id": jid, "kind": "send", "outcome": "gone"}
+        add_history(job, "claimed")
+        move_job(root, job, "pending", "running")
+    target_desc = job.get("conversation_id") or job.get("match_title") or ""
+    log(f"QUEUE send-claim {jid} target={target_desc!r}")
+
+    started = time.time()
+    try:
+        if opts.executor is not None:
+            rc, out = opts.executor(job, ppath, opts)
+        else:
+            rc, out = native_ax_send_executor(job, ppath, opts)
+    except Exception as exc:
+        rc, out = 1, f"send executor exception: {exc}"
+    elapsed = round(time.time() - started, 1)
+
+    result = parse_executor_output(out)
+    status = (result or {}).get("status")
+    res_code = str((result or {}).get("code") or "")
+    log(f"QUEUE send-executor {jid} rc={rc} status={status} elapsed={elapsed}s")
+
+    if status == "deferred_needs_focus":
+        return _defer_job_for_needs_focus(
+            root,
+            job,
+            str((result or {}).get("detail") or "deferred to avoid stealing focus"),
+            kind="send",
+        )
+    if status in ("deferred_user_draft", "busy_streaming") or res_code in ("deferred_user_draft", "conversation_streaming"):
+        detail = str((result or {}).get("detail") or status or res_code)
+        with queue_lock(root):
+            job["not_before"] = time.time() + 15.0
+            add_history(job, status or res_code, detail)
+            move_job(root, job, "running", "pending")
+            cleanup_sidecars(root, jid)
+        log(f"QUEUE send-defer {jid} reason={res_code or status} (15s)")
+        return {"id": jid, "kind": "send", "outcome": status or res_code, "detail": detail}
+    if status == "sent":
+        conv = str((result or {}).get("conversation_id") or job.get("conversation_id") or "").strip()
+        job["finished_at"] = time.time()
+        job["result"] = {
+            "conversation_id": conv,
+            "title": str((result or {}).get("title") or job.get("match_title") or ""),
+        }
+        add_history(job, "sent", conv)
+        move_job(root, job, "running", "done")
+        cleanup_sidecars(root, jid)
+        log(f"QUEUE send-done {jid} conversation={conv}")
+        return {"id": jid, "kind": "send", "outcome": "sent", "conversation_id": conv}
+
+    err_msg = extract_executor_error(out)
+    detail = str((result or {}).get("detail") or (f"rc={rc}: {err_msg}" if err_msg else f"rc={rc}, unparseable output"))[:300]
+    to = fail_or_retry(root, job, "running", detail)
+    return {"id": jid, "kind": "send", "outcome": to}
+
+
 def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
     _reset_active_trace()
     kind = job_kind(job)
@@ -12521,6 +13265,8 @@ def run_job(root: Path, job: dict[str, Any], opts: Options) -> dict[str, Any]:
         return run_rename_job(root, job, opts)
     if kind == "delete":
         return run_delete_job(root, job, opts)
+    if kind == "send":
+        return run_send_job(root, job, opts)
     jid = job["id"]
     with queue_lock(root):
         if not job_file(root, "pending", jid).exists():
@@ -12884,7 +13630,14 @@ def drain(opts: Options) -> dict[str, Any]:
                     summary["blocked_by"] = gates["blocked_by"]
                     break
                 dispatch_blocked = gates.get("dispatch_blocked_by") or []
-                ready, skipped = eligible_jobs(root, opts, gates["open_dirs"], allow_dispatch=not dispatch_blocked)
+                allow_mgmt_disp = not any(not str(b).startswith("open_cap(") for b in dispatch_blocked)
+                ready, skipped = eligible_jobs(
+                    root,
+                    opts,
+                    gates["open_dirs"],
+                    allow_dispatch=not dispatch_blocked,
+                    allow_mgmt_dispatch=allow_mgmt_disp,
+                )
                 summary["skipped"] = skipped
                 if not ready:
                     if dispatch_blocked:
@@ -12897,7 +13650,7 @@ def drain(opts: Options) -> dict[str, Any]:
                     and not _should_bypass_idle_gate_for_native_ax(opts)
                     and probe_idle_seconds() < opts.min_idle
                 ):
-                    ready = [j for j in ready if j.get("urgent") or job_kind(j) in ("rename", "delete")]
+                    ready = [j for j in ready if j.get("urgent") or job_kind(j) in ("rename", "delete", "send")]
                     if not ready:
                         summary["blocked_by"] = [f"user_active(idle<{opts.min_idle:.0f}s)"]
                         break
@@ -12964,7 +13717,7 @@ def drain(opts: Options) -> dict[str, Any]:
                 if outcome.get("outcome") in ("quota", "deferred_user_draft", "deferred_needs_focus"):
                     if outcome.get("outcome") == "quota":
                         summary["blocked_by"] = ["quota_exhausted"]
-                    has_ready_aux = any(job_kind(j) in ("rename", "delete") for j in list_jobs(root, "pending"))
+                    has_ready_aux = any(job_kind(j) in ("rename", "delete", "send") for j in list_jobs(root, "pending"))
                     if not has_ready_aux:
                         break
         finally:
@@ -13311,6 +14064,21 @@ def build_parser() -> argparse.ArgumentParser:
     rv.add_argument("--priority", type=int, default=None, help="Priority for enqueued review/fix job (default max(20, initial_priority + 10)).")
     rv.add_argument("--allow-dirty", action="store_true", default=False, help="Bypass git status --porcelain clean check (emergency/tests only).")
 
+    mr = sub.add_parser(
+        "mgmt-relay",
+        help="One-click lossless relay for long [管理] conversations: list, trigger Stage-1 handoff, or commit Gen N -> Gen N+1.",
+    )
+    mr.add_argument("mgmt_action", nargs="?", default="list", choices=["list", "trigger", "commit"])
+    mr.add_argument("--conv-id", "--conversation-id", "--current-conv-id", dest="conv_id", default="", help="Target [管理] conversation ID (c_...).")
+    mr.add_argument("--title", default="", help="[管理] conversation title.")
+    mr.add_argument("--slug", default="", help="Relay track slug (derived automatically from title when omitted).")
+    mr.add_argument("--dir", default="", help="Workspace directory for next [管理] window (default ~).")
+    mr.add_argument("--model", default="", help="Optional model override for next [管理] window (omit to use default).")
+    mr.add_argument("--keep-history", type=int, default=1, help="Keep N archived [管理归档] generations in sidebar (default 1).")
+    mr.add_argument("--delay-sec", type=float, default=15.0, help="Delay seconds before archiving old [管理] session (default 15.0).")
+    mr.add_argument("--source", default="cli", help="Trigger source label (swiftbar | chat | cli | mcp).")
+    mr.add_argument("--no-ui", action="store_true", help="Only read local snapshot/SQLite without waking Gemini.app UI (for list).")
+
     l = sub.add_parser("list", help="List queued jobs.")
     l.add_argument("--all", action="store_true", help="Include done/failed.")
 
@@ -13532,6 +14300,7 @@ HANDLERS: dict[str, Callable[[argparse.Namespace], tuple[int, dict[str, Any]]]] 
     "delete": cmd_delete,
     "relay": cmd_relay,
     "review": cmd_review,
+    "mgmt-relay": cmd_mgmt_relay,
     "list": cmd_list,
     "show": cmd_show,
     "cancel": cmd_cancel,

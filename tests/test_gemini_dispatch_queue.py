@@ -7546,6 +7546,269 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                 self.assertIn("0.36", scroll_calls)
                 self.assertIn("0.72", scroll_calls)
 
+    def test_mgmt_relay_trigger_and_commit_end_to_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            relay_root = tmp_path / "mgmt_relay"
+            work_dir = tmp_path / "home_ws"
+            work_dir.mkdir(parents=True)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_MGMT_RELAY_ROOT": str(relay_root),
+                },
+            ):
+                q.ensure_dirs(q.queue_root())
+                slug = q._mgmt_relay_slug("[管理] BitDance")
+                self.assertEqual(slug, "bitdance")
+                slug_zh = q._mgmt_relay_slug("[管理] Dota 2 饰品上架指南")
+                self.assertTrue(slug_zh.startswith("dota-2-"))
+
+                # Non-[管理] title must be refused
+                rc_bad, res_bad = q.cmd_mgmt_relay(
+                    argparse.Namespace(
+                        mgmt_action="trigger",
+                        conv_id="c_nonmgmt",
+                        title="[进行中][BitDance] 测试",
+                        slug="",
+                        dir=str(work_dir),
+                        model="",
+                        keep_history=1,
+                        delay_sec=15.0,
+                        source="cli",
+                    )
+                )
+                self.assertEqual(rc_bad, 2, res_bad)
+
+                # Stage-1 trigger enqueues a send job
+                rc_t1, res_t1 = q.cmd_mgmt_relay(
+                    argparse.Namespace(
+                        mgmt_action="trigger",
+                        conv_id="c_mgmt_gen1",
+                        title="[管理] BitDance",
+                        slug="",
+                        dir=str(work_dir),
+                        model="",
+                        keep_history=1,
+                        delay_sec=15.0,
+                        source="swiftbar",
+                    )
+                )
+                self.assertEqual(rc_t1, 0, res_t1)
+                self.assertFalse(res_t1["duplicate"])
+                root = q.queue_root()
+                send_job = json.loads(q.job_file(root, "pending", res_t1["id"]).read_text(encoding="utf-8"))
+                self.assertEqual(send_job["kind"], "send")
+                self.assertEqual(send_job["conversation_id"], "c_mgmt_gen1")
+                self.assertIn("mgmt-relay commit", send_job["prompt"])
+
+                # Same-window dedupe prevents duplicate sends
+                rc_dup, res_dup = q.cmd_mgmt_relay(
+                    argparse.Namespace(
+                        mgmt_action="trigger",
+                        conv_id="c_mgmt_gen1",
+                        title="[管理] BitDance",
+                        slug="",
+                        dir=str(work_dir),
+                        model="",
+                        keep_history=1,
+                        delay_sec=15.0,
+                        source="chat",
+                    )
+                )
+                self.assertEqual(rc_dup, 0)
+                self.assertTrue(res_dup["duplicate"])
+
+                # Stage-2 commit fails if handoff.md missing/too short
+                rc_miss, res_miss = q.cmd_mgmt_relay(
+                    argparse.Namespace(
+                        mgmt_action="commit",
+                        conv_id="c_mgmt_gen1",
+                        title="[管理] BitDance",
+                        slug=slug,
+                        dir=str(work_dir),
+                        model="",
+                        keep_history=1,
+                        delay_sec=15.0,
+                    )
+                )
+                self.assertEqual(rc_miss, 2, res_miss)
+
+                relay_dir = relay_root / slug
+                (relay_dir / "base_contract.md").write_text("# BitDance 铁律\n- 仅主控协调与验收\n", encoding="utf-8")
+                (relay_dir / "handoff.md").write_text(
+                    "# 现场快照\n" + ("当前有 W100E 在途与 OTA 打包状态，" * 6),
+                    encoding="utf-8",
+                )
+
+                # Gen 1 commit: retire Gen 1 with keep_history=1 (no delete yet) + spawn Gen 2
+                rc_c1, res_c1 = q.cmd_mgmt_relay(
+                    argparse.Namespace(
+                        mgmt_action="commit",
+                        conv_id="c_mgmt_gen1",
+                        title="[管理] BitDance",
+                        slug=slug,
+                        dir=str(work_dir),
+                        model="",
+                        keep_history=1,
+                        delay_sec=15.0,
+                    )
+                )
+                self.assertEqual(rc_c1, 0, res_c1)
+                self.assertEqual(res_c1["generation_from"], 1)
+                self.assertEqual(res_c1["generation_to"], 2)
+                self.assertEqual(res_c1["archived_title"], "[已完成][管理归档] BitDance (Gen 1)")
+                self.assertEqual(res_c1["delete_job_ids"], [])
+
+                rn1 = json.loads(q.job_file(root, "pending", res_c1["rename_job_id"]).read_text(encoding="utf-8"))
+                self.assertEqual(rn1["kind"], "rename")
+                self.assertTrue(rn1["allow_retire_mgmt"])
+                self.assertEqual(rn1["pin_action"], "unpin")
+
+                nx1 = json.loads(q.job_file(root, "pending", res_c1["next_job_id"]).read_text(encoding="utf-8"))
+                self.assertEqual(nx1["kind"], "dispatch")
+                self.assertEqual(nx1["title"], "[管理] BitDance")
+                self.assertTrue(nx1["allow_mgmt_title"])
+                self.assertTrue(nx1["pin_after_dispatch"])
+                self.assertEqual(nx1.get("model", ""), "")
+                self.assertIn("Gen 2", nx1["prompt"])
+
+                # Gen 2 commit with keep_history=1 auto-prunes Gen 1 archived conversation
+                rc_c2, res_c2 = q.cmd_mgmt_relay(
+                    argparse.Namespace(
+                        mgmt_action="commit",
+                        conv_id="c_mgmt_gen2",
+                        title="[管理] BitDance",
+                        slug=slug,
+                        dir=str(work_dir),
+                        model="",
+                        keep_history=1,
+                        delay_sec=15.0,
+                    )
+                )
+                self.assertEqual(rc_c2, 0, res_c2)
+                self.assertEqual(res_c2["generation_from"], 2)
+                self.assertEqual(res_c2["generation_to"], 3)
+                self.assertEqual(len(res_c2["delete_job_ids"]), 1)
+                dl1 = json.loads(q.job_file(root, "pending", res_c2["delete_job_ids"][0]).read_text(encoding="utf-8"))
+                self.assertEqual(dl1["kind"], "delete")
+                self.assertEqual(dl1["conversation_id"], "c_mgmt_gen1")
+
+    def test_mgmt_relay_dispatch_bypasses_open_cap_and_worktree_busy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            relay_root = tmp_path / "mgmt_relay"
+            home_ws = tmp_path / "home_ws"
+            home_ws.mkdir()
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_DISPATCH_STATE_DIR": str(state_dir),
+                    "GEMINI_MGMT_RELAY_ROOT": str(relay_root),
+                },
+            ):
+                q.ensure_dirs(q.queue_root())
+                relay_dir = relay_root / "bitdance"
+                relay_dir.mkdir(parents=True)
+                (relay_dir / "handoff.md").write_text("x" * 120, encoding="utf-8")
+                rc_c, res_c = q.cmd_mgmt_relay(
+                    argparse.Namespace(
+                        mgmt_action="commit",
+                        conv_id="c_mgmt_old",
+                        title="[管理] BitDance",
+                        slug="bitdance",
+                        dir=str(home_ws),
+                        model="",
+                        keep_history=1,
+                        delay_sec=10.0,
+                    )
+                )
+                self.assertEqual(rc_c, 0, res_c)
+                root = q.queue_root()
+                # Mark rename as done & remove not_before so dispatch job is immediately inspectable
+                rn_path = q.job_file(root, "pending", res_c["rename_job_id"])
+                rn_job = json.loads(rn_path.read_text(encoding="utf-8"))
+                with q.queue_lock(root):
+                    q.move_job(root, rn_job, "pending", "done")
+                nx_path = q.job_file(root, "pending", res_c["next_job_id"])
+                nx_job = json.loads(nx_path.read_text(encoding="utf-8"))
+                nx_job["not_before"] = 0
+                nx_path.write_text(json.dumps(nx_job), encoding="utf-8")
+
+                opts = q.Options(max_open=1, min_idle=0, use_guard=False, backend="native-ax")
+                open_dirs = {q.norm_dir(str(home_ws))}
+                # When open_cap blocks normal workers (allow_dispatch=False) and home_ws is busy, allow_mgmt_dispatch=True still admits mgmt relay
+                ready, skipped = q.eligible_jobs(root, opts, open_dirs, allow_dispatch=False, allow_mgmt_dispatch=True)
+                self.assertEqual([j["id"] for j in ready], [res_c["next_job_id"]], skipped)
+                # When quota gate also blocks (allow_mgmt_dispatch=False), it MUST remain gated
+                ready_q, skipped_q = q.eligible_jobs(root, opts, open_dirs, allow_dispatch=False, allow_mgmt_dispatch=False)
+                self.assertEqual(ready_q, [])
+                self.assertEqual(skipped_q.get(res_c["next_job_id"]), "dispatch_gated")
+
+    def test_send_job_handles_streaming_and_user_draft_deferral(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}):
+                q.ensure_dirs(q.queue_root())
+                root = q.queue_root()
+                jid = "q_send_test_1"
+                job = {
+                    "version": 1,
+                    "kind": "send",
+                    "id": jid,
+                    "created_at": time.time(),
+                    "priority": 92,
+                    "urgent": True,
+                    "title": "mgmt-relay:[管理] Demo",
+                    "conversation_id": "c_demo",
+                    "match_title": "[管理] Demo",
+                    "prompt": "handoff test",
+                    "dir": "",
+                    "owner": "test",
+                    "depends_on": [],
+                    "attempts": 0,
+                    "max_attempts": 3,
+                    "not_before": 0,
+                    "history": [],
+                }
+                q.write_json_atomic(q.job_file(root, "pending", jid), job)
+                opts = q.Options(max_jobs=5, min_idle=0, use_guard=False, backend="native-ax")
+
+                # 1) conversation_streaming -> deferred without burning attempts
+                r_stream = q.run_send_job(
+                    root,
+                    job,
+                    q.Options(
+                        max_jobs=5,
+                        min_idle=0,
+                        use_guard=False,
+                        executor=lambda j, p, o: (1, json.dumps({"status": "busy_streaming", "code": "conversation_streaming", "detail": "streaming"})),
+                    ),
+                )
+                self.assertEqual(r_stream["outcome"], "busy_streaming")
+                p1 = json.loads(q.job_file(root, "pending", jid).read_text(encoding="utf-8"))
+                self.assertEqual(p1["attempts"], 0)
+                self.assertGreater(p1["not_before"], time.time() + 10.0)
+
+                # 2) sent -> done/
+                p1["not_before"] = 0
+                q.write_json_atomic(q.job_file(root, "pending", jid), p1)
+                r_ok = q.run_send_job(
+                    root,
+                    p1,
+                    q.Options(
+                        max_jobs=5,
+                        min_idle=0,
+                        use_guard=False,
+                        executor=lambda j, p, o: (0, json.dumps({"status": "sent", "conversation_id": "c_demo", "title": "[管理] Demo"})),
+                    ),
+                )
+                self.assertEqual(r_ok["outcome"], "sent")
+                self.assertTrue(q.job_file(root, "done", jid).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
