@@ -11449,6 +11449,8 @@ var pendingAssistantReconnectConvIds: Set<String> = []
 var pendingAssistantReconnectSince: [String: Date] = [:]
 var pendingReconnectLastArmedAt: [String: Date] = [:]
 var lastSidebarScrollForReconnectAt: [String: Date] = [:]
+var lastDeepLinkReconnectAt: [String: Date] = [:]
+var deepLinkReconnectAttempts: [String: Int] = [:]
 var prevIgnoreQuotaLogged: Bool? = nil
 var lastQuotaStateResyncAt: Date = .distantPast
 var lastRemoteReconnectInspect: [String: Date] = [:]
@@ -11593,6 +11595,38 @@ func shouldDeferClearingCurrentWindowReconnect(
     return now.timeIntervalSince(armed) < minSettleSec
 }
 
+func canonicalReconnectSidebarId(
+    _ sid: String,
+    watermarks: [String: ConversationWatermark] = [:],
+    robinToSidebarId: [String: String] = [:]
+) -> String {
+    if let wm = watermarks[sid], !wm.chatUuid.isEmpty {
+        return preferredSidebarIdForChat(uuid: wm.chatUuid, robinId: wm.robinId)
+    }
+    let prefix = "sidebar.conversation."
+    if sid.hasPrefix(prefix) {
+        let raw = String(sid.dropFirst(prefix.count))
+        if let mapped = robinToSidebarId[raw], !mapped.isEmpty {
+            return mapped
+        }
+    }
+    return sid
+}
+
+func aliasReconnectSidebarIds(
+    for sid: String,
+    watermarks: [String: ConversationWatermark] = [:],
+    robinToSidebarId: [String: String] = [:]
+) -> Set<String> {
+    let canon = canonicalReconnectSidebarId(sid, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+    var out: Set<String> = [sid, canon]
+    for wm in [watermarks[sid], watermarks[canon]].compactMap({ $0 }) {
+        if !wm.chatUuid.isEmpty { out.insert("sidebar.conversation.\(wm.chatUuid)") }
+        if !wm.robinId.isEmpty { out.insert("sidebar.conversation.\(wm.robinId)") }
+    }
+    return out
+}
+
 func shouldScrollSidebarForPendingReconnect(
     selectedReconnectNil: Bool,
     pendingCids: Set<String>,
@@ -11600,16 +11634,149 @@ func shouldScrollSidebarForPendingReconnect(
     currentSid: String?,
     lastScrollByCid: [String: Date],
     now: Date,
-    cooldownSec: TimeInterval = 25.0
+    cooldownSec: TimeInterval = 25.0,
+    watermarks: [String: ConversationWatermark] = [:],
+    robinToSidebarId: [String: String] = [:]
 ) -> String? {
     guard selectedReconnectNil else { return nil }
-    for cid in pendingCids.sorted() {
-        if let cur = currentSid, cid == cur { continue }
-        if visibleCids.contains(cid) { continue }
-        if let last = lastScrollByCid[cid], now.timeIntervalSince(last) < cooldownSec { continue }
+    let canonVisible = Set(visibleCids.map {
+        canonicalReconnectSidebarId($0, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+    })
+    let canonCurrent = currentSid.map {
+        canonicalReconnectSidebarId($0, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+    }
+    var seenCanon = Set<String>()
+    var canonCandidates: [String] = []
+    for raw in pendingCids.sorted() {
+        let canon = canonicalReconnectSidebarId(raw, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+        if seenCanon.insert(canon).inserted {
+            canonCandidates.append(canon)
+        }
+    }
+    for cid in canonCandidates.sorted() {
+        if let cur = canonCurrent, cid == cur { continue }
+        if canonVisible.contains(cid) { continue }
+        let aliases = aliasReconnectSidebarIds(for: cid, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+        if aliases.contains(where: { a in
+            lastScrollByCid[a].map { now.timeIntervalSince($0) < cooldownSec } ?? false
+        }) {
+            continue
+        }
         return cid
     }
     return nil
+}
+
+func buildGeminiConversationDeepLinkURL(sidebarId: String, stripCPrefix: Bool = false) -> URL? {
+    let prefix = "sidebar.conversation."
+    var convId = sidebarId.hasPrefix(prefix) ? String(sidebarId.dropFirst(prefix.count)) : sidebarId
+    if stripCPrefix && convId.hasPrefix("c_") {
+        convId = String(convId.dropFirst(2))
+    }
+    guard convId.count >= 8 && convId.count <= 64 else { return nil }
+    let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+    guard convId.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return nil }
+    return URL(string: "googlegemini://conversation/\(convId)")
+}
+
+func selectOffSidebarDeepLinkCandidate(
+    pendingRemoteCids: Set<String>,
+    pendingAssistantCids: Set<String>,
+    visibleCids: Set<String>,
+    currentSid: String?,
+    lastAttemptByCid: [String: Date],
+    attemptCountByCid: [String: Int],
+    watermarks: [String: ConversationWatermark] = [:],
+    robinToSidebarId: [String: String] = [:],
+    now: Date,
+    cooldownSec: TimeInterval = 45.0,
+    maxAttempts: Int = 2
+) -> String? {
+    let canonVisible = Set(visibleCids.map {
+        canonicalReconnectSidebarId($0, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+    })
+    let canonCurrent = currentSid.map {
+        canonicalReconnectSidebarId($0, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+    }
+    var ordered: [String] = []
+    var seen = Set<String>()
+    for raw in pendingRemoteCids.sorted() {
+        let canon = canonicalReconnectSidebarId(raw, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+        if seen.insert(canon).inserted { ordered.append(canon) }
+    }
+    for raw in pendingAssistantCids.sorted() {
+        let canon = canonicalReconnectSidebarId(raw, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+        if seen.insert(canon).inserted { ordered.append(canon) }
+    }
+    for cid in ordered {
+        if let cur = canonCurrent, cid == cur { continue }
+        if canonVisible.contains(cid) { continue }
+        guard buildGeminiConversationDeepLinkURL(sidebarId: cid) != nil else { continue }
+        let aliases = aliasReconnectSidebarIds(for: cid, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+        if aliases.contains(where: { (attemptCountByCid[$0] ?? 0) >= maxAttempts }) { continue }
+        if aliases.contains(where: { a in
+            lastAttemptByCid[a].map { now.timeIntervalSince($0) < cooldownSec } ?? false
+        }) {
+            continue
+        }
+        return cid
+    }
+    return nil
+}
+
+func isDeepLinkSwitchMatched(
+    targetCid: String,
+    prevWinTitle: String,
+    prevSelSid: String?,
+    newWinTitle: String,
+    newSelSid: String?,
+    watermarks: [String: ConversationWatermark] = [:],
+    robinToSidebarId: [String: String] = [:]
+) -> Bool {
+    let canonTarget = canonicalReconnectSidebarId(targetCid, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+    if let ns = newSelSid, !ns.isEmpty {
+        let canonNewSel = canonicalReconnectSidebarId(ns, watermarks: watermarks, robinToSidebarId: robinToSidebarId)
+        if canonNewSel == canonTarget { return true }
+    }
+    let normNew = normalizeSessionKey(newWinTitle)
+    let normPrev = normalizeSessionKey(prevWinTitle)
+    if !normNew.isEmpty && normNew.caseInsensitiveCompare("Gemini") != .orderedSame && normNew != normPrev {
+        return true
+    }
+    return false
+}
+
+func currentUserHIDIdleSeconds() -> TimeInterval {
+    let anyInput = CGEventType(rawValue: UInt32.max)!
+    return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+}
+
+func openGeminiConversationDeepLinkInBackground(
+    url: URL,
+    app: NSRunningApplication,
+    axApp: AXUIElement,
+    window: AXUIElement
+) -> Bool {
+    let snapshot = captureDesktopSnapshotAX(app: app, window: window)
+    let cfg = NSWorkspace.OpenConfiguration()
+    cfg.activates = false
+    cfg.hides = false
+    cfg.addsToRecentItems = false
+    let sem = DispatchSemaphore(value: 0)
+    var openOk = false
+    NSWorkspace.shared.open(url, configuration: cfg) { _, err in
+        openOk = (err == nil)
+        sem.signal()
+    }
+    _ = sem.wait(timeout: .now() + 2.0)
+    if snapshot.prevNonGeminiApp != nil {
+        usleep(80_000)
+        if let frontNow = NSWorkspace.shared.frontmostApplication,
+           frontNow.processIdentifier == app.processIdentifier || targetBundleIds.contains(frontNow.bundleIdentifier ?? "") {
+            restoreDesktopSnapshotAX(snapshot, app: app, axApp: axApp, window: window)
+        }
+    }
+    return openOk
 }
 
 func isReconnectTargetAlreadySelectedInWindow(
@@ -14085,6 +14252,146 @@ func runEventsSelfTest() -> Bool {
         "E66 离屏 pending 重连事件能识别被滚动隐藏的会话并严格遵守冷却"
     )
 
+    let wmAliasTest: [String: ConversationWatermark] = [
+        "sidebar.conversation.c_chat1": ConversationWatermark(
+            chatUuid: "c_chat1",
+            robinId: "c_robin1",
+            lastUpdatedTime: 820332000,
+            maxMsgIdx: 2,
+            latestIsUserTurn: true,
+            latestByteSize: 120,
+            latestCreatedTime: 820332000,
+            latestShortUserTurnIdx: 2,
+            latestShortUserByteSize: 120
+        ),
+        "sidebar.conversation.c_robin1": ConversationWatermark(
+            chatUuid: "c_chat1",
+            robinId: "c_robin1",
+            lastUpdatedTime: 820332000,
+            maxMsgIdx: 2,
+            latestIsUserTurn: true,
+            latestByteSize: 120,
+            latestCreatedTime: 820332000,
+            latestShortUserTurnIdx: 2,
+            latestShortUserByteSize: 120
+        )
+    ]
+    let robinMapTest = ["c_robin1": "sidebar.conversation.c_chat1"]
+    let canonFromRobin = canonicalReconnectSidebarId(
+        "sidebar.conversation.c_robin1",
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest
+    )
+    let aliasSet = aliasReconnectSidebarIds(
+        for: "sidebar.conversation.c_robin1",
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest
+    )
+    let scrollSuppressedVisibleAlias = shouldScrollSidebarForPendingReconnect(
+        selectedReconnectNil: true,
+        pendingCids: ["sidebar.conversation.c_robin1"],
+        visibleCids: ["sidebar.conversation.c_chat1"],
+        currentSid: nil,
+        lastScrollByCid: [:],
+        now: t0,
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest
+    )
+    let scrollSuppressedCurrentAlias = shouldScrollSidebarForPendingReconnect(
+        selectedReconnectNil: true,
+        pendingCids: ["sidebar.conversation.c_robin1"],
+        visibleCids: [],
+        currentSid: "sidebar.conversation.c_chat1",
+        lastScrollByCid: [:],
+        now: t0,
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest
+    )
+    let scrollStillPicksTrueOff = shouldScrollSidebarForPendingReconnect(
+        selectedReconnectNil: true,
+        pendingCids: ["sidebar.conversation.c_robin1", "sidebar.conversation.c_trueoff"],
+        visibleCids: ["sidebar.conversation.c_chat1"],
+        currentSid: nil,
+        lastScrollByCid: [:],
+        now: t0,
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest
+    )
+    check(
+        canonFromRobin == "sidebar.conversation.c_chat1"
+            && aliasSet == Set(["sidebar.conversation.c_chat1", "sidebar.conversation.c_robin1"])
+            && scrollSuppressedVisibleAlias == nil
+            && scrollSuppressedCurrentAlias == nil
+            && scrollStillPicksTrueOff == "sidebar.conversation.c_trueoff",
+        "E67 重连别名映射与等效集合能彻底消除 robinId 对可见/当前会话的无效 RECONNECT_SCROLL 干扰"
+    )
+
+    let validDlUrl = buildGeminiConversationDeepLinkURL(sidebarId: "sidebar.conversation.c_75c95b7d305aacab")
+    let invalidDlTraversal = buildGeminiConversationDeepLinkURL(sidebarId: "sidebar.conversation.../bad")
+    let invalidDlShort = buildGeminiConversationDeepLinkURL(sidebarId: "sidebar.conversation.abc")
+    let dlRemoteFirst = selectOffSidebarDeepLinkCandidate(
+        pendingRemoteCids: ["sidebar.conversation.c_offremote"],
+        pendingAssistantCids: ["sidebar.conversation.c_offassist", "sidebar.conversation.c_robin1"],
+        visibleCids: ["sidebar.conversation.c_chat1"],
+        currentSid: nil,
+        lastAttemptByCid: [:],
+        attemptCountByCid: [:],
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest,
+        now: t0
+    )
+    let dlFallbackAssistAfterCooldown = selectOffSidebarDeepLinkCandidate(
+        pendingRemoteCids: ["sidebar.conversation.c_offremote"],
+        pendingAssistantCids: ["sidebar.conversation.c_offassist", "sidebar.conversation.c_robin1"],
+        visibleCids: ["sidebar.conversation.c_chat1"],
+        currentSid: nil,
+        lastAttemptByCid: ["sidebar.conversation.c_offremote": t0],
+        attemptCountByCid: ["sidebar.conversation.c_offremote": 1],
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest,
+        now: t0.addingTimeInterval(10.0)
+    )
+    let dlExhaustedRemoteSkipped = selectOffSidebarDeepLinkCandidate(
+        pendingRemoteCids: ["sidebar.conversation.c_offremote"],
+        pendingAssistantCids: [],
+        visibleCids: [],
+        currentSid: nil,
+        lastAttemptByCid: ["sidebar.conversation.c_offremote": t0],
+        attemptCountByCid: ["sidebar.conversation.c_offremote": 2],
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest,
+        now: t0.addingTimeInterval(60.0)
+    )
+    let dlTitleMatched = isDeepLinkSwitchMatched(
+        targetCid: "sidebar.conversation.c_75c95b7d305aacab",
+        prevWinTitle: "Gemini — [管理] 加特林杯",
+        prevSelSid: "sidebar.conversation.c_88b2668ce7f57c56",
+        newWinTitle: "Gemini — [管理] Dota 2 饰品上架指南",
+        newSelSid: nil,
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest
+    )
+    let dlUnchangedNotMatched = isDeepLinkSwitchMatched(
+        targetCid: "sidebar.conversation.c_75c95b7d305aacab",
+        prevWinTitle: "Gemini — [管理] 加特林杯",
+        prevSelSid: "sidebar.conversation.c_88b2668ce7f57c56",
+        newWinTitle: "Gemini — [管理] 加特林杯",
+        newSelSid: nil,
+        watermarks: wmAliasTest,
+        robinToSidebarId: robinMapTest
+    )
+    check(
+        validDlUrl?.absoluteString == "googlegemini://conversation/c_75c95b7d305aacab"
+            && invalidDlTraversal == nil
+            && invalidDlShort == nil
+            && dlRemoteFirst == "sidebar.conversation.c_offremote"
+            && dlFallbackAssistAfterCooldown == "sidebar.conversation.c_offassist"
+            && dlExhaustedRemoteSkipped == nil
+            && dlTitleMatched
+            && !dlUnchangedNotMatched,
+        "E68 离屏会话后台 Deep-Link URL 构造、优先级/冷却/重试门禁与切窗命中判定精确可靠"
+    )
+
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
         return true
@@ -16021,6 +16328,9 @@ func pruneStaleState(now: Date = Date()) {
     autoTagIdleSince = autoTagIdleSince.filter { now.timeIntervalSince($0.value) <= maxAge }
     autoTagInspectedConv = autoTagInspectedConv.filter { now.timeIntervalSince($0.value) <= maxAge }
     reconnectAttempts = reconnectAttempts.filter { now.timeIntervalSince($0.value) <= maxAge }
+    lastSidebarScrollForReconnectAt = lastSidebarScrollForReconnectAt.filter { now.timeIntervalSince($0.value) <= maxAge }
+    lastDeepLinkReconnectAt = lastDeepLinkReconnectAt.filter { now.timeIntervalSince($0.value) <= maxAge }
+    deepLinkReconnectAttempts = deepLinkReconnectAttempts.filter { lastDeepLinkReconnectAt[$0.key] != nil }
     assistantReconnectAttempts = assistantReconnectAttempts.filter { now.timeIntervalSince($0.value.lastTime) <= maxAge }
     lastRemoteReconnectInspect = lastRemoteReconnectInspect.filter { now.timeIntervalSince($0.value) <= maxAge }
     lastReconnectDiagLog = lastReconnectDiagLog.filter { now.timeIntervalSince($0.value) <= maxAge }
@@ -16605,6 +16915,42 @@ func triggerPostQuotaAllowSweep(now: Date, reason: String) {
     }
     log("LIMIT_ALLOW_SWEEP 限额已恢复(\(reason))，清空待允许冷却并立即扫点等待允许会话")
 }
+
+func clearPendingReconnectAliases(
+    for sid: String,
+    clearRemote: Bool = true,
+    clearAssistant: Bool = true,
+    markWatermark: String? = nil,
+    markInspectNow: Date? = nil
+) {
+    let aliases = aliasReconnectSidebarIds(
+        for: sid,
+        watermarks: metaObserver.watermarksBySidebarId,
+        robinToSidebarId: metaObserver.robinToSidebarId
+    )
+    for a in aliases {
+        if clearRemote {
+            pendingRemoteReconnectConvIds.remove(a)
+            pendingRemoteReconnectSince.removeValue(forKey: a)
+        }
+        if clearAssistant {
+            pendingAssistantReconnectConvIds.remove(a)
+            pendingAssistantReconnectSince.removeValue(forKey: a)
+        }
+        if clearRemote && clearAssistant {
+            pendingReconnectLastArmedAt.removeValue(forKey: a)
+            remoteReconnectUnloadedRetry.removeValue(forKey: a)
+            lastSidebarScrollForReconnectAt.removeValue(forKey: a)
+            deepLinkReconnectAttempts.removeValue(forKey: a)
+        }
+        if let wm = markWatermark {
+            inspectedReconnectWatermark[a] = wm
+        }
+        if let ts = markInspectNow {
+            lastRemoteReconnectInspect[a] = ts
+        }
+    }
+}
 var hasSeenGeminiRunning = false
 var lastCrashRelaunchHandledMtime: Date = Date()
 var lastCrashRelaunchAttemptAt: Date = .distantPast
@@ -16725,28 +17071,66 @@ while true {
                     unloadedRetry: &remoteReconnectUnloadedRetry
                 )
             }
-            for cid in shortUserTurnIds {
+            var canonShortIds = Set<String>()
+            for rawCid in shortUserTurnIds {
+                let cid = canonicalReconnectSidebarId(
+                    rawCid,
+                    watermarks: metaObserver.watermarksBySidebarId,
+                    robinToSidebarId: metaObserver.robinToSidebarId
+                )
+                guard canonShortIds.insert(cid).inserted else { continue }
+                let aliases = aliasReconnectSidebarIds(
+                    for: cid,
+                    watermarks: metaObserver.watermarksBySidebarId,
+                    robinToSidebarId: metaObserver.robinToSidebarId
+                )
                 let byteSize = metaObserver.watermarksBySidebarId[cid]?.latestShortUserByteSize
-                    ?? metaObserver.watermarksBySidebarId[cid]?.latestByteSize ?? 0
-                if isRecentAllowSelfEcho(sidebarId: cid, byteSize: byteSize, now: loopNow) {
-                    if let wm = metaObserver.reconnectWatermarkToken(for: cid) ?? metaObserver.watermarkToken(for: cid) {
-                        inspectedReconnectWatermark[cid] = wm
+                    ?? metaObserver.watermarksBySidebarId[rawCid]?.latestShortUserByteSize
+                    ?? metaObserver.watermarksBySidebarId[cid]?.latestByteSize
+                    ?? metaObserver.watermarksBySidebarId[rawCid]?.latestByteSize ?? 0
+                if aliases.contains(where: { isRecentAllowSelfEcho(sidebarId: $0, byteSize: byteSize, now: loopNow) }) {
+                    if let wm = metaObserver.reconnectWatermarkToken(for: cid)
+                        ?? metaObserver.watermarkToken(for: cid)
+                        ?? metaObserver.reconnectWatermarkToken(for: rawCid)
+                        ?? metaObserver.watermarkToken(for: rawCid) {
+                        for a in aliases {
+                            inspectedReconnectWatermark[a] = wm
+                        }
                     }
                     continue
                 }
                 pendingRemoteReconnectConvIds.insert(cid)
                 pendingReconnectLastArmedAt[cid] = loopNow
-                inspectedReconnectWatermark.removeValue(forKey: cid)
-                lastRemoteReconnectInspect.removeValue(forKey: cid)
-                remoteReconnectUnloadedRetry.removeValue(forKey: cid)
+                for a in aliases {
+                    inspectedReconnectWatermark.removeValue(forKey: a)
+                    lastRemoteReconnectInspect.removeValue(forKey: a)
+                    remoteReconnectUnloadedRetry.removeValue(forKey: a)
+                    deepLinkReconnectAttempts.removeValue(forKey: a)
+                }
             }
             if assistantReconnectEnabled {
-                for cid in metaTriggers.union(completedAssistantIds) where !shortUserTurnIds.contains(cid) {
-                    let byteSize = metaObserver.watermarksBySidebarId[cid]?.latestByteSize ?? 0
-                    if !isRecentAllowSelfEcho(sidebarId: cid, byteSize: byteSize, now: loopNow) {
+                var seenAssistCanon = Set<String>()
+                for rawCid in metaTriggers.union(completedAssistantIds) {
+                    let cid = canonicalReconnectSidebarId(
+                        rawCid,
+                        watermarks: metaObserver.watermarksBySidebarId,
+                        robinToSidebarId: metaObserver.robinToSidebarId
+                    )
+                    guard !canonShortIds.contains(cid), seenAssistCanon.insert(cid).inserted else { continue }
+                    let aliases = aliasReconnectSidebarIds(
+                        for: cid,
+                        watermarks: metaObserver.watermarksBySidebarId,
+                        robinToSidebarId: metaObserver.robinToSidebarId
+                    )
+                    let byteSize = metaObserver.watermarksBySidebarId[cid]?.latestByteSize
+                        ?? metaObserver.watermarksBySidebarId[rawCid]?.latestByteSize ?? 0
+                    if !aliases.contains(where: { isRecentAllowSelfEcho(sidebarId: $0, byteSize: byteSize, now: loopNow) }) {
                         pendingAssistantReconnectConvIds.insert(cid)
                         pendingReconnectLastArmedAt[cid] = loopNow
-                        lastRemoteReconnectInspect.removeValue(forKey: cid)
+                        for a in aliases {
+                            lastRemoteReconnectInspect.removeValue(forKey: a)
+                            deepLinkReconnectAttempts.removeValue(forKey: a)
+                        }
                     }
                 }
             }
@@ -17115,41 +17499,43 @@ while true {
                     }
                     if checkCurrentErrorText, (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(curKey)) || (assistantReconnectEnabled && isAssistantReconnectAllowedTitle(curKey)),
                        !scan.hasDenyError, !hasUserDraft(scan) {
-                        let hasPendingRec = curSid.map {
-                            pendingRemoteReconnectConvIds.contains($0)
-                            || pendingAssistantReconnectConvIds.contains($0)
-                            || metaObserver.shouldInspectForReconnect(sidebarId: $0, hasUnreadBadge: false, lastInspectedWatermark: inspectedReconnectWatermark[$0])
+                        let canonCurSid = curSid.map {
+                            canonicalReconnectSidebarId($0, watermarks: metaObserver.watermarksBySidebarId, robinToSidebarId: metaObserver.robinToSidebarId)
+                        }
+                        let curAliases = canonCurSid.map {
+                            aliasReconnectSidebarIds(for: $0, watermarks: metaObserver.watermarksBySidebarId, robinToSidebarId: metaObserver.robinToSidebarId)
+                        } ?? []
+                        let hasPendingRec = canonCurSid.map { sid in
+                            curAliases.contains(where: {
+                                pendingRemoteReconnectConvIds.contains($0) || pendingAssistantReconnectConvIds.contains($0)
+                            }) || metaObserver.shouldInspectForReconnect(sidebarId: sid, hasUnreadBadge: false, lastInspectedWatermark: inspectedReconnectWatermark[sid])
                         } ?? false
                         if hasPendingRec, let sb = scan.scrollToBottomButton {
                             let sErr = AXUIElementPerformAction(sb, "AXPress" as CFString)
                             log("  SCROLL_BOTTOM[当前重连] -> \(sErr == .success ? "ok" : "err(\(sErr.rawValue))")")
-                            if let sid = curSid {
+                            if let sid = canonCurSid {
                                 let nextUnloaded = (remoteReconnectUnloadedRetry[sid] ?? 0) + 1
                                 remoteReconnectUnloadedRetry[sid] = nextUnloaded
                                 lastRemoteReconnectInspect[sid] = now
                                 if nextUnloaded >= 5 {
-                                    pendingRemoteReconnectConvIds.remove(sid)
-                                    pendingRemoteReconnectSince.removeValue(forKey: sid)
-                                    pendingAssistantReconnectConvIds.remove(sid)
-                                    pendingAssistantReconnectSince.removeValue(forKey: sid)
-                                    pendingReconnectLastArmedAt.removeValue(forKey: sid)
-                                    remoteReconnectUnloadedRetry.removeValue(forKey: sid)
-                                    inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
+                                    let wm = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
+                                    clearPendingReconnectAliases(for: sid, markWatermark: wm, markInspectNow: now)
                                 }
                             }
                             Thread.sleep(forTimeInterval: 0.65)
                             continue
                         }
                         let userRecOutcome: ReconnectAttemptOutcome = (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(curKey))
-                            ? tryRemoteReconnect(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: curSid, tag: "当前")
+                            ? tryRemoteReconnect(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: canonCurSid, tag: "当前")
                             : .noTrigger
                         let assistRecOutcome: ReconnectAttemptOutcome = (!userRecOutcome.didSend && assistantReconnectEnabled && isAssistantReconnectAllowedTitle(curKey))
-                            ? tryAssistantReconnect(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: curSid, tag: "当前")
+                            ? tryAssistantReconnect(window: w, scan: scan, pid: pid, sessionKey: curKey, sidebarId: canonCurSid, tag: "当前")
                             : .noTrigger
                         let didReconnectNow = userRecOutcome.didSend || assistRecOutcome.didSend
                         let hadTransientFail = userRecOutcome.isTransientFailure || assistRecOutcome.isTransientFailure
-                        if let sid = curSid {
-                            let expectsAssist = pendingAssistantReconnectConvIds.contains(sid) && !pendingRemoteReconnectConvIds.contains(sid)
+                        if let sid = canonCurSid {
+                            let expectsAssist = curAliases.contains(where: { pendingAssistantReconnectConvIds.contains($0) })
+                                && !curAliases.contains(where: { pendingRemoteReconnectConvIds.contains($0) })
                             let curReady = isReconnectInspectContentReady(
                                 matchedTarget: true,
                                 hasComposerInput: scan.composerInput != nil,
@@ -17161,12 +17547,13 @@ while true {
                                 assistantReconnectReason: scan.assistantReconnectReason,
                                 expectsAssistantTurn: expectsAssist
                             )
+                            let armedAtCur = curAliases.compactMap { pendingReconnectLastArmedAt[$0] }.max()
                             let deferClear = !didReconnectNow
                                 && !hadTransientFail
                                 && scan.assistantReconnectReason == nil
                                 && shouldDeferClearingCurrentWindowReconnect(
                                     hasPendingRec: hasPendingRec,
-                                    armedAt: pendingReconnectLastArmedAt[sid],
+                                    armedAt: armedAtCur,
                                     now: now
                                 )
                             if !hadTransientFail && !deferClear && (didReconnectNow || curReady) {
@@ -17176,26 +17563,15 @@ while true {
                                         : ""
                                     log("  重连巡检结果[当前] [\(curKey.prefix(40))] streaming=\(scan.isStreaming) deny=\(scan.hasDenyError) latestUser=[\(scan.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] assistCue=[\(scan.assistantReconnectReason ?? "none")] scrollBtn=\(scan.scrollToBottomButton != nil) textRows=\(scan.textRowsChecked)\(curAssistTailDbg)")
                                 }
-                                pendingRemoteReconnectConvIds.remove(sid)
-                                pendingRemoteReconnectSince.removeValue(forKey: sid)
-                                pendingAssistantReconnectConvIds.remove(sid)
-                                pendingAssistantReconnectSince.removeValue(forKey: sid)
-                                pendingReconnectLastArmedAt.removeValue(forKey: sid)
-                                remoteReconnectUnloadedRetry.removeValue(forKey: sid)
-                                lastRemoteReconnectInspect[sid] = now
-                                inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
+                                let wm = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
+                                clearPendingReconnectAliases(for: sid, markWatermark: wm, markInspectNow: now)
                             } else if hasPendingRec || hadTransientFail {
                                 let nextUnloaded = (remoteReconnectUnloadedRetry[sid] ?? 0) + 1
                                 remoteReconnectUnloadedRetry[sid] = nextUnloaded
                                 lastRemoteReconnectInspect[sid] = now
                                 if nextUnloaded >= 5 {
-                                    pendingRemoteReconnectConvIds.remove(sid)
-                                    pendingRemoteReconnectSince.removeValue(forKey: sid)
-                                    pendingAssistantReconnectConvIds.remove(sid)
-                                    pendingAssistantReconnectSince.removeValue(forKey: sid)
-                                    pendingReconnectLastArmedAt.removeValue(forKey: sid)
-                                    remoteReconnectUnloadedRetry.removeValue(forKey: sid)
-                                    inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
+                                    let wm = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
+                                    clearPendingReconnectAliases(for: sid, markWatermark: wm, markInspectNow: now)
                                 }
                             }
                         }
@@ -17249,8 +17625,7 @@ while true {
                         }
                         let isTerminalChat = isTerminalArchivedSessionTitle(name)
                         if isTerminalChat {
-                            pendingAssistantReconnectConvIds.remove(cid)
-                            pendingAssistantReconnectSince.removeValue(forKey: cid)
+                            clearPendingReconnectAliases(for: cid, clearRemote: false, clearAssistant: true)
                         }
                         let canRestartHere = remoteRestartEnabled
                             && isRemoteRestartAllowedTitle(name)
@@ -17262,19 +17637,22 @@ while true {
                         guard canRestartHere || canReconnectHere else {
                             continue
                         }
+                        let aliases = aliasReconnectSidebarIds(
+                            for: cid,
+                            watermarks: metaObserver.watermarksBySidebarId,
+                            robinToSidebarId: metaObserver.robinToSidebarId
+                        )
                         let byteSize = metaObserver.watermarksBySidebarId[cid]?.latestShortUserByteSize
                             ?? metaObserver.watermarksBySidebarId[cid]?.latestByteSize ?? 0
-                        if isRecentAllowSelfEcho(sidebarId: cid, byteSize: byteSize, now: now) {
-                            if let wm = metaObserver.reconnectWatermarkToken(for: cid) ?? metaObserver.watermarkToken(for: cid) {
-                                inspectedReconnectWatermark[cid] = wm
-                            }
-                            pendingRemoteReconnectConvIds.remove(cid)
-                            pendingRemoteReconnectSince.removeValue(forKey: cid)
+                        if aliases.contains(where: { isRecentAllowSelfEcho(sidebarId: $0, byteSize: byteSize, now: now) }) {
+                            let wm = metaObserver.reconnectWatermarkToken(for: cid) ?? metaObserver.watermarkToken(for: cid)
+                            clearPendingReconnectAliases(for: cid, clearRemote: true, clearAssistant: false, markWatermark: wm)
                             continue
                         }
                         let rowInProgress = isSidebarInProgress(name)
-                        let hasShortTurnEvent = pendingRemoteReconnectConvIds.contains(cid)
-                        let hasAssistWakeupEvent = assistantReconnectEnabled && !isTerminalChat && !rowInProgress && isAssistantReconnectAllowedTitle(name) && pendingAssistantReconnectConvIds.contains(cid)
+                        let hasShortTurnEvent = aliases.contains(where: { pendingRemoteReconnectConvIds.contains($0) })
+                        let hasAssistWakeupEvent = assistantReconnectEnabled && !isTerminalChat && !rowInProgress && isAssistantReconnectAllowedTitle(name)
+                            && aliases.contains(where: { pendingAssistantReconnectConvIds.contains($0) })
                         let hasBadge = continueWatchBadges.contains(where: { name.contains($0) })
                         let watermarkEligible = metaObserver.shouldInspectForReconnect(
                             sidebarId: cid,
@@ -17438,34 +17816,19 @@ while true {
                             loadedRec = false
                         }
                         if didRestartApp {
-                            pendingRemoteReconnectConvIds.remove(target.cid)
-                            pendingRemoteReconnectSince.removeValue(forKey: target.cid)
-                            pendingAssistantReconnectConvIds.remove(target.cid)
-                            pendingAssistantReconnectSince.removeValue(forKey: target.cid)
-                            pendingReconnectLastArmedAt.removeValue(forKey: target.cid)
+                            clearPendingReconnectAliases(for: target.cid, clearRemote: true, clearAssistant: true)
                             break
                         }
                         if stillStreamingRec {
                             // 正在流式输出的会话绝不滞留助手重连待办，避免高频乒乓巡检
-                            pendingAssistantReconnectConvIds.remove(target.cid)
-                            pendingAssistantReconnectSince.removeValue(forKey: target.cid)
-                            lastRemoteReconnectInspect[target.cid] = Date()
+                            clearPendingReconnectAliases(for: target.cid, clearRemote: false, clearAssistant: true, markInspectNow: Date())
                             if !streamingUserTriggeredReconnect {
-                                pendingRemoteReconnectConvIds.remove(target.cid)
-                                pendingRemoteReconnectSince.removeValue(forKey: target.cid)
-                                pendingReconnectLastArmedAt.removeValue(forKey: target.cid)
-                                remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
-                                inspectedReconnectWatermark[target.cid] = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
+                                let wm = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
+                                clearPendingReconnectAliases(for: target.cid, clearRemote: true, clearAssistant: false, markWatermark: wm)
                             }
                         } else if loadedRec {
-                            pendingRemoteReconnectConvIds.remove(target.cid)
-                            pendingRemoteReconnectSince.removeValue(forKey: target.cid)
-                            pendingAssistantReconnectConvIds.remove(target.cid)
-                            pendingAssistantReconnectSince.removeValue(forKey: target.cid)
-                            pendingReconnectLastArmedAt.removeValue(forKey: target.cid)
-                            remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
-                            lastRemoteReconnectInspect[target.cid] = Date()
-                            inspectedReconnectWatermark[target.cid] = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
+                            let wm = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
+                            clearPendingReconnectAliases(for: target.cid, markWatermark: wm, markInspectNow: Date())
                         } else {
                             let nextUnloaded = (remoteReconnectUnloadedRetry[target.cid] ?? 0) + 1
                             remoteReconnectUnloadedRetry[target.cid] = nextUnloaded
@@ -17479,13 +17842,8 @@ while true {
                                 hasDenyError: recHasDenyError
                             )
                             if nextUnloaded >= maxUnloaded {
-                                pendingRemoteReconnectConvIds.remove(target.cid)
-                                pendingRemoteReconnectSince.removeValue(forKey: target.cid)
-                                pendingAssistantReconnectConvIds.remove(target.cid)
-                                pendingAssistantReconnectSince.removeValue(forKey: target.cid)
-                                pendingReconnectLastArmedAt.removeValue(forKey: target.cid)
-                                remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
-                                inspectedReconnectWatermark[target.cid] = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
+                                let wm = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
+                                clearPendingReconnectAliases(for: target.cid, markWatermark: wm)
                             }
                         }
                         continue
@@ -17495,22 +17853,170 @@ while true {
                               !shouldYieldToDispatchOrStop() {
                         let pendingAll = pendingRemoteReconnectConvIds.union(pendingAssistantReconnectConvIds)
                         let visibleCids = Set(scan.remoteReconnectSessions.map { $0.1 })
-                        if let offscreenCid = shouldScrollSidebarForPendingReconnect(
-                            selectedReconnectNil: true,
-                            pendingCids: pendingAll,
-                            visibleCids: visibleCids,
-                            currentSid: curSid,
-                            lastScrollByCid: lastSidebarScrollForReconnectAt,
-                            now: now
-                        ) {
+                        let curPos = readSidebarScrollPos(in: w) ?? 0.0
+                        if curPos > 0.02,
+                           let offscreenCid = shouldScrollSidebarForPendingReconnect(
+                               selectedReconnectNil: true,
+                               pendingCids: pendingAll,
+                               visibleCids: visibleCids,
+                               currentSid: curSid,
+                               lastScrollByCid: lastSidebarScrollForReconnectAt,
+                               now: now,
+                               watermarks: metaObserver.watermarksBySidebarId,
+                               robinToSidebarId: metaObserver.robinToSidebarId
+                           ) {
                             lastSidebarScrollForReconnectAt[offscreenCid] = now
-                            let curPos = readSidebarScrollPos(in: w) ?? 0.0
-                            if curPos > 0.02, setSidebarScrollPos(in: w, value: 0.0) {
+                            if setSidebarScrollPos(in: w, value: 0.0) {
                                 log("RECONNECT_SCROLL 侧栏顶部回卷寻回离屏会话 [\(offscreenCid)] (pos=\(String(format: "%.2f", curPos)) -> 0.00)")
                                 lastCrossChatSwitchAt = Date()
                                 Thread.sleep(forTimeInterval: 0.25)
                                 continue
                             }
+                        } else if curPos <= 0.02,
+                                  !scan.isStreaming,
+                                  let dlCid = selectOffSidebarDeepLinkCandidate(
+                                      pendingRemoteCids: pendingRemoteReconnectConvIds,
+                                      pendingAssistantCids: pendingAssistantReconnectConvIds,
+                                      visibleCids: visibleCids,
+                                      currentSid: curSid,
+                                      lastAttemptByCid: lastDeepLinkReconnectAt,
+                                      attemptCountByCid: deepLinkReconnectAttempts,
+                                      watermarks: metaObserver.watermarksBySidebarId,
+                                      robinToSidebarId: metaObserver.robinToSidebarId,
+                                      now: now
+                                  ),
+                                  let dlUrl = buildGeminiConversationDeepLinkURL(sidebarId: dlCid) {
+                            if ensureSecondaryWorkerBeforeCrossChatJump() {
+                                break
+                            }
+                            let frontBid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+                            let geminiFront = (frontBid == (app.bundleIdentifier ?? "")) || targetBundleIds.contains(frontBid)
+                            if !geminiFront && currentUserHIDIdleSeconds() < 2.0 {
+                                continue
+                            }
+                            let prevWinTitle = str(w, "AXTitle")
+                            let prevSelSid = scan.selectedSidebarId
+                            lastDeepLinkReconnectAt[dlCid] = now
+                            let nextAttempt = (deepLinkReconnectAttempts[dlCid] ?? 0) + 1
+                            deepLinkReconnectAttempts[dlCid] = nextAttempt
+                            lastCrossChatSwitchAt = Date()
+                            lastTickHadAction = true
+                            log("RECONNECT_DEEPLINK 后台直达离屏会话 [\(dlCid)] attempt=\(nextAttempt)/2 url=\(dlUrl.absoluteString)")
+                            guard openGeminiConversationDeepLinkInBackground(url: dlUrl, app: app, axApp: ax, window: w) else {
+                                continue
+                            }
+                            let (recWin, recRescan, recHitAllow, recAborted) = rescanAfterSwitch(
+                                ax: ax,
+                                fallbackWindow: w,
+                                pid: pid,
+                                tag: "离屏直达",
+                                delaysMs: [900, 1000, 1200, 1500],
+                                deadline: Date().addingTimeInterval(8.0),
+                                isRemoteSynced: true,
+                                allowEarlyContinue: false,
+                                stopOnContentLoaded: true
+                            )
+                            if recAborted {
+                                break
+                            }
+                            if recHitAllow {
+                                let pressedAt = Date()
+                                lastBurstUntil = pressedAt.addingTimeInterval(10.0)
+                                lastAllowPressByConvId[dlCid] = pressedAt
+                                continue
+                            }
+                            if let wr = recRescan, let ww = recWin {
+                                let wt = str(ww, "AXTitle").replacingOccurrences(of: "\n", with: " ")
+                                let rawLiveNorm = normalizeSessionKey(wt)
+                                let liveNormTitle = (rawLiveNorm.isEmpty || rawLiveNorm.caseInsensitiveCompare("Gemini") == .orderedSame)
+                                    ? wr.selectedSidebarTitle
+                                    : rawLiveNorm
+                                let matched = isDeepLinkSwitchMatched(
+                                    targetCid: dlCid,
+                                    prevWinTitle: prevWinTitle,
+                                    prevSelSid: prevSelSid,
+                                    newWinTitle: wt,
+                                    newSelSid: wr.selectedSidebarId,
+                                    watermarks: metaObserver.watermarksBySidebarId,
+                                    robinToSidebarId: metaObserver.robinToSidebarId
+                                )
+                                let assistTailDbg = (wr.assistantReconnectReason == nil && !wr.latestAssistantText.isEmpty)
+                                    ? " assistTail=[\(wr.latestAssistantText.replacingOccurrences(of: "\n", with: " ").suffix(50))]"
+                                    : ""
+                                log("  离屏直达巡检结果 [\(wt.prefix(40))] cid=\(dlCid.prefix(24)) matched=\(matched) streaming=\(wr.isStreaming) deny=\(wr.hasDenyError) latestUser=[\(wr.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] assistCue=[\(wr.assistantReconnectReason ?? "none")] input=\(wr.composerInput != nil) scrollBtn=\(wr.scrollToBottomButton != nil) textRows=\(wr.textRowsChecked)\(assistTailDbg)")
+                                if matched {
+                                    if !liveNormTitle.isEmpty {
+                                        metaObserver.titleKeyToSidebarId[liveNormTitle] = dlCid
+                                    }
+                                    let wm = metaObserver.reconnectWatermarkToken(for: dlCid) ?? metaObserver.watermarkToken(for: dlCid) ?? "deeplink_inspected"
+                                    if isTerminalArchivedSessionTitle(liveNormTitle) {
+                                        clearPendingReconnectAliases(for: dlCid, markWatermark: metaObserver.reconnectWatermarkToken(for: dlCid) ?? metaObserver.watermarkToken(for: dlCid) ?? "deeplink_terminal", markInspectNow: Date())
+                                    } else if wr.hasDenyError {
+                                        clearPendingReconnectAliases(for: dlCid, markWatermark: metaObserver.reconnectWatermarkToken(for: dlCid) ?? metaObserver.watermarkToken(for: dlCid) ?? "deeplink_deny", markInspectNow: Date())
+                                    } else if wr.isStreaming {
+                                        let streamingUserTrig = matchRemoteReconnectTrigger(latestUserText: wr.latestUserText, latestUserIdent: wr.latestUserIdent) != nil
+                                        clearPendingReconnectAliases(for: dlCid, clearRemote: false, clearAssistant: true, markInspectNow: Date())
+                                        if !streamingUserTrig {
+                                            clearPendingReconnectAliases(for: dlCid, clearRemote: true, clearAssistant: false, markWatermark: wm)
+                                        }
+                                    } else {
+                                        var didRestartDl = false
+                                        var didSendDl = false
+                                        var hadTransientDl = false
+                                        if remoteRestartEnabled && isRemoteRestartAllowedTitle(liveNormTitle),
+                                           tryRemoteRestart(window: ww, scan: wr, pid: pid, sessionKey: liveNormTitle, sidebarId: dlCid, tag: "离屏直达") {
+                                            didRestartDl = true
+                                        } else if isProtectedMgmtTitle(liveNormTitle),
+                                                  tryMgmtRelayChatTrigger(window: ww, scan: wr, pid: pid, sessionKey: liveNormTitle, sidebarId: dlCid, tag: "离屏直达") {
+                                            didSendDl = true
+                                        } else {
+                                            let userOutcome: ReconnectAttemptOutcome = (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(liveNormTitle))
+                                                ? tryRemoteReconnect(window: ww, scan: wr, pid: pid, sessionKey: liveNormTitle, sidebarId: dlCid, tag: "离屏直达")
+                                                : .noTrigger
+                                            if userOutcome.didSend {
+                                                didSendDl = true
+                                            } else if assistantReconnectEnabled && isAssistantReconnectAllowedTitle(liveNormTitle) {
+                                                let assistOutcome = tryAssistantReconnect(window: ww, scan: wr, pid: pid, sessionKey: liveNormTitle, sidebarId: dlCid, tag: "离屏直达")
+                                                if assistOutcome.didSend {
+                                                    didSendDl = true
+                                                }
+                                                if userOutcome.isTransientFailure || assistOutcome.isTransientFailure {
+                                                    hadTransientDl = true
+                                                }
+                                            } else if userOutcome.isTransientFailure {
+                                                hadTransientDl = true
+                                            }
+                                        }
+                                        if didRestartDl {
+                                            clearPendingReconnectAliases(for: dlCid)
+                                            break
+                                        }
+                                        let expectsAssistDl = pendingAssistantReconnectConvIds.contains(dlCid) && !pendingRemoteReconnectConvIds.contains(dlCid)
+                                        var loadedDl = isReconnectInspectContentReady(
+                                            matchedTarget: true,
+                                            hasComposerInput: wr.composerInput != nil,
+                                            hasScrollToBottom: wr.scrollToBottomButton != nil,
+                                            hasDenyError: wr.hasDenyError,
+                                            latestUserText: wr.latestUserText,
+                                            latestAssistantText: wr.latestAssistantText,
+                                            textRowsChecked: wr.textRowsChecked,
+                                            assistantReconnectReason: wr.assistantReconnectReason,
+                                            expectsAssistantTurn: expectsAssistDl
+                                        )
+                                        if hadTransientDl { loadedDl = false }
+                                        if didSendDl || loadedDl || nextAttempt >= 2 {
+                                            clearPendingReconnectAliases(for: dlCid, markWatermark: wm, markInspectNow: Date())
+                                        }
+                                    }
+                                } else if nextAttempt >= 2 {
+                                    let wm = metaObserver.reconnectWatermarkToken(for: dlCid) ?? metaObserver.watermarkToken(for: dlCid) ?? "deeplink_unmatched"
+                                    clearPendingReconnectAliases(for: dlCid, markWatermark: wm, markInspectNow: Date())
+                                }
+                            } else if nextAttempt >= 2 {
+                                let wm = metaObserver.reconnectWatermarkToken(for: dlCid) ?? metaObserver.watermarkToken(for: dlCid) ?? "deeplink_nil"
+                                clearPendingReconnectAliases(for: dlCid, markWatermark: wm, markInspectNow: Date())
+                            }
+                            continue
                         }
                     }
                 }
@@ -17616,10 +18122,7 @@ while true {
                                 continuedAfterJump = tryAutoContinue(window: lw, scan: lr, pid: pid, sessionKey: contKey, tag: "跳转后")
                             }
                             if continuedAfterJump {
-                                pendingRemoteReconnectConvIds.remove(sessionId)
-                                pendingRemoteReconnectSince.removeValue(forKey: sessionId)
-                                pendingAssistantReconnectConvIds.remove(sessionId)
-                                pendingAssistantReconnectSince.removeValue(forKey: sessionId)
+                                clearPendingReconnectAliases(for: sessionId)
                             }
                         }
                         if continuedAfterJump {
@@ -17923,10 +18426,7 @@ while true {
                             reconnectedWatch = true
                         }
                         if reconnectedWatch {
-                            pendingRemoteReconnectConvIds.remove(target.cid)
-                            pendingRemoteReconnectSince.removeValue(forKey: target.cid)
-                            pendingAssistantReconnectConvIds.remove(target.cid)
-                            pendingAssistantReconnectSince.removeValue(forKey: target.cid)
+                            clearPendingReconnectAliases(for: target.cid)
                         } else if wr.errorReason != nil {
                             _ = tryAutoContinue(window: ww, scan: wr, pid: pid, sessionKey: target.contKey, tag: "巡检后")
                         }
