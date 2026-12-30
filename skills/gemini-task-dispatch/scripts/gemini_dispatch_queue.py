@@ -9800,63 +9800,130 @@ def native_ax_delete_executor(job: dict[str, Any], opts: Options) -> tuple[int, 
     root = queue_root()
     batch_started_at = time.time()
     deleted: list[dict[str, str]] = []
+    seen_cids: set[str] = set()
     skipped_protected = 0
     attempted_rows = 0
     consecutive_failures = 0
-    last_row_error = ""
-    for row in raw_rows:
-        if len(deleted) >= max_delete:
-            break
-        if deleted or attempted_rows > 0:
-            yield_reason = _should_yield_delete_batch(root, opts, batch_started_at)
-            if yield_reason:
-                return 0, json.dumps(
-                    {
-                        "status": "yielded",
-                        "deleted_count": len(deleted),
-                        "deleted": deleted,
-                        "detail": yield_reason,
-                    },
-                    ensure_ascii=False,
-                )
-        cid = str(row.get("conversation_id") or "").strip()
-        raw_lbl = str(row.get("raw_label") or row.get("title") or "").strip()
-        clean = _clean_sidebar_label(raw_lbl)
-        if not cid or not any(clean.startswith(p) for p in prefixes):
-            continue
-        ok_safe, _ = _check_row_delete_safety({"identifier": f"sidebar.conversation.{cid}", "label": raw_lbl})
-        if not ok_safe:
-            skipped_protected += 1
-            continue
-        attempted_rows += 1
-        rc_d, d_data, d_err, deferred_focus = _run_gemini_allow_with_focus_policy(["--ax-delete", "--conv-id", cid], job, timeout_s=45.0)
-        if deferred_focus:
-            if deleted:
-                return 0, json.dumps(
-                    {
-                        "status": "yielded",
-                        "deleted_count": len(deleted),
-                        "deleted": deleted,
-                        "detail": str(d_data.get("detail") or "deferred_needs_focus"),
-                    },
-                    ensure_ascii=False,
-                )
-            return 1, json.dumps(d_data, ensure_ascii=False)
-        if rc_d == 0 and d_data.get("ok"):
-            deleted.append({"conversation_id": cid, "title": clean})
-            consecutive_failures = 0
-        else:
-            consecutive_failures += 1
-            last_row_error = str(d_data.get("detail") or d_data.get("error") or d_err or f"rc={rc_d}").strip()
-            if consecutive_failures >= 3 and not deleted:
-                return 1, json.dumps(
-                    {
-                        "status": "failed",
-                        "code": str(d_data.get("code") or "ax_failed"),
-                        "detail": last_row_error or "repeated native-ax delete row failures",
-                    },
-                    ensure_ascii=False,
-                )
+
+    def _delete_matching_rows_in_snapshot(pass_rows: list[dict[str, Any]]) -> tuple[Optional[tuple[int, str]], int]:
+        nonlocal skipped_protected, attempted_rows, consecutive_failures
+        deleted_in_pass = 0
+        for row in pass_rows:
+            if len(deleted) >= max_delete:
+                return None, deleted_in_pass
+            if deleted or attempted_rows > 0:
+                yield_reason = _should_yield_delete_batch(root, opts, batch_started_at)
+                if yield_reason:
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "status": "yielded",
+                                "deleted_count": len(deleted),
+                                "deleted": deleted,
+                                "detail": yield_reason,
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ), deleted_in_pass
+            cid = str(row.get("conversation_id") or "").strip()
+            if not cid or cid in seen_cids:
+                continue
+            raw_lbl = str(row.get("raw_label") or row.get("title") or "").strip()
+            clean = _clean_sidebar_label(raw_lbl)
+            if not any(clean.startswith(p) for p in prefixes):
+                continue
+            ok_safe, _ = _check_row_delete_safety({"identifier": f"sidebar.conversation.{cid}", "label": raw_lbl})
+            if not ok_safe:
+                skipped_protected += 1
+                continue
+            seen_cids.add(cid)
+            attempted_rows += 1
+            rc_d, d_data, d_err, deferred_focus = _run_gemini_allow_with_focus_policy(
+                ["--ax-delete", "--conv-id", cid], job, timeout_s=45.0
+            )
+            if deferred_focus:
+                if deleted:
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "status": "yielded",
+                                "deleted_count": len(deleted),
+                                "deleted": deleted,
+                                "detail": str(d_data.get("detail") or "deferred_needs_focus"),
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ), deleted_in_pass
+                return (1, json.dumps(d_data, ensure_ascii=False)), deleted_in_pass
+            if rc_d == 0 and d_data.get("ok"):
+                deleted.append({"conversation_id": cid, "title": clean})
+                deleted_in_pass += 1
+                consecutive_failures = 0
+            else:
+                consecutive_failures += 1
+                last_row_error = str(d_data.get("detail") or d_data.get("error") or d_err or f"rc={rc_d}").strip()
+                if consecutive_failures >= 3 and not deleted:
+                    return (
+                        1,
+                        json.dumps(
+                            {
+                                "status": "failed",
+                                "code": str(d_data.get("code") or "ax_failed"),
+                                "detail": last_row_error or "repeated native-ax delete row failures",
+                            },
+                            ensure_ascii=False,
+                        ),
+                    ), deleted_in_pass
+        return None, deleted_in_pass
+
+    early_ret, _ = _delete_matching_rows_in_snapshot(raw_rows)
+    if early_ret is not None:
+        return early_ret
+
+    if len(deleted) < max_delete:
+        rc_rd, pos_before, _ = _run_gemini_allow_json(["--sidebar-scroll", "read"], timeout_s=5.0)
+        if rc_rd == 0 and isinstance(pos_before, dict) and pos_before.get("ok"):
+            orig_pos = pos_before.get("pos")
+            try:
+                for scroll_pos in ("0.0", "0.18", "0.36", "0.54", "0.72", "0.90", "1.0"):
+                    if len(deleted) >= max_delete:
+                        break
+                    if deleted or attempted_rows > 0:
+                        yield_reason = _should_yield_delete_batch(root, opts, batch_started_at)
+                        if yield_reason:
+                            return 0, json.dumps(
+                                {
+                                    "status": "yielded",
+                                    "deleted_count": len(deleted),
+                                    "deleted": deleted,
+                                    "detail": yield_reason,
+                                },
+                                ensure_ascii=False,
+                            )
+                    rc_sc, sc_data, _ = _run_gemini_allow_json(["--sidebar-scroll", scroll_pos], timeout_s=5.0)
+                    if rc_sc != 0 or not sc_data.get("ok"):
+                        break
+                    time.sleep(0.18)
+                    for _pass_idx in range(3):
+                        if len(deleted) >= max_delete:
+                            break
+                        rc_ls2, ls_data2, _ = _run_gemini_allow_json(["--list-sidebar"], timeout_s=30.0)
+                        if rc_ls2 != 0 or not ls_data2.get("ok"):
+                            break
+                        pass_rows = ls_data2.get("rows") or []
+                        if not pass_rows:
+                            break
+                        early_ret2, deleted_in_pass = _delete_matching_rows_in_snapshot(pass_rows)
+                        if early_ret2 is not None:
+                            return early_ret2
+                        if deleted_in_pass <= 0:
+                            break
+            finally:
+                if orig_pos is not None:
+                    _run_gemini_allow_json(["--sidebar-scroll", str(orig_pos)], timeout_s=5.0)
+
     return 0, json.dumps(
         {
             "status": "deleted",

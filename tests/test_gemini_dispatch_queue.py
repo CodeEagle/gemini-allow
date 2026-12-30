@@ -7488,6 +7488,64 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                 self.assertEqual(done_job["batch_deleted_total"], 4)
                 self.assertEqual(done_job["result"]["deleted_count"], 4)
 
+    def test_native_ax_batch_delete_sweeps_sidebar_scroll_positions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            with mock.patch.dict(os.environ, {"GEMINI_DISPATCH_STATE_DIR": str(state_dir)}):
+                q.ensure_dirs(q.queue_root())
+                current_pos = {"val": 0.0}
+                scroll_calls: list[str] = []
+                deleted_cids: list[str] = []
+                remaining = {
+                    0.0: [
+                        {"conversation_id": "c_mgmt", "raw_label": "[管理] Main", "title": "[管理] Main"},
+                        {"conversation_id": "c_act", "raw_label": "[进行中][Proj]Active", "title": "[进行中][Proj]Active"},
+                    ],
+                    0.36: [
+                        {"conversation_id": "c_deep1", "raw_label": "[已完成][Proj]Deep1", "title": "[已完成][Proj]Deep1"},
+                        {"conversation_id": "c_blk", "raw_label": "[阻塞][Proj]Blocked", "title": "[阻塞][Proj]Blocked"},
+                    ],
+                    0.72: [
+                        {"conversation_id": "c_deep2", "raw_label": "[已废弃][Proj]Deep2", "title": "[已废弃][Proj]Deep2"},
+                    ],
+                }
+
+                def fake_allow_json(args, timeout_s=60.0):
+                    if args and args[0] == "--list-sidebar":
+                        return 0, {"ok": True, "rows": list(remaining.get(round(current_pos["val"], 2), []))}, ""
+                    if args[:1] == ["--sidebar-scroll"] and len(args) >= 2:
+                        if args[1] == "read":
+                            return 0, {"ok": True, "pos": current_pos["val"]}, ""
+                        scroll_calls.append(args[1])
+                        current_pos["val"] = float(args[1])
+                        return 0, {"ok": True, "pos": current_pos["val"]}, ""
+                    if args and args[0] == "--ax-delete":
+                        cid = args[args.index("--conv-id") + 1]
+                        deleted_cids.append(cid)
+                        pos_k = round(current_pos["val"], 2)
+                        remaining[pos_k] = [r for r in remaining.get(pos_k, []) if r["conversation_id"] != cid]
+                        return 0, {"ok": True, "conversation_id": cid}, ""
+                    return 1, {"ok": False}, ""
+
+                dl_job = {
+                    "id": "q_del_sweep",
+                    "kind": "delete",
+                    "prefixes": ["[已完成]", "[已废弃]"],
+                    "max_delete": 50,
+                }
+                with mock.patch.object(q, "_run_gemini_allow_json", side_effect=fake_allow_json), \
+                     mock.patch.object(q, "_run_gemini_allow_with_focus_policy", side_effect=lambda a, j, timeout_s=45.0: (*fake_allow_json(a, timeout_s), False)), \
+                     mock.patch.object(q, "_should_yield_delete_batch", return_value=""):
+                    rc, payload = q.native_ax_delete_executor(dl_job, q.Options(use_guard=False, backend="native-ax"))
+                self.assertEqual(rc, 0, payload)
+                res = json.loads(payload)
+                self.assertEqual(res["status"], "deleted")
+                self.assertEqual(res["deleted_count"], 2)
+                self.assertEqual(deleted_cids, ["c_deep1", "c_deep2"])
+                self.assertEqual(current_pos["val"], 0.0)
+                self.assertIn("0.36", scroll_calls)
+                self.assertIn("0.72", scroll_calls)
+
 
 if __name__ == "__main__":
     unittest.main()
