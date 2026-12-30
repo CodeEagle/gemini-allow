@@ -3045,7 +3045,7 @@ private let structRule1Patterns: [NSRegularExpression] = [
 ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive, .dotMatchesLineSeparators]) }
 
 private let structLocalSubjectPattern = #"(?:本机|本地|桌面端|Mac|工作区|工作目录|本地目录|本地文件夹|文件夹连接|Connected\s+Folder|local\s+(?:tools?|workspace|files?|terminal|shell|env(?:ironment)?|bridge|client|device)|仓库目录|文件系统|终端通道|终端工具|执行通道|执行环境|连接管道|工具连接|工具通道|客户端连接|本地桥接|执行桥接|本地设备|本地工具|云端\s*Linux\s*环境)"#
-private let structDisconnectedStatePattern = #"(?:未挂载|未连接|未绑定|未就绪|未接通|未在线|不在本机|没有挂载|没有连接|没有本地.{0,8}权限|已断开|仍断开|处于断开|刚断开|刚刚断开|休眠断开|流断开|连接断开|通道断开|桥接断开|出现.{0,6}断开|发生.{0,6}断开|断连|已离线|处于离线|通道离线|连接离线|设备离线|客户端离线|桥接离线|已脱落|脱落|已掉线|掉线|不可用|不可达|不可访问|无法访问|无法读写|无法直接访问|无法调用本地|无法执行本地|已关闭|已失效|已到期|已过期|已中断|纯云端|仅云端|云端模式|云端环境|路由到了云端|脱离本机|REMOTE_TOOL_DEVICE_UNREACHABLE|Client\s+stream\s+disconnected|device\s+unreachable|offline|disconnected|not\s+connected)"#
+private let structDisconnectedStatePattern = #"(?:未挂载|未连接|未绑定|未就绪|未接通|未在线|不在本机|没有挂载|没有连接|没有本地.{0,8}权限|已断开|仍断开|处于断开|刚断开|刚刚断开|暂时断开|临时断开|刚.{0,4}断开|休眠断开|流断开|连接断开|通道断开|桥接断开|出现.{0,6}断开|发生.{0,6}断开|断连|已离线|处于离线|通道离线|连接离线|设备离线|客户端离线|桥接离线|已脱落|脱落|已掉线|掉线|不可用|不可达|不可访问|无法访问|无法读写|无法直接访问|无法调用本地|无法执行本地|已关闭|已失效|已到期|已过期|已中断|纯云端|仅云端|云端模式|云端环境|路由到了云端|脱离本机|REMOTE_TOOL_DEVICE_UNREACHABLE|Client\s+stream\s+disconnected|device\s+unreachable|offline|disconnected|not\s+connected)"#
 private let structRemoteStreamDisconnectedRegex = try? NSRegularExpression(
     pattern: #"(?:REMOTE_TOOL_DEVICE_UNREACHABLE|Client\s+stream\s+disconnected)"#,
     options: [.caseInsensitive]
@@ -3153,6 +3153,7 @@ private let assistantReconnectCtaPatterns: [NSRegularExpression] = [
 ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive, .dotMatchesLineSeparators]) }
 
 func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason: String?, blockedByQuota: Bool) {
+    let tail600 = txt.count > 600 ? String(txt.suffix(600)) : txt
     let tail900 = txt.count > 900 ? String(txt.suffix(900)) : txt
     let tail400 = txt.count > 400 ? String(txt.suffix(400)) : txt
     let tail240 = txt.count > 240 ? String(txt.suffix(240)) : txt
@@ -3181,16 +3182,16 @@ func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason:
         }
     }
 
-    // 末尾最后 1~3 个非空行剥离空白、引号括号标点及首尾 Markdown 粗体/反引号修饰后精确等于重连指令
+    // 末尾最后 1~4 个非空有效行剥离定时页脚、空白、引号括号标点及首尾 Markdown 粗体/反引号修饰后精确等于重连指令
     let standaloneReconnectLines: Set<String> = [
         "重新上线", "重连上线", "重新连接上线", "客户端重新连接", "reconnect client"
     ]
-    let nonEmptyTailLines = tail400
+    let nonEmptyTailLines = tail600
         .components(separatedBy: .newlines)
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .map { stripScheduledActionFooterFromLine($0) }
         .filter { !$0.isEmpty }
     let mdTrimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*_`「」“”\"'『』【】。.!！:：-—•"))
-    for rawLine in nonEmptyTailLines.suffix(3).reversed() {
+    for rawLine in nonEmptyTailLines.suffix(4).reversed() {
         let stripped = rawLine.trimmingCharacters(in: mdTrimChars)
         if standaloneReconnectLines.contains(stripped.lowercased()) {
             return ("assistant:standalone-reconnect | \(stripped)", false)
@@ -3257,6 +3258,46 @@ func isMessageFooterOrMetadataRow(rowTexts: [String], hasAllowOrDenyButton: Bool
         }
     }
     return false
+}
+
+func filterSubstantiveRowTexts(_ rowTexts: [String]) -> [String] {
+    var out: [String] = []
+    for raw in rowTexts {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { continue }
+        if isMessageFooterOrMetadataRow(rowTexts: [t], hasAllowOrDenyButton: false) {
+            continue
+        }
+        out.append(t)
+    }
+    return out
+}
+
+func stripScheduledActionFooterFromLine(_ line: String) -> String {
+    let cleaned = line
+        .replacingOccurrences(of: "\u{00a0}", with: " ")
+        .replacingOccurrences(of: "\u{fffc}", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !cleaned.isEmpty else { return "" }
+    if firstRegexMatch(scheduledActionFooterRegex, in: cleaned) != nil {
+        let cues = ["重新上线", "重连上线", "重新连接上线", "客户端重新连接", "reconnect client"]
+        let mdTrim = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*_`「」“”\"'『』【】。.!！:：-—•"))
+        for cue in cues {
+            let trimmedLead = cleaned.trimmingCharacters(in: mdTrim)
+            if trimmedLead.lowercased().hasPrefix(cue.lowercased()) {
+                let after = trimmedLead.dropFirst(cue.count)
+                if after.isEmpty || after.first?.isWhitespace == true || after.first == "，" || after.first == "," {
+                    return String(trimmedLead.prefix(cue.count))
+                }
+            }
+        }
+        if isMessageFooterOrMetadataRow(rowTexts: [cleaned], hasAllowOrDenyButton: false) {
+            return ""
+        }
+    } else if isMessageFooterOrMetadataRow(rowTexts: [cleaned], hasAllowOrDenyButton: false) {
+        return ""
+    }
+    return cleaned
 }
 
 // 两阶段快速扫描：
@@ -3678,15 +3719,16 @@ func scanWindow(
                     }
                     checkButton(btnEl, ident: btnId, inMessageRow: true, checkAllow: false)
                 }
-                if textRowsChecked < 12 && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError && (!rowTexts.isEmpty || hasSubstantiveBtnText) {
+                let substantiveTexts = filterSubstantiveRowTexts(rowTexts)
+                if textRowsChecked < 12 && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError && (!substantiveTexts.isEmpty || hasSubstantiveBtnText) {
                     textRowsChecked += 1
                     result.textRowsChecked += 1
-                    if rowTexts.count > 1 {
-                        let joined = rowTexts.reversed().joined(separator: " ")
+                    if substantiveTexts.count > 1 {
+                        let joined = substantiveTexts.reversed().joined(separator: "\n")
                         matchTextForError(joined)
                     }
                     if !result.hasDenyError && (result.errorReason == nil || (assistantReconnectEnabled && result.assistantReconnectReason == nil)) {
-                        for txt in rowTexts {
+                        for txt in substantiveTexts {
                             matchTextForError(txt)
                             if result.hasDenyError || (result.errorReason != nil && (!assistantReconnectEnabled || result.assistantReconnectReason != nil)) { break }
                         }
@@ -11405,6 +11447,8 @@ var pendingRemoteReconnectConvIds: Set<String> = []
 var pendingRemoteReconnectSince: [String: Date] = [:]
 var pendingAssistantReconnectConvIds: Set<String> = []
 var pendingAssistantReconnectSince: [String: Date] = [:]
+var pendingReconnectLastArmedAt: [String: Date] = [:]
+var lastSidebarScrollForReconnectAt: [String: Date] = [:]
 var prevIgnoreQuotaLogged: Bool? = nil
 var lastQuotaStateResyncAt: Date = .distantPast
 var lastRemoteReconnectInspect: [String: Date] = [:]
@@ -11535,6 +11579,35 @@ func selectCrossWindowReconnectPriority(
         return 0
     } else if !isTerminalChat && watermarkEligible && !recentStreamDefer && (hasBadge || hasReconnectWatermark) {
         return hasBadge ? 0 : 1
+    }
+    return nil
+}
+
+func shouldDeferClearingCurrentWindowReconnect(
+    hasPendingRec: Bool,
+    armedAt: Date?,
+    now: Date,
+    minSettleSec: TimeInterval = 2.5
+) -> Bool {
+    guard hasPendingRec, let armed = armedAt else { return false }
+    return now.timeIntervalSince(armed) < minSettleSec
+}
+
+func shouldScrollSidebarForPendingReconnect(
+    selectedReconnectNil: Bool,
+    pendingCids: Set<String>,
+    visibleCids: Set<String>,
+    currentSid: String?,
+    lastScrollByCid: [String: Date],
+    now: Date,
+    cooldownSec: TimeInterval = 25.0
+) -> String? {
+    guard selectedReconnectNil else { return nil }
+    for cid in pendingCids.sorted() {
+        if let cur = currentSid, cid == cur { continue }
+        if visibleCids.contains(cid) { continue }
+        if let last = lastScrollByCid[cid], now.timeIntervalSince(last) < cooldownSec { continue }
+        return cid
     }
     return nil
 }
@@ -13951,6 +14024,65 @@ func runEventsSelfTest() -> Bool {
             && matchMgmtRelayTrigger(latestUserText: "请帮我检查一下今天为什么一键relay有点慢，能不能优化一下呢？需要超过三十六个字符") == nil
             && matchMgmtRelayTrigger(latestUserText: "继续") == nil,
         "E63 matchMgmtRelayTrigger 精准识别短口令且严格拦截长讨论文本"
+    )
+
+    let schedFooterLine = "巡检推进 BitDance 自动循环优化 ran on December 30 at 21:28\u{00a0}\u{fffc}"
+    let filteredRows = filterSubstantiveRowTexts([
+        schedFooterLine,
+        "此任务的关联文件夹已备份，24 小时内有效。",
+        "已完成只读核查。\n\n重新上线",
+    ])
+    let cueMultiLine = matchAssistantReconnectCue("已完成只读核查。\n\n重新上线\n\(schedFooterLine)", isRemoteSynced: false)
+    let cueInlineJoined = matchAssistantReconnectCue("已完成只读核查。\n重新上线 \(schedFooterLine)", isRemoteSynced: false)
+    let cueTempDisconnect = matchAssistantReconnectCue("本机这轮刚暂时断开连接，请重连继续。", isRemoteSynced: false)
+    let cuePlainFooter = matchAssistantReconnectCue(schedFooterLine, isRemoteSynced: false)
+    check(
+        filteredRows.count == 1
+            && filteredRows.first == "已完成只读核查。\n\n重新上线"
+            && cueMultiLine.reason?.hasPrefix("assistant:standalone-reconnect") == true
+            && cueInlineJoined.reason?.hasPrefix("assistant:standalone-reconnect") == true
+            && cueTempDisconnect.reason?.hasPrefix("assistant:local-disconnect") == true
+            && cuePlainFooter.reason == nil,
+        "E64 过滤定时任务页脚污染后精准命中重新上线与暂时断开连接，且不对纯定时页脚误触发"
+    )
+
+    check(
+        shouldDeferClearingCurrentWindowReconnect(hasPendingRec: true, armedAt: t0, now: t0.addingTimeInterval(0.8))
+            && !shouldDeferClearingCurrentWindowReconnect(hasPendingRec: true, armedAt: t0, now: t0.addingTimeInterval(3.0))
+            && !shouldDeferClearingCurrentWindowReconnect(hasPendingRec: false, armedAt: t0, now: t0.addingTimeInterval(0.5))
+            && !shouldDeferClearingCurrentWindowReconnect(hasPendingRec: true, armedAt: nil, now: t0),
+        "E65 当前窗口在 2.5s 渲染宽限期内不提前清除 pending 重连事件，超时后正常放行"
+    )
+
+    let offPicked = shouldScrollSidebarForPendingReconnect(
+        selectedReconnectNil: true,
+        pendingCids: ["sidebar.conversation.c_cur", "sidebar.conversation.c_vis", "sidebar.conversation.c_off"],
+        visibleCids: ["sidebar.conversation.c_vis"],
+        currentSid: "sidebar.conversation.c_cur",
+        lastScrollByCid: [:],
+        now: t0
+    )
+    let offCooldown = shouldScrollSidebarForPendingReconnect(
+        selectedReconnectNil: true,
+        pendingCids: ["sidebar.conversation.c_off"],
+        visibleCids: [],
+        currentSid: nil,
+        lastScrollByCid: ["sidebar.conversation.c_off": t0],
+        now: t0.addingTimeInterval(5.0)
+    )
+    let offAfterCd = shouldScrollSidebarForPendingReconnect(
+        selectedReconnectNil: true,
+        pendingCids: ["sidebar.conversation.c_off"],
+        visibleCids: [],
+        currentSid: nil,
+        lastScrollByCid: ["sidebar.conversation.c_off": t0],
+        now: t0.addingTimeInterval(26.0)
+    )
+    check(
+        offPicked == "sidebar.conversation.c_off"
+            && offCooldown == nil
+            && offAfterCd == "sidebar.conversation.c_off",
+        "E66 离屏 pending 重连事件能识别被滚动隐藏的会话并严格遵守冷却"
     )
 
     if failures.isEmpty {
@@ -16603,6 +16735,7 @@ while true {
                     continue
                 }
                 pendingRemoteReconnectConvIds.insert(cid)
+                pendingReconnectLastArmedAt[cid] = loopNow
                 inspectedReconnectWatermark.removeValue(forKey: cid)
                 lastRemoteReconnectInspect.removeValue(forKey: cid)
                 remoteReconnectUnloadedRetry.removeValue(forKey: cid)
@@ -16612,6 +16745,7 @@ while true {
                     let byteSize = metaObserver.watermarksBySidebarId[cid]?.latestByteSize ?? 0
                     if !isRecentAllowSelfEcho(sidebarId: cid, byteSize: byteSize, now: loopNow) {
                         pendingAssistantReconnectConvIds.insert(cid)
+                        pendingReconnectLastArmedAt[cid] = loopNow
                         lastRemoteReconnectInspect.removeValue(forKey: cid)
                     }
                 }
@@ -16641,6 +16775,9 @@ while true {
         for (cid, ts) in pendingRemoteReconnectSince where loopNow.timeIntervalSince(ts) > 300.0 {
             pendingRemoteReconnectConvIds.remove(cid)
             pendingRemoteReconnectSince.removeValue(forKey: cid)
+            if !pendingAssistantReconnectConvIds.contains(cid) {
+                pendingReconnectLastArmedAt.removeValue(forKey: cid)
+            }
         }
         for cid in pendingRemoteReconnectConvIds where pendingRemoteReconnectSince[cid] == nil {
             pendingRemoteReconnectSince[cid] = loopNow
@@ -16648,6 +16785,9 @@ while true {
         for (cid, ts) in pendingAssistantReconnectSince where loopNow.timeIntervalSince(ts) > 300.0 {
             pendingAssistantReconnectConvIds.remove(cid)
             pendingAssistantReconnectSince.removeValue(forKey: cid)
+            if !pendingRemoteReconnectConvIds.contains(cid) {
+                pendingReconnectLastArmedAt.removeValue(forKey: cid)
+            }
         }
         for cid in pendingAssistantReconnectConvIds where pendingAssistantReconnectSince[cid] == nil {
             pendingAssistantReconnectSince[cid] = loopNow
@@ -16992,6 +17132,7 @@ while true {
                                     pendingRemoteReconnectSince.removeValue(forKey: sid)
                                     pendingAssistantReconnectConvIds.remove(sid)
                                     pendingAssistantReconnectSince.removeValue(forKey: sid)
+                                    pendingReconnectLastArmedAt.removeValue(forKey: sid)
                                     remoteReconnectUnloadedRetry.removeValue(forKey: sid)
                                     inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
                                 }
@@ -17020,11 +17161,26 @@ while true {
                                 assistantReconnectReason: scan.assistantReconnectReason,
                                 expectsAssistantTurn: expectsAssist
                             )
-                            if !hadTransientFail && (didReconnectNow || curReady) {
+                            let deferClear = !didReconnectNow
+                                && !hadTransientFail
+                                && scan.assistantReconnectReason == nil
+                                && shouldDeferClearingCurrentWindowReconnect(
+                                    hasPendingRec: hasPendingRec,
+                                    armedAt: pendingReconnectLastArmedAt[sid],
+                                    now: now
+                                )
+                            if !hadTransientFail && !deferClear && (didReconnectNow || curReady) {
+                                if hasPendingRec && !didReconnectNow {
+                                    let curAssistTailDbg = (scan.assistantReconnectReason == nil && !scan.latestAssistantText.isEmpty)
+                                        ? " assistTail=[\(scan.latestAssistantText.replacingOccurrences(of: "\n", with: " ").suffix(50))]"
+                                        : ""
+                                    log("  重连巡检结果[当前] [\(curKey.prefix(40))] streaming=\(scan.isStreaming) deny=\(scan.hasDenyError) latestUser=[\(scan.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] assistCue=[\(scan.assistantReconnectReason ?? "none")] scrollBtn=\(scan.scrollToBottomButton != nil) textRows=\(scan.textRowsChecked)\(curAssistTailDbg)")
+                                }
                                 pendingRemoteReconnectConvIds.remove(sid)
                                 pendingRemoteReconnectSince.removeValue(forKey: sid)
                                 pendingAssistantReconnectConvIds.remove(sid)
                                 pendingAssistantReconnectSince.removeValue(forKey: sid)
+                                pendingReconnectLastArmedAt.removeValue(forKey: sid)
                                 remoteReconnectUnloadedRetry.removeValue(forKey: sid)
                                 lastRemoteReconnectInspect[sid] = now
                                 inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
@@ -17037,6 +17193,7 @@ while true {
                                     pendingRemoteReconnectSince.removeValue(forKey: sid)
                                     pendingAssistantReconnectConvIds.remove(sid)
                                     pendingAssistantReconnectSince.removeValue(forKey: sid)
+                                    pendingReconnectLastArmedAt.removeValue(forKey: sid)
                                     remoteReconnectUnloadedRetry.removeValue(forKey: sid)
                                     inspectedReconnectWatermark[sid] = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "cur_inspected"
                                 }
@@ -17285,6 +17442,7 @@ while true {
                             pendingRemoteReconnectSince.removeValue(forKey: target.cid)
                             pendingAssistantReconnectConvIds.remove(target.cid)
                             pendingAssistantReconnectSince.removeValue(forKey: target.cid)
+                            pendingReconnectLastArmedAt.removeValue(forKey: target.cid)
                             break
                         }
                         if stillStreamingRec {
@@ -17295,6 +17453,7 @@ while true {
                             if !streamingUserTriggeredReconnect {
                                 pendingRemoteReconnectConvIds.remove(target.cid)
                                 pendingRemoteReconnectSince.removeValue(forKey: target.cid)
+                                pendingReconnectLastArmedAt.removeValue(forKey: target.cid)
                                 remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
                                 inspectedReconnectWatermark[target.cid] = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
                             }
@@ -17303,6 +17462,7 @@ while true {
                             pendingRemoteReconnectSince.removeValue(forKey: target.cid)
                             pendingAssistantReconnectConvIds.remove(target.cid)
                             pendingAssistantReconnectSince.removeValue(forKey: target.cid)
+                            pendingReconnectLastArmedAt.removeValue(forKey: target.cid)
                             remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
                             lastRemoteReconnectInspect[target.cid] = Date()
                             inspectedReconnectWatermark[target.cid] = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
@@ -17323,11 +17483,35 @@ while true {
                                 pendingRemoteReconnectSince.removeValue(forKey: target.cid)
                                 pendingAssistantReconnectConvIds.remove(target.cid)
                                 pendingAssistantReconnectSince.removeValue(forKey: target.cid)
+                                pendingReconnectLastArmedAt.removeValue(forKey: target.cid)
                                 remoteReconnectUnloadedRetry.removeValue(forKey: target.cid)
                                 inspectedReconnectWatermark[target.cid] = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
                             }
                         }
                         continue
+                    } else if selectedReconnect == nil,
+                              now >= postResumeSettleUntil,
+                              canPerformCrossChatSwitch(now: now, lastSwitchAt: lastCrossChatSwitchAt, minGapSec: max(minCrossChatSwitchGapSec, 4.0)),
+                              !shouldYieldToDispatchOrStop() {
+                        let pendingAll = pendingRemoteReconnectConvIds.union(pendingAssistantReconnectConvIds)
+                        let visibleCids = Set(scan.remoteReconnectSessions.map { $0.1 })
+                        if let offscreenCid = shouldScrollSidebarForPendingReconnect(
+                            selectedReconnectNil: true,
+                            pendingCids: pendingAll,
+                            visibleCids: visibleCids,
+                            currentSid: curSid,
+                            lastScrollByCid: lastSidebarScrollForReconnectAt,
+                            now: now
+                        ) {
+                            lastSidebarScrollForReconnectAt[offscreenCid] = now
+                            let curPos = readSidebarScrollPos(in: w) ?? 0.0
+                            if curPos > 0.02, setSidebarScrollPos(in: w, value: 0.0) {
+                                log("RECONNECT_SCROLL 侧栏顶部回卷寻回离屏会话 [\(offscreenCid)] (pos=\(String(format: "%.2f", curPos)) -> 0.00)")
+                                lastCrossChatSwitchAt = Date()
+                                Thread.sleep(forTimeInterval: 0.25)
+                                continue
+                            }
+                        }
                     }
                 }
 
