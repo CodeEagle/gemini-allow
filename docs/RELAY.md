@@ -163,9 +163,9 @@ GEMINI_DISPATCH_STATE_DIR="/Users/<user>/.local/state/gemini-dispatch" \
 除工程 `[Relay]` 轨道外，置顶 `[管理]` 主控会话本身也支持两阶段无损自动换代（状态落盘于 `~/tasks/mgmt_relay/<slug>/`）：
 
 1. **四种触发入口**
-   - **SwiftBar 菜单栏一键触发**：点击菜单内 `🔄 [管理] 一键接力`（显示各 `[管理]` 会话消息条数与体积，超长自动标红/黄）直接入队 Stage-1 交接。
+   - **SwiftBar 菜单栏一键触发**：点击菜单内 `🔄 [管理] 一键接力`（显示各 `[管理]` 会话消息条数、体积与 `⏳定时待迁移(N)` 状态，超长自动标红/黄）直接入队 Stage-1 交接。
    - **聊天短口令触发**：直接在对应 `[管理]` 会话发送 `一键relay`、`管理接力` 或 `/relay`（<=36 字，`gemini-allow` 守护即时识别并触发）。
-   - **CLI / MCP**：运行 `gemini-dispatch-queue mgmt-relay list --no-ui`、`trigger --conv-id <c_...> --title "[管理] ..."`（或调用 `gemini-dispatch` MCP 的 `mgmt_relay` 工具）。
-2. **两阶段无缝交接流程**
-   - **Stage-1（发送交接指令给老会话）**：后台 `send` 任务唤醒老 `[管理]` 会话，要求其整理长期边界到 `base_contract.md`、把最新现场写到 `handoff.md`，并调用 `gemini-dispatch-queue mgmt-relay commit`。
-   - **Stage-2（归档老窗 + 开新置顶窗，不占 `open_cap`）**：`commit` 在单锁内入队延迟重命名老会话为 `[已完成][管理归档] <名称> (Gen N)` 并尝试取消置顶（按 `--keep-history 1` 自动清理更早归档代次），随后拉起携带完整规范、现场快照与 `tracker` 活跃任务的全新 `[管理] <名称>`（Gen `N+1`）并尝试置顶。新窗免受工作区 `open_cap` 与 `worktree_busy` 限制，也不会被全局 worker 的 `--model neon` 强制覆盖。
+   - **CLI / MCP**：运行 `gemini-dispatch-queue mgmt-relay list --no-ui`、`trigger --conv-id <c_...> --title "[管理] ..."`、`mark-schedules-migrated`（或调用 `gemini-dispatch` MCP 的 `mgmt_relay` 工具）。
+2. **两阶段无缝交接流程（含定时任务硬门禁迁移）**
+   - **Stage-1（发送交接与定时导出指令给老会话）**：后台 `send` 任务唤醒老 `[管理]` 会话，要求其整理长期边界到 `base_contract.md`、把最新现场写到 `handoff.md`，并加载 `system:scheduled-actions`（`schedules:*`）仅筛选本会话绑定的定时任务，原样导出至 `schedules.json`（含 `"checked": true` 与原始 `cron`/`condition`/`query`，若无绑定任务亦须写入 `"schedules": []`）并暂停旧任务（严禁在 Stage-1 删除），最后调用 `gemini-dispatch-queue mgmt-relay commit`。
+   - **Stage-2（硬门禁校验 + 归档老窗 + 新窗优先重建并删旧定时任务）**：`commit` 严格校验 `handoff.md` 与 `schedules.json`（仅 `--allow-missing-schedules` 可显式豁免）并落盘不可变快照 `schedules.gen<N>.json`，随后在单锁内入队延迟重命名老会话为 `[已完成][管理归档] <名称> (Gen N)` 并尝试取消置顶（按 `--keep-history 1` 自动清理更早归档代次），并拉起携带完整规范、现场快照、**Priority #0 定时任务清单**与 `tracker` 活跃任务的全新 `[管理] <名称>`（Gen `N+1`）并尝试置顶。Gen `N+1` 接手后须最优先按清单逐条重建 `schedules:create_time_based`、确认拿到 `<NEW_ID>` 后再 `schedules:delete` 清理旧任务，最后执行 `mgmt-relay mark-schedules-migrated --mapping OLD=NEW` 回执闭环。新窗免受工作区 `open_cap` 与 `worktree_busy` 限制，也不会被全局 worker 的 `--model neon` 强制覆盖。

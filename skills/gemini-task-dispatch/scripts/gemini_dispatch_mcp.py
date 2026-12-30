@@ -205,15 +205,15 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "mgmt_relay",
-        "description": "长对话 [管理] 会话一键无损 Relay：支持 list（列出 [管理] 会话与上下文长度）、trigger（发交接指令给老会话并入队换代）及 commit（Gen N 归档取消置顶 + 拉起全新 Gen N+1）。",
+        "description": "长对话 [管理] 会话一键无损 Relay（含定时任务迁移）：支持 list（列出 [管理] 会话与上下文长度）、trigger（发交接与定时导出指令给老会话）、commit（校验 handoff.md + schedules.json 并归档 Gen N + 拉起 Gen N+1）及 mark-schedules-migrated（登记新旧定时任务 ID 映射回执）。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["list", "trigger", "commit"],
+                    "enum": ["list", "trigger", "commit", "mark-schedules-migrated"],
                     "default": "list",
-                    "description": "子动作：list / trigger / commit",
+                    "description": "子动作：list / trigger / commit / mark-schedules-migrated",
                 },
                 "conv_id": {"type": "string", "description": "目标 [管理] 会话 ID（c_...）"},
                 "title": {"type": "string", "description": "目标 [管理] 会话完整标题（必须以 [管理] 开头）"},
@@ -228,6 +228,20 @@ TOOLS: list[dict[str, Any]] = [
                 "delay_sec": {"type": "number", "default": 15.0, "description": "归档旧窗口前延迟秒数（默认 15.0）"},
                 "no_ui": {"type": "boolean", "default": False, "description": "list 时仅读本地快照/SQLite，不唤醒 Gemini.app UI"},
                 "source": {"type": "string", "default": "mcp", "description": "触发来源标记"},
+                "allow_missing_schedules": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "commit 时是否允许跳过 schedules.json 校验（仅应急/测试使用）",
+                },
+                "generation": {
+                    "type": "integer",
+                    "description": "mark-schedules-migrated 对应的目标代次（如 2）",
+                },
+                "mappings": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "定时任务新旧 ID 映射列表，格式如 [\"old_id=new_id\"]",
+                },
             },
         },
     },
@@ -404,6 +418,13 @@ def _call_mgmt_relay(args: dict[str, Any]) -> dict[str, Any]:
         cmd.extend(["--source", "mcp"])
     if args.get("no_ui"):
         cmd.append("--no-ui")
+    if args.get("allow_missing_schedules"):
+        cmd.append("--allow-missing-schedules")
+    if args.get("generation") is not None:
+        cmd.extend(["--generation", str(int(args["generation"]))])
+    for mp in args.get("mappings") or []:
+        if str(mp).strip():
+            cmd.extend(["--mapping", str(mp).strip()])
     return _run_json_cmd(cmd)
 
 

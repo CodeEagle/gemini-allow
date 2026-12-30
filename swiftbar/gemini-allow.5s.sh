@@ -519,6 +519,19 @@ for st_dir in ("running", "pending"):
         except Exception:
             pass
 
+mgmt_states_by_title = {}
+try:
+    mgmt_relay_root = os.path.join(os.path.expanduser("~"), "tasks", "mgmt_relay")
+    if os.path.isdir(mgmt_relay_root):
+        for ent in os.scandir(mgmt_relay_root):
+            if ent.is_dir():
+                st_obj = read_json(os.path.join(ent.path, "state.json")) or {}
+                st_title = str(st_obj.get("title") or "").strip()
+                if st_title:
+                    mgmt_states_by_title[st_title] = st_obj
+except Exception:
+    pass
+
 mgmt_items = []
 for s in mgmt_raw:
     cid = str(s.get("conversation_id") or "").strip().replace("sidebar.conversation.", "", 1)
@@ -533,8 +546,14 @@ for s in mgmt_raw:
         sev, icon = "orange", "🟡"
     else:
         sev, icon = "green", "🟢"
+    st_meta = mgmt_states_by_title.get(title) or {}
+    sched_cnt = int(st_meta.get("schedules_count") or 0)
+    sched_migrated = bool(st_meta.get("schedules_migrated", True))
+    sched_pending = sched_cnt > 0 and (not sched_migrated)
+    if sched_pending and sev == "green":
+        sev, icon = "orange", "🟡"
     busy_flag = (cid in active_relay_cids) or (title in active_relay_titles)
-    mgmt_items.append((sev == "red", eff_cnt, bsum, cid, title, sev, icon, busy_flag))
+    mgmt_items.append((sev == "red", eff_cnt, bsum, cid, title, sev, icon, busy_flag, sched_cnt if sched_pending else 0))
 
 mgmt_items.sort(key=lambda x: (-x[1], -x[2], x[4]))
 if mgmt_items:
@@ -542,14 +561,15 @@ if mgmt_items:
     hdr_col = "red" if any(x[5] == "red" for x in mgmt_items) else ("orange" if long_cnt > 0 else "cyan")
     hdr_hint = f" · 偏长 {long_cnt}" if long_cnt > 0 else ""
     print(f"MGMT|🔄 [管理] 一键接力（{len(mgmt_items)} 个{hdr_hint}） | size=12 color={hdr_col}")
-    for _, eff_cnt, bsum, cid, title, sev, icon, busy_flag in mgmt_items[:12]:
+    for _, eff_cnt, bsum, cid, title, sev, icon, busy_flag, sched_pend_cnt in mgmt_items[:12]:
         mb_str = f" · {bsum / 1_000_000:.1f}MB" if bsum >= 100_000 else ""
+        sched_str = f" · ⏳定时待迁移({sched_pend_cnt})" if sched_pend_cnt > 0 else ""
         safe_title = title.replace('"', "").replace("|", "｜").replace("\n", " ").strip()
         disp_title = clean(title.replace("[管理]", "").strip(), 26)
         if busy_flag:
             print(f"MGMT|--⏳ {disp_title}（接力进行中…） | size=11 color=orange")
         else:
-            print(f'MGMT|--{icon} {disp_title}（{eff_cnt}条{mb_str}）→ 点此接力 | size=11 color={sev} bash="__SELF__" param1=mgmt-relay param2={cid} param3="{safe_title}" terminal=false refresh=true')
+            print(f'MGMT|--{icon} {disp_title}（{eff_cnt}条{mb_str}{sched_str}）→ 点此接力 | size=11 color={sev} bash="__SELF__" param1=mgmt-relay param2={cid} param3="{safe_title}" terminal=false refresh=true')
 else:
     print("MGMT|🔄 [管理] 一键接力（等待守护扫描会话…） | size=11 color=gray")
 PY

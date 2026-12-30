@@ -7603,6 +7603,9 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                 self.assertEqual(send_job["kind"], "send")
                 self.assertEqual(send_job["conversation_id"], "c_mgmt_gen1")
                 self.assertIn("mgmt-relay commit", send_job["prompt"])
+                self.assertIn("schedules.json", send_job["prompt"])
+                self.assertIn("system:scheduled-actions", send_job["prompt"])
+                self.assertIn("严禁在 Stage-1 删除", send_job["prompt"])
 
                 # Same-window dedupe prevents duplicate sends
                 rc_dup, res_dup = q.cmd_mgmt_relay(
@@ -7643,7 +7646,81 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                     encoding="utf-8",
                 )
 
-                # Gen 1 commit: retire Gen 1 with keep_history=1 (no delete yet) + spawn Gen 2
+                # Hard gate: commit MUST fail if schedules.json is missing
+                rc_nosched, res_nosched = q.cmd_mgmt_relay(
+                    argparse.Namespace(
+                        mgmt_action="commit",
+                        conv_id="c_mgmt_gen1",
+                        title="[管理] BitDance",
+                        slug=slug,
+                        dir=str(work_dir),
+                        model="",
+                        keep_history=1,
+                        delay_sec=15.0,
+                    )
+                )
+                self.assertEqual(rc_nosched, 2, res_nosched)
+                self.assertIn("schedules.json not found", res_nosched["error"])
+
+                # Hard gate: commit MUST fail if checked != True or query is empty
+                sched_file = relay_dir / "schedules.json"
+                sched_file.write_text(json.dumps({"checked": False, "schedules": []}), encoding="utf-8")
+                rc_uncheck, res_uncheck = q.cmd_mgmt_relay(
+                    argparse.Namespace(
+                        mgmt_action="commit",
+                        conv_id="c_mgmt_gen1",
+                        title="[管理] BitDance",
+                        slug=slug,
+                        dir=str(work_dir),
+                        model="",
+                        keep_history=1,
+                        delay_sec=15.0,
+                    )
+                )
+                self.assertEqual(rc_uncheck, 2, res_uncheck)
+                self.assertIn("checked", res_uncheck["error"])
+
+                sched_file.write_text(
+                    json.dumps({"checked": True, "schedules": [{"id": "s1", "title": "巡检", "query": "  "}]}),
+                    encoding="utf-8",
+                )
+                rc_emptyq, res_emptyq = q.cmd_mgmt_relay(
+                    argparse.Namespace(
+                        mgmt_action="commit",
+                        conv_id="c_mgmt_gen1",
+                        title="[管理] BitDance",
+                        slug=slug,
+                        dir=str(work_dir),
+                        model="",
+                        keep_history=1,
+                        delay_sec=15.0,
+                    )
+                )
+                self.assertEqual(rc_emptyq, 2, res_emptyq)
+                self.assertIn("query", res_emptyq["error"])
+
+                # Realistic exported schedule payload (paused on source Gen 1)
+                sched_payload = {
+                    "checked": True,
+                    "source_conv_id": "c_mgmt_gen1",
+                    "source_generation": 1,
+                    "schedules": [
+                        {
+                            "id": "sched_old_1",
+                            "title": "巡检推进 BitDance 自动循环优化",
+                            "type": "time_based",
+                            "cron": "25 * * * *",
+                            "trigger_description": "每小时 25 分左右执行",
+                            "condition": "过去 1 小时是否有新提交或完成波次？",
+                            "query": "只读巡检在途任务与 CI 状态，并推进下一波闭环。",
+                            "timezone": "Asia/Shanghai",
+                            "paused_on_source": True,
+                        }
+                    ],
+                }
+                sched_file.write_text(json.dumps(sched_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+                # Gen 1 commit: retire Gen 1 with keep_history=1 (no delete yet) + spawn Gen 2 with Priority #0 schedule migration
                 rc_c1, res_c1 = q.cmd_mgmt_relay(
                     argparse.Namespace(
                         mgmt_action="commit",
@@ -7661,6 +7738,9 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                 self.assertEqual(res_c1["generation_to"], 2)
                 self.assertEqual(res_c1["archived_title"], "[已完成][管理归档] BitDance (Gen 1)")
                 self.assertEqual(res_c1["delete_job_ids"], [])
+                self.assertEqual(res_c1["schedules_count"], 1)
+                self.assertFalse(res_c1["schedules_migrated"])
+                self.assertTrue((relay_dir / "schedules.gen1.json").is_file())
 
                 rn1 = json.loads(q.job_file(root, "pending", res_c1["rename_job_id"]).read_text(encoding="utf-8"))
                 self.assertEqual(rn1["kind"], "rename")
@@ -7674,8 +7754,47 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                 self.assertTrue(nx1["pin_after_dispatch"])
                 self.assertEqual(nx1.get("model", ""), "")
                 self.assertIn("Gen 2", nx1["prompt"])
+                self.assertIn("## 零、定时任务迁移", nx1["prompt"])
+                self.assertIn("25 * * * *", nx1["prompt"])
+                self.assertIn("过去 1 小时是否有新提交或完成波次？", nx1["prompt"])
+                self.assertIn("只读巡检在途任务与 CI 状态，并推进下一波闭环。", nx1["prompt"])
+                self.assertIn("mark-schedules-migrated", nx1["prompt"])
 
-                # Gen 2 commit with keep_history=1 auto-prunes Gen 1 archived conversation
+                with mock.patch.object(
+                    q,
+                    "_load_mgmt_sessions_raw",
+                    return_value=[{"conversation_id": "c_mgmt_gen2", "title": "[管理] BitDance", "max_idx": 12}],
+                ), mock.patch.object(q, "_read_mgmt_chatstore_stats", return_value={}):
+                    rc_ls, res_ls = q.cmd_mgmt_relay(argparse.Namespace(mgmt_action="list", no_ui=True))
+                self.assertEqual(rc_ls, 0, res_ls)
+                self.assertEqual(res_ls["sessions"][0]["schedules_count"], 1)
+                self.assertFalse(res_ls["sessions"][0]["schedules_migrated"])
+
+                # Receipt after Gen 2 recreates sched_new_2 and deletes sched_old_1
+                rc_mk, res_mk = q.cmd_mgmt_relay(
+                    argparse.Namespace(
+                        mgmt_action="mark-schedules-migrated",
+                        slug=slug,
+                        title="",
+                        conv_id="c_mgmt_gen2",
+                        generation=2,
+                        mapping=["sched_old_1=sched_new_2"],
+                    )
+                )
+                self.assertEqual(rc_mk, 0, res_mk)
+                self.assertTrue(res_mk["schedules_migrated"])
+                self.assertEqual(res_mk["schedules_mapping"], {"sched_old_1": "sched_new_2"})
+                st_after_mk = json.loads((relay_dir / "state.json").read_text(encoding="utf-8"))
+                self.assertTrue(st_after_mk["schedules_migrated"])
+                self.assertEqual(st_after_mk["schedules_mapping"], {"sched_old_1": "sched_new_2"})
+                sched_after_mk = json.loads(sched_file.read_text(encoding="utf-8"))
+                self.assertEqual(sched_after_mk["id_mapping"], {"sched_old_1": "sched_new_2"})
+
+                # Gen 2 commit with 0 bound schedules + keep_history=1 auto-prunes Gen 1 archived conversation
+                sched_file.write_text(
+                    json.dumps({"checked": True, "source_conv_id": "c_mgmt_gen2", "source_generation": 2, "schedules": []}),
+                    encoding="utf-8",
+                )
                 rc_c2, res_c2 = q.cmd_mgmt_relay(
                     argparse.Namespace(
                         mgmt_action="commit",
@@ -7691,10 +7810,15 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                 self.assertEqual(rc_c2, 0, res_c2)
                 self.assertEqual(res_c2["generation_from"], 2)
                 self.assertEqual(res_c2["generation_to"], 3)
+                self.assertEqual(res_c2["schedules_count"], 0)
+                self.assertTrue(res_c2["schedules_migrated"])
                 self.assertEqual(len(res_c2["delete_job_ids"]), 1)
                 dl1 = json.loads(q.job_file(root, "pending", res_c2["delete_job_ids"][0]).read_text(encoding="utf-8"))
                 self.assertEqual(dl1["kind"], "delete")
                 self.assertEqual(dl1["conversation_id"], "c_mgmt_gen1")
+                nx2 = json.loads(q.job_file(root, "pending", res_c2["next_job_id"]).read_text(encoding="utf-8"))
+                self.assertNotIn("## 零、定时任务迁移", nx2["prompt"])
+                self.assertIn("当前绑定定时任务为 `0` 条", nx2["prompt"])
 
     def test_mgmt_relay_dispatch_bypasses_open_cap_and_worktree_busy(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -7724,6 +7848,7 @@ class LogicalWorktreeSeparationAndDualIdTests(unittest.TestCase):
                         model="",
                         keep_history=1,
                         delay_sec=10.0,
+                        allow_missing_schedules=True,
                     )
                 )
                 self.assertEqual(rc_c, 0, res_c)

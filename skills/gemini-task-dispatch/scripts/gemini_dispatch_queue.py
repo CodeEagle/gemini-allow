@@ -5149,14 +5149,70 @@ def _load_mgmt_sessions_raw(*, no_ui: bool = False) -> list[dict[str, Any]]:
     return sessions
 
 
+def _load_and_validate_mgmt_schedules(
+    schedules_path: Path,
+    *,
+    allow_missing: bool = False,
+) -> tuple[bool, list[dict[str, Any]], str]:
+    """Validate and normalize exported Gemini Desktop schedules (`schedules.json`) before Gen N+1 commit."""
+    if not schedules_path.is_file():
+        if allow_missing:
+            return True, [], ""
+        return (
+            False,
+            [],
+            f"schedules.json not found: {schedules_path}. Please load `system:scheduled-actions`, "
+            f"list & pause ONLY this conversation's schedules, export them (or `checked: true, schedules: []` if none) "
+            f"to `{schedules_path}`, and re-run commit.",
+        )
+    try:
+        data = json.loads(schedules_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception as exc:
+        return False, [], f"invalid schedules.json ({schedules_path}): {exc}"
+    if not isinstance(data, dict):
+        return False, [], f"schedules.json must be a JSON object: {schedules_path}"
+    if not allow_missing and data.get("checked") is not True:
+        return False, [], f"schedules.json must set `\"checked\": true`: {schedules_path}"
+    raw_items = data.get("schedules")
+    if not isinstance(raw_items, list):
+        return False, [], f"schedules.json must include a list field `schedules`: {schedules_path}"
+
+    normalized: list[dict[str, Any]] = []
+    for idx, entry in enumerate(raw_items):
+        if not isinstance(entry, dict):
+            return False, [], f"schedules[{idx}] must be an object in {schedules_path}"
+        sid = str(entry.get("id") or entry.get("schedule_id") or "").strip()
+        stitle = str(entry.get("title") or entry.get("name") or "").strip()
+        squery = str(entry.get("query") or entry.get("prompt") or entry.get("instruction") or "").strip()
+        if not sid and not stitle:
+            return False, [], f"schedules[{idx}] missing non-empty id or title in {schedules_path}"
+        if len(re.sub(r"\s+", "", squery)) < 5:
+            return False, [], f"schedules[{idx}] missing verbatim non-empty query in {schedules_path}"
+        item = dict(entry)
+        item["id"] = sid
+        item["title"] = stitle or sid
+        item["type"] = str(entry.get("type") or "time_based").strip()
+        item["cron"] = str(entry.get("cron") or entry.get("cron_expression") or "").strip()
+        item["trigger_description"] = str(entry.get("trigger_description") or entry.get("schedule_description") or "").strip()
+        item["condition"] = str(entry.get("condition") or "").strip()
+        item["query"] = squery
+        item["timezone"] = str(entry.get("timezone") or "").strip()
+        item["paused_on_source"] = bool(entry.get("paused_on_source", False))
+        item["raw"] = entry.get("raw") if isinstance(entry.get("raw"), dict) else dict(entry)
+        normalized.append(item)
+    return True, normalized, ""
+
+
 def _build_mgmt_relay_stage1_prompt(
     *,
     title: str,
     cid: str,
     slug: str,
+    generation: int,
     relay_dir: Path,
     base_contract_path: Path,
     handoff_path: Path,
+    schedules_path: Path,
     directory: str,
     keep_history: int,
     delay_sec: float,
@@ -5178,7 +5234,7 @@ def _build_mgmt_relay_stage1_prompt(
     return (
         f"# [管理] 会话一键无损接力交接指令（{title}）\n\n"
         "当前管理会话上下文已较长，正在执行「一键 Relay 无损换代」。\n"
-        "**禁止改动任何业务代码或新建开发派发**，请按以下 4 步一次性完成交接：\n\n"
+        "**禁止改动任何业务代码或新建开发派发**，请按以下 5 步一次性完成交接：\n\n"
         f"1. **检查并补充长期铁律 `{base_contract_path}`**：\n"
         "   如果该文件尚不存在或不完整，写入或更新本管理轨道的长期项目边界、仓库与 worktree 布局、"
         "用户偏好、验收标准与派发规范；如已存在且无新增长期规则，保留原有核心条款即可。\n"
@@ -5188,9 +5244,37 @@ def _build_mgmt_relay_stage1_prompt(
         "   - 现存 `[阻塞]` 项及阻塞原因；\n"
         "   - 最近已合入的波次、发布包（Build/Tag）与核心量化结论；\n"
         "   - 尚未决定的用户问题与下一代接手后应立刻核查/推进的事项。\n"
-        "3. **调用以下单条原子交接命令**（不要修改参数）：\n\n"
+        f"3. **检查、完整导出并暂停本会话绑定的全部定时任务（`{schedules_path}`）**：\n"
+        "   - 先展开加载 `system:scheduled-actions`（`retriever:expand_tools` 获取 `schedules:*` 工具），列出当前全部定时任务。\n"
+        f"   - **红线警告**：仅允许筛选**绑定在当前会话（`{cid}` / `{title}`）或属于本管理项目**的定时任务，**严禁触碰、暂停或删除其他项目/会话的定时任务**！\n"
+        f"   - 将本会话绑定的每一条定时任务完整原样写入 `{schedules_path}`（**必须一字不差保留 `id`、`title`、`cron`、`trigger_description`、`condition`（如有）、`query`、`timezone` 及 `raw` 原始字段，禁止缩写或省略**）。\n"
+        "   - 对导出名单中处于启用状态的旧定时任务，在本会话内调用暂停工具（如有 pause/disable 工具）；**严禁在 Stage-1 删除任何定时任务**（若当前工具不支持直接暂停，先将对应项的 `\"paused_on_source\"` 设为 `false`，由新一代在重建成功后再删除旧任务）。\n"
+        "   - 写入 JSON 格式示例（**即使本会话没有任何绑定定时任务，也必须写入 `\"checked\": true` 且 `\"schedules\": []` 的合法 JSON，否则 `commit` 会被门禁拒绝**）：\n\n"
+        "```json\n"
+        "{\n"
+        "  \"checked\": true,\n"
+        f"  \"source_conv_id\": \"{cid}\",\n"
+        f"  \"source_generation\": {generation},\n"
+        f"  \"exported_at\": {int(time.time())},\n"
+        "  \"schedules\": [\n"
+        "    {\n"
+        "      \"id\": \"<schedule_id>\",\n"
+        "      \"title\": \"<原始标题>\",\n"
+        "      \"type\": \"time_based\",\n"
+        "      \"cron\": \"30 * * * *\",\n"
+        "      \"trigger_description\": \"每小时 30 分左右执行\",\n"
+        "      \"condition\": \"<如有条件表达式原样保留>\",\n"
+        "      \"query\": \"<100% 原始完整 query 文本>\",\n"
+        "      \"timezone\": \"Asia/Shanghai\",\n"
+        "      \"paused_on_source\": true,\n"
+        "      \"raw\": {}\n"
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "```\n\n"
+        "4. **调用以下单条原子交接命令**（不要修改参数）：\n\n"
         f"```bash\n{commit_cmd}\n```\n\n"
-        "4. 命令返回 `\"ok\": true` 后，输出不超过 3 行的交接完成摘要即可停止（后台队列会在延迟后自动归档本窗口并拉起新一代 `[管理]` 会话）。\n"
+        "5. 命令返回 `\"ok\": true` 后，输出不超过 3 行的交接完成摘要即可停止（后台队列会在延迟后自动归档本窗口并拉起新一代 `[管理]` 会话）。\n"
     )
 
 
@@ -5203,6 +5287,8 @@ def _build_mgmt_relay_stage2_prompt(
     relay_dir: Path,
     base_contract_text: str,
     handoff_text: str,
+    schedules: list[dict[str, Any]],
+    schedules_path: Path,
     open_tasks_lines: list[str],
     directory: str,
     explicit_model: str,
@@ -5219,9 +5305,47 @@ def _build_mgmt_relay_stage2_prompt(
         if base_contract_text.strip()
         else "（首次交接暂未生成独立 `base_contract.md`，请沿用上方交接快照中的项目边界与派发规范。）"
     )
+    schedule_section = ""
+    if schedules:
+        receipt_base = (
+            f"HOME={shlex.quote(home_dir)} GEMINI_DISPATCH_STATE_DIR={shlex.quote(state_dir)} "
+            f"~/.local/bin/gemini-dispatch-queue mgmt-relay mark-schedules-migrated "
+            f"--slug {shlex.quote(slug)} --generation {next_gen} --mapping <OLD_ID>=<NEW_ID>"
+        )
+        serialized = json.dumps(schedules, ensure_ascii=False, indent=2)
+        if len(serialized.encode("utf-8")) <= 16000:
+            payload_block = f"```json\n{serialized}\n```"
+        else:
+            brief_lines = [
+                f"- `id={s.get('id') or '-'}`, `title={s.get('title') or '-'}`, `cron={s.get('cron') or '-'}`, `trigger_description={s.get('trigger_description') or '-'}`"
+                for s in schedules
+            ]
+            payload_block = (
+                "导出清单体积较大，已摘要如下；**完整一字不差的 `query` 与参数请直接读取 `{}`**：\n{}".format(
+                    schedules_path,
+                    "\n".join(brief_lines),
+                )
+            )
+        prev_gen = max(1, next_gen - 1)
+        schedule_section = (
+            "## 零、定时任务迁移（接手后最优先执行，严禁跳过）\n\n"
+            f"上一代管理会话共导出 **{len(schedules)}** 条待迁移定时任务（快照亦落盘于 `{schedules_path}`）。请立刻按以下 4 步先创建再删旧，保证幂等无丢单：\n"
+            f"1. **幂等排查**：先加载 `system:scheduled-actions`（`schedules:*`）并调用 `schedules:list`；若某条任务在本 Gen {next_gen} 会话内已经重建成功，跳过重复创建。\n"
+            f"2. **原样重建**：在本 Gen {next_gen} 会话内逐条调用 `schedules:create_time_based`（或对应 `schedules:*` 工具），**一字不差还原 `title`、`cron`、`trigger_description`、`condition`（如有）、`query` 与 `timezone` 等参数**。\n"
+            f"3. **先建后删**：**仅当上一步创建成功并拿到 `<NEW_ID>` 后**，才能调用 `schedules:delete(id=\"<OLD_ID>\")`（若无 delete 则用 `schedules:mark_completed`）清理旧 Gen {prev_gen} 的残留定时任务；**严禁误删其他项目/会话的定时任务**！\n"
+            "4. **写入迁移回执**：全部迁移完成后立即执行以下命令登记新旧 ID 映射（每迁移一条附带一个 `--mapping <OLD_ID>=<NEW_ID>`）：\n\n"
+            f"```bash\n{receipt_base}\n```\n\n"
+            "### 待迁移定时任务完整清单\n\n"
+            f"{payload_block}\n\n"
+        )
+        no_sched_note = ""
+    else:
+        no_sched_note = "- 定时任务迁移核验：上一代已完成检查，当前绑定定时任务为 `0` 条，无需重建。\n"
+
     return (
         f"# {title} — Gen {next_gen} 无损接力就位\n\n"
         f"你已从上一代管理会话（`{prev_cid}`，轨道 `{slug}`）无损接棒，工作目录：`{directory}`。\n\n"
+        f"{schedule_section}"
         "## 一、长期项目规范与边界（`base_contract.md`）\n\n"
         f"{contract_section}\n\n"
         "## 二、上一代实时现场交接快照（`handoff.md`）\n\n"
@@ -5229,6 +5353,7 @@ def _build_mgmt_relay_stage2_prompt(
         "## 三、当前 `gemini-task-tracker` 活跃任务快览\n\n"
         f"{open_block}\n\n"
         "## 四、接手要求与下次换代触发方式\n"
+        f"{no_sched_note}"
         "- 如需只读确认进度，先使用 `~/.local/bin/gemini-dispatch-queue status` / `patrol --no-ui` 核对当前状态后向用户简短报到：已就位、摘要当前在途与待决策项。\n"
         "- 若后续对话再次过长，用户可在顶部 SwiftBar 菜单点一键接力、在对话发送「一键relay」，或让你执行：\n"
         f"  `{trigger_cmd}`\n"
@@ -5262,6 +5387,8 @@ def _mgmt_relay_list(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
                 "max_idx": max_idx,
                 "total_bytes": total_bytes,
                 "severity": sev,
+                "schedules_count": int(st.get("schedules_count") or 0),
+                "schedules_migrated": bool(st.get("schedules_migrated", True)),
                 "state_file": str(relay_root / slug / "state.json"),
             }
         )
@@ -5325,6 +5452,7 @@ def _mgmt_relay_trigger(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     state_file = relay_dir / "state.json"
     base_contract_path = relay_dir / "base_contract.md"
     handoff_path = relay_dir / "handoff.md"
+    schedules_path = relay_dir / "schedules.json"
     now = time.time()
     prev_state = read_json(state_file) or {}
     gen = max(1, int(prev_state.get("generation") or 1))
@@ -5346,9 +5474,11 @@ def _mgmt_relay_trigger(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         title=title,
         cid=conv_id,
         slug=slug,
+        generation=gen,
         relay_dir=relay_dir,
         base_contract_path=base_contract_path,
         handoff_path=handoff_path,
+        schedules_path=schedules_path,
         directory=directory,
         keep_history=keep_history,
         delay_sec=delay_sec,
@@ -5421,6 +5551,7 @@ def _mgmt_relay_trigger(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "title": title,
         "generation": gen,
         "relay_dir": str(relay_dir),
+        "schedules_file": str(schedules_path),
     }
 
 
@@ -5432,6 +5563,7 @@ def _mgmt_relay_commit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     model_raw = str(getattr(args, "model", "") or "").strip()
     keep_history = max(0, int(getattr(args, "keep_history", 1) if getattr(args, "keep_history", None) is not None else 1))
     delay_sec = max(5.0, float(getattr(args, "delay_sec", 15.0) if getattr(args, "delay_sec", None) is not None else 15.0))
+    allow_missing_schedules = bool(getattr(args, "allow_missing_schedules", False))
 
     if not slug:
         slug = _mgmt_relay_slug(title) if title else ""
@@ -5464,6 +5596,14 @@ def _mgmt_relay_commit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
     if len(re.sub(r"\s+", "", handoff_text)) < 80:
         return 2, {"ok": False, "action": "mgmt-relay", "subaction": "commit", "error": f"handoff.md too short (<80 non-space chars): {handoff_path}"}
 
+    schedules_path = relay_dir / "schedules.json"
+    sched_ok, schedules, sched_err = _load_and_validate_mgmt_schedules(
+        schedules_path,
+        allow_missing=allow_missing_schedules,
+    )
+    if not sched_ok:
+        return 2, {"ok": False, "action": "mgmt-relay", "subaction": "commit", "error": sched_err}
+
     base_contract_path = relay_dir / "base_contract.md"
     base_contract_text = ""
     if base_contract_path.is_file():
@@ -5484,6 +5624,12 @@ def _mgmt_relay_commit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
 
     gen = max(1, int(prev_state.get("generation") or 1))
     next_gen = gen + 1
+    if schedules_path.is_file():
+        with contextlib.suppress(Exception):
+            (relay_dir / f"schedules.gen{gen}.json").write_text(
+                schedules_path.read_text(encoding="utf-8", errors="replace"),
+                encoding="utf-8",
+            )
     bare = _mgmt_bare_name(title)
     archive_title = f"[已完成][管理归档] {bare} (Gen {gen})"
     now = time.time()
@@ -5495,6 +5641,8 @@ def _mgmt_relay_commit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         relay_dir=relay_dir,
         base_contract_text=base_contract_text,
         handoff_text=handoff_text,
+        schedules=schedules,
+        schedules_path=schedules_path,
         open_tasks_lines=open_tasks_lines,
         directory=directory,
         explicit_model=eff_model,
@@ -5536,62 +5684,6 @@ def _mgmt_relay_commit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         add_history(rename_job, "added", f"mgmt-relay {slug} Gen{gen} archive+unpin")
         write_json_atomic(job_file(root, "pending", rename_job_id), rename_job)
 
-        raw_hist = prev_state.get("archived_history")
-        archived_history: list[dict[str, Any]] = [
-            dict(it) for it in (raw_hist if isinstance(raw_hist, list) else []) if isinstance(it, dict)
-        ]
-        archived_history.append(
-            {
-                "generation": gen,
-                "title": archive_title,
-                "conv_id": conv_id,
-                "rename_job_id": rename_job_id,
-                "archived_at": now,
-            }
-        )
-        retained = [it for it in archived_history if not it.get("delete_job_id")]
-        prune_count = max(0, len(retained) - keep_history)
-        for old_item in retained[:prune_count]:
-            old_title = str(old_item.get("title") or "").strip()
-            old_cid = str(old_item.get("conv_id") or "").strip()
-            if not old_title or not DELETABLE_TERMINAL_RE.match(old_title) or _is_protected_mgmt_label(old_title):
-                continue
-            del_job_id = _new_unique_job_id(reserved_ids)
-            del_deps = [rename_job_id] if old_item.get("rename_job_id") == rename_job_id else []
-            del_dedupe = hashlib.sha1(f"mgmt-relay-delete\0{slug}\0{old_item.get('generation')}\0{old_cid}".encode("utf-8")).hexdigest()[:16]
-            del_job: dict[str, Any] = {
-                "version": 1,
-                "kind": "delete",
-                "id": del_job_id,
-                "created_at": now,
-                "priority": DEFAULT_DELETE_PRIORITY,
-                "urgent": False,
-                "title": f"delete:{old_title}",
-                "conversation_id": old_cid,
-                "match_title": old_title,
-                "prefix": "",
-                "prefixes": [],
-                "max_delete": 1,
-                "allow_global_prefix": False,
-                "allow_untagged": False,
-                "allow_retire_mgmt": True,
-                "close_tracker": False,
-                "summary": f"mgmt-relay {slug} prune Gen{old_item.get('generation')}",
-                "dir": "",
-                "owner": f"mgmt-relay:{slug}",
-                "depends_on": del_deps,
-                "dedupe_key": del_dedupe,
-                "attempts": 0,
-                "max_attempts": DEFAULT_MAX_ATTEMPTS,
-                "not_before": now + delay_sec + 10.0,
-                "history": [],
-            }
-            add_history(del_job, "added", f"mgmt-relay {slug} prune Gen{old_item.get('generation')}")
-            write_json_atomic(job_file(root, "pending", del_job_id), del_job)
-            old_item["delete_job_id"] = del_job_id
-            old_item["pruned_at"] = now
-            delete_job_ids.append(del_job_id)
-
         next_job_id = _new_unique_job_id(reserved_ids)
         next_dedupe = hashlib.sha1(f"mgmt-relay-next\0{slug}\0{next_gen}\0{title}".encode("utf-8")).hexdigest()[:16]
         next_job: dict[str, Any] = {
@@ -5624,6 +5716,67 @@ def _mgmt_relay_commit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         add_history(next_job, "added", f"mgmt-relay {slug} spawn Gen{next_gen}")
         write_json_atomic(job_file(root, "pending", next_job_id), next_job)
 
+        raw_hist = prev_state.get("archived_history")
+        archived_history: list[dict[str, Any]] = [
+            dict(it) for it in (raw_hist if isinstance(raw_hist, list) else []) if isinstance(it, dict)
+        ]
+        archived_history.append(
+            {
+                "generation": gen,
+                "title": archive_title,
+                "conv_id": conv_id,
+                "rename_job_id": rename_job_id,
+                "archived_at": now,
+            }
+        )
+        retained = [it for it in archived_history if not it.get("delete_job_id")]
+        prune_count = max(0, len(retained) - keep_history)
+        for old_item in retained[:prune_count]:
+            old_title = str(old_item.get("title") or "").strip()
+            old_cid = str(old_item.get("conv_id") or "").strip()
+            if not old_title or not DELETABLE_TERMINAL_RE.match(old_title) or _is_protected_mgmt_label(old_title):
+                continue
+            del_job_id = _new_unique_job_id(reserved_ids)
+            del_deps = [rename_job_id] if old_item.get("rename_job_id") == rename_job_id else []
+            del_not_before = now + delay_sec + 10.0
+            if schedules and old_cid == conv_id:
+                if next_job_id not in del_deps:
+                    del_deps.append(next_job_id)
+                del_not_before = now + delay_sec + 30.0
+            del_dedupe = hashlib.sha1(f"mgmt-relay-delete\0{slug}\0{old_item.get('generation')}\0{old_cid}".encode("utf-8")).hexdigest()[:16]
+            del_job: dict[str, Any] = {
+                "version": 1,
+                "kind": "delete",
+                "id": del_job_id,
+                "created_at": now,
+                "priority": DEFAULT_DELETE_PRIORITY,
+                "urgent": False,
+                "title": f"delete:{old_title}",
+                "conversation_id": old_cid,
+                "match_title": old_title,
+                "prefix": "",
+                "prefixes": [],
+                "max_delete": 1,
+                "allow_global_prefix": False,
+                "allow_untagged": False,
+                "allow_retire_mgmt": True,
+                "close_tracker": False,
+                "summary": f"mgmt-relay {slug} prune Gen{old_item.get('generation')}",
+                "dir": "",
+                "owner": f"mgmt-relay:{slug}",
+                "depends_on": del_deps,
+                "dedupe_key": del_dedupe,
+                "attempts": 0,
+                "max_attempts": DEFAULT_MAX_ATTEMPTS,
+                "not_before": del_not_before,
+                "history": [],
+            }
+            add_history(del_job, "added", f"mgmt-relay {slug} prune Gen{old_item.get('generation')}")
+            write_json_atomic(job_file(root, "pending", del_job_id), del_job)
+            old_item["delete_job_id"] = del_job_id
+            old_item["pruned_at"] = now
+            delete_job_ids.append(del_job_id)
+
         new_state = {
             "slug": slug,
             "title": title,
@@ -5638,11 +5791,16 @@ def _mgmt_relay_commit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
             "delete_job_ids": delete_job_ids,
             "next_job_id": next_job_id,
             "archived_history": archived_history,
+            "schedules_file": str(schedules_path),
+            "schedules_count": len(schedules),
+            "schedules_migrated": (len(schedules) == 0),
+            "schedules_migrated_at": (now if len(schedules) == 0 else 0),
+            "schedules_mapping": {},
             "updated_at": now,
         }
         write_json_atomic(state_file, new_state)
 
-    log(f"QUEUE mgmt-relay-commit {slug} Gen{gen}->Gen{next_gen} rename={rename_job_id} delete={delete_job_ids} next={next_job_id}")
+    log(f"QUEUE mgmt-relay-commit {slug} Gen{gen}->Gen{next_gen} schedules={len(schedules)} rename={rename_job_id} delete={delete_job_ids} next={next_job_id}")
     return 0, {
         "ok": True,
         "action": "mgmt-relay",
@@ -5655,6 +5813,74 @@ def _mgmt_relay_commit(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         "rename_job_id": rename_job_id,
         "delete_job_ids": delete_job_ids,
         "next_job_id": next_job_id,
+        "schedules_count": len(schedules),
+        "schedules_migrated": (len(schedules) == 0),
+        "schedules_file": str(schedules_path),
+        "state_file": str(state_file),
+    }
+
+
+def _mgmt_relay_mark_schedules_migrated(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
+    slug = str(getattr(args, "slug", "") or "").strip()
+    title = str(getattr(args, "title", "") or "").strip()
+    conv_id = str(getattr(args, "conv_id", "") or getattr(args, "current_conv_id", "") or "").strip().replace("sidebar.conversation.", "", 1)
+    if not slug:
+        slug = _mgmt_relay_slug(title) if title else ""
+    if not slug:
+        return 2, {"ok": False, "action": "mgmt-relay", "subaction": "mark-schedules-migrated", "error": "--slug or --title is required"}
+
+    relay_dir = _mgmt_relay_root() / slug
+    state_file = relay_dir / "state.json"
+    st = read_json(state_file)
+    if not isinstance(st, dict):
+        return 2, {"ok": False, "action": "mgmt-relay", "subaction": "mark-schedules-migrated", "error": f"state.json not found: {state_file}"}
+
+    raw_mappings = getattr(args, "mapping", None) or []
+    parsed_mapping: dict[str, str] = {}
+    existing_map = st.get("schedules_mapping")
+    if isinstance(existing_map, dict):
+        parsed_mapping.update({str(k): str(v) for k, v in existing_map.items()})
+    for item in raw_mappings:
+        raw_str = str(item or "").strip()
+        if "=" not in raw_str:
+            return 2, {"ok": False, "action": "mgmt-relay", "subaction": "mark-schedules-migrated", "error": f"invalid --mapping (expected OLD_ID=NEW_ID): {raw_str!r}"}
+        old_id, new_id = [part.strip() for part in raw_str.split("=", 1)]
+        if not old_id or not new_id:
+            return 2, {"ok": False, "action": "mgmt-relay", "subaction": "mark-schedules-migrated", "error": f"invalid --mapping (empty id): {raw_str!r}"}
+        parsed_mapping[old_id] = new_id
+
+    now = time.time()
+    gen_arg = getattr(args, "generation", None)
+    eff_gen = int(gen_arg) if gen_arg is not None else int(st.get("generation") or 1)
+    updated = dict(st)
+    updated["schedules_migrated"] = True
+    updated["schedules_migrated_at"] = now
+    updated["schedules_mapping"] = parsed_mapping
+    updated["generation"] = eff_gen
+    if conv_id:
+        updated["current_conv_id"] = conv_id
+    updated["updated_at"] = now
+    write_json_atomic(state_file, updated)
+
+    schedules_path = relay_dir / "schedules.json"
+    if schedules_path.is_file():
+        with contextlib.suppress(Exception):
+            sdata = json.loads(schedules_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(sdata, dict):
+                sdata["migrated_to_generation"] = eff_gen
+                sdata["migrated_at"] = now
+                sdata["id_mapping"] = parsed_mapping
+                write_json_atomic(schedules_path, sdata)
+
+    log(f"QUEUE mgmt-relay-schedules-migrated {slug} Gen{eff_gen} mapped={len(parsed_mapping)}")
+    return 0, {
+        "ok": True,
+        "action": "mgmt-relay",
+        "subaction": "mark-schedules-migrated",
+        "slug": slug,
+        "generation": eff_gen,
+        "schedules_migrated": True,
+        "schedules_mapping": parsed_mapping,
         "state_file": str(state_file),
     }
 
@@ -5667,6 +5893,8 @@ def cmd_mgmt_relay(args: argparse.Namespace) -> tuple[int, dict[str, Any]]:
         return _mgmt_relay_trigger(args)
     if sub == "commit":
         return _mgmt_relay_commit(args)
+    if sub == "mark-schedules-migrated":
+        return _mgmt_relay_mark_schedules_migrated(args)
     return 2, {"ok": False, "action": "mgmt-relay", "error": f"unknown mgmt-relay subaction: {sub}"}
 
 
@@ -14066,9 +14294,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     mr = sub.add_parser(
         "mgmt-relay",
-        help="One-click lossless relay for long [管理] conversations: list, trigger Stage-1 handoff, or commit Gen N -> Gen N+1.",
+        help="One-click lossless relay for long [管理] conversations: list, trigger Stage-1 handoff, commit Gen N -> Gen N+1, or mark schedules migrated.",
     )
-    mr.add_argument("mgmt_action", nargs="?", default="list", choices=["list", "trigger", "commit"])
+    mr.add_argument("mgmt_action", nargs="?", default="list", choices=["list", "trigger", "commit", "mark-schedules-migrated"])
     mr.add_argument("--conv-id", "--conversation-id", "--current-conv-id", dest="conv_id", default="", help="Target [管理] conversation ID (c_...).")
     mr.add_argument("--title", default="", help="[管理] conversation title.")
     mr.add_argument("--slug", default="", help="Relay track slug (derived automatically from title when omitted).")
@@ -14078,6 +14306,9 @@ def build_parser() -> argparse.ArgumentParser:
     mr.add_argument("--delay-sec", type=float, default=15.0, help="Delay seconds before archiving old [管理] session (default 15.0).")
     mr.add_argument("--source", default="cli", help="Trigger source label (swiftbar | chat | cli | mcp).")
     mr.add_argument("--no-ui", action="store_true", help="Only read local snapshot/SQLite without waking Gemini.app UI (for list).")
+    mr.add_argument("--allow-missing-schedules", action="store_true", help="Bypass schedules.json requirement on commit (emergency/tests only).")
+    mr.add_argument("--generation", type=int, default=None, help="Target generation number for mark-schedules-migrated.")
+    mr.add_argument("--mapping", action="append", default=None, help="Schedule ID migration pair OLD_ID=NEW_ID (repeatable).")
 
     l = sub.add_parser("list", help="List queued jobs.")
     l.add_argument("--all", action="store_true", help="Include done/failed.")

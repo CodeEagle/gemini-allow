@@ -304,9 +304,9 @@ GEMINI_DISPATCH_STATE_DIR=/Users/lincoln/.local/state/gemini-dispatch \
 ### Workflow G: `[管理]` Conversation One-Click Relay (`mgmt-relay`)
 
 For long-running `[管理]` coordinator conversations, trigger lossless two-stage handoff without code edits (`~/tasks/mgmt_relay/<slug>/`):
-- **Four triggers**: SwiftBar `🔄 [管理] 一键接力` menu item, short chat message `一键relay` / `管理接力` / `/relay` (detected by `gemini-allow`), CLI `gemini-dispatch-queue mgmt-relay list|trigger|commit`, or MCP tool `mgmt_relay`.
-- **Stage 1 (`trigger`)**: Enqueues a `kind="send"` job to instruct the existing `[管理]` chat to update `base_contract.md` + `handoff.md` and run `gemini-dispatch-queue mgmt-relay commit`.
-- **Stage 2 (`commit`)**: Archives Gen `N` via `rename` (`allow_retire_mgmt=True`, `pin_action="unpin"`) to `[已完成][管理归档] <name> (Gen N)`, prunes generations beyond `--keep-history 1`, and spawns Gen `N+1` `[管理] <name>` (`allow_mgmt_title=True`, `pin_after_dispatch=True`, exempt from `open_cap` / `worktree_busy`, preserving default model unless `--model` is passed).
+- **Four triggers**: SwiftBar `🔄 [管理] 一键接力` menu item, short chat message `一键relay` / `管理接力` / `/relay` (detected by `gemini-allow`), CLI `gemini-dispatch-queue mgmt-relay list|trigger|commit|mark-schedules-migrated`, or MCP tool `mgmt_relay`.
+- **Stage 1 (`trigger`)**: Enqueues a `kind="send"` job to instruct the existing `[管理]` chat to update `base_contract.md` + `handoff.md`, export & pause ONLY its own `system:scheduled-actions` (`schedules:*`) schedules verbatim into `schedules.json` (or `{"checked": true, "schedules": []}`), and run `gemini-dispatch-queue mgmt-relay commit`.
+- **Stage 2 (`commit`)**: Validates `handoff.md` and `schedules.json` (override with `--allow-missing-schedules` only in emergencies), snapshots `schedules.gen<N>.json`, archives Gen `N` via `rename` (`allow_retire_mgmt=True`, `pin_action="unpin"`) to `[已完成][管理归档] <name> (Gen N)`, prunes generations beyond `--keep-history 1`, and spawns Gen `N+1` `[管理] <name>` (`allow_mgmt_title=True`, `pin_after_dispatch=True`, exempt from `open_cap` / `worktree_busy`, preserving default model unless `--model` is passed). When schedules are present, Gen `N+1` recreates them first via `schedules:create_time_based`, then deletes Gen `N` IDs via `schedules:delete`, and stamps `mgmt-relay mark-schedules-migrated --mapping OLD=NEW`.
 
 ## 4. Safety Guardrails
 

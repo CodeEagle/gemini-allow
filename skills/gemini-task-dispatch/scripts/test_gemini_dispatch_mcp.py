@@ -204,6 +204,44 @@ class GeminiDispatchMCPTests(unittest.TestCase):
             self.assertEqual(calls[-1][calls[-1].index("--conv-id") + 1], "c_mgmt1")
             self.assertEqual(calls[-1][calls[-1].index("--source") + 1], "mcp")
 
+            r_mr_commit = mcp.handle_request({
+                "jsonrpc": "2.0",
+                "id": 18,
+                "method": "tools/call",
+                "params": {
+                    "name": "mgmt_relay",
+                    "arguments": {
+                        "action": "commit",
+                        "slug": "bitdance",
+                        "conv_id": "c_mgmt1",
+                        "title": "[管理] BitDance",
+                        "allow_missing_schedules": True,
+                    },
+                },
+            })
+            self.assertFalse(r_mr_commit["result"].get("isError", False))
+            self.assertIn("commit", calls[-1])
+            self.assertIn("--allow-missing-schedules", calls[-1])
+
+            r_mr_mark = mcp.handle_request({
+                "jsonrpc": "2.0",
+                "id": 19,
+                "method": "tools/call",
+                "params": {
+                    "name": "mgmt_relay",
+                    "arguments": {
+                        "action": "mark-schedules-migrated",
+                        "slug": "bitdance",
+                        "generation": 2,
+                        "mappings": ["s_old=s_new"],
+                    },
+                },
+            })
+            self.assertFalse(r_mr_mark["result"].get("isError", False))
+            self.assertIn("mark-schedules-migrated", calls[-1])
+            self.assertEqual(calls[-1][calls[-1].index("--generation") + 1], "2")
+            self.assertEqual(calls[-1][calls[-1].index("--mapping") + 1], "s_old=s_new")
+
     def test_unknown_tool_missing_arg_and_subprocess_env(self) -> None:
         unk = mcp.handle_request({"jsonrpc": "2.0", "id": 20, "method": "tools/call", "params": {"name": "nope", "arguments": {}}})
         self.assertEqual(unk["error"]["code"], -32601)
