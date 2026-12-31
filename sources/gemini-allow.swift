@@ -10393,11 +10393,19 @@ func nativeDispatchTaskAX(
     var activeWindow = window
     dismissStaleDialogsAX(axApp: axApp, geminiPID: app.processIdentifier, window: activeWindow)
 
-    if !isSecondary && hasComposerDraftAX(in: activeWindow) {
-        return ["ok": false, "status": "deferred_user_draft", "code": "deferred_user_draft", "error": "unsent user draft in composer"]
-    }
     var rowsBefore = listSidebarRowsAX(in: activeWindow)
     let parentRowId = rowsBefore.first(where: { $0.selected })?.id
+    let hadInitialDraft = !isSecondary && hasComposerDraftAX(in: activeWindow)
+    let frontBidDispatch = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+    let geminiFrontDispatch = (frontBidDispatch == (app.bundleIdentifier ?? "")) || targetBundleIds.contains(frontBidDispatch)
+    if !isSecondary && shouldBlockCrossChatForDraft(
+        hasDraft: hadInitialDraft,
+        isSelectedExistingConversation: parentRowId != nil,
+        isGeminiFrontmost: geminiFrontDispatch,
+        userHIDIdleSec: currentUserHIDIdleSeconds()
+    ) {
+        return ["ok": false, "status": "deferred_user_draft", "code": "deferred_user_draft", "error": "unsent user draft in composer"]
+    }
     var beforeIds = Set(rowsBefore.map { $0.id })
     for w in listChatWindowsAX(in: axApp) where !CFEqual(w, activeWindow) {
         beforeIds.formUnion(listSidebarRowsAX(in: w).map { $0.id })
@@ -10482,7 +10490,7 @@ func nativeDispatchTaskAX(
 
     func waitForComposerReadyAX(timeoutSec: Double) -> Bool {
         return axWaitUntil(timeoutSec: timeoutSec, intervalMs: 60) {
-            if windowHasComposerReadyAX(activeWindow) {
+            if (!hadInitialDraft || !hasComposerDraftAX(in: activeWindow)) && windowHasComposerReadyAX(activeWindow) {
                 return true
             }
             // New Chat（尤其经 AXMenuBar 触发时）可能切换或新开另一个聊天窗口，实时从 axApp 刷新窗口引用
@@ -10525,6 +10533,10 @@ func nativeDispatchTaskAX(
     guard composerAppeared else {
         restoreParentIfNeeded()
         return ["ok": false, "status": "failed", "code": "ax_failed", "error": "new chat composer did not appear"]
+    }
+    if hasComposerDraftAX(in: activeWindow) {
+        restoreParentIfNeeded()
+        return ["ok": false, "status": "deferred_user_draft", "code": "deferred_user_draft", "error": "unsent user draft in composer after New Chat"]
     }
 
     // 2. 切换到 Task 模式（对齐 geminidock startNewTask，含菜单栏兜底与残留文件夹芯片清理）
@@ -11900,6 +11912,19 @@ func isDeepLinkSwitchMatched(
 func currentUserHIDIdleSeconds() -> TimeInterval {
     let anyInput = CGEventType(rawValue: UInt32.max)!
     return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: anyInput)
+}
+
+func shouldBlockCrossChatForDraft(
+    hasDraft: Bool,
+    isSelectedExistingConversation: Bool,
+    isGeminiFrontmost: Bool,
+    userHIDIdleSec: TimeInterval,
+    activeTypingGraceSec: TimeInterval = 20.0
+) -> Bool {
+    guard hasDraft else { return false }
+    if !isSelectedExistingConversation { return true }
+    if isGeminiFrontmost && userHIDIdleSec < activeTypingGraceSec { return true }
+    return false
 }
 
 func openGeminiConversationDeepLinkInBackground(
@@ -14992,6 +15017,15 @@ func runEventsSelfTest() -> Bool {
     check(
         stoppedAutoContinue.blockedByQuota && stoppedAutoContinue.reason == nil,
         "E77 普通手动停止应答继续阻断 autoContinue 结构规则"
+    )
+
+    check(
+        !shouldBlockCrossChatForDraft(hasDraft: false, isSelectedExistingConversation: false, isGeminiFrontmost: true, userHIDIdleSec: 1.0)
+            && shouldBlockCrossChatForDraft(hasDraft: true, isSelectedExistingConversation: false, isGeminiFrontmost: false, userHIDIdleSec: 600.0)
+            && shouldBlockCrossChatForDraft(hasDraft: true, isSelectedExistingConversation: true, isGeminiFrontmost: true, userHIDIdleSec: 5.0)
+            && !shouldBlockCrossChatForDraft(hasDraft: true, isSelectedExistingConversation: true, isGeminiFrontmost: true, userHIDIdleSec: 25.0)
+            && !shouldBlockCrossChatForDraft(hasDraft: true, isSelectedExistingConversation: true, isGeminiFrontmost: false, userHIDIdleSec: 0.5),
+        "E78 已保存会话闲置草稿仅在前台正在输入时或未保存新对话时阻塞跨会话重连与派发"
     )
 
     if failures.isEmpty {
@@ -18469,7 +18503,15 @@ while true {
                 }
 
                 // 1.8) 后台侧边栏事件驱动远程重启与任意对话远程重连（彻底废除 45s 定时盲扫，仅由 SQLite 新短用户回合、云端同步回复或未巡检新角标驱动）。
-                if (remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled), !hasUserDraft(scan) {
+                let frontBidCross = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+                let geminiFrontCross = (frontBidCross == (app.bundleIdentifier ?? "")) || targetBundleIds.contains(frontBidCross)
+                let blockCrossChatByDraft = shouldBlockCrossChatForDraft(
+                    hasDraft: hasUserDraft(scan),
+                    isSelectedExistingConversation: curSid != nil,
+                    isGeminiFrontmost: geminiFrontCross,
+                    userHIDIdleSec: currentUserHIDIdleSeconds()
+                )
+                if (remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled), !blockCrossChatByDraft {
                     var selectedReconnect: (prio: Int, oldest: Date, el: AXUIElement, cid: String, name: String, rk: String, hasBadge: Bool)? = nil
                     for (el, cid, name, _) in scan.remoteReconnectSessions {
                         let rk = normalizeSessionKey(name)
@@ -19197,8 +19239,9 @@ while true {
                 }
 
                 // 2.5) 限额恢复后的续命巡检：仅 [进行中] 前缀会话，且必须有停滞证据（限额横幅/报错）才发送。
-                if limitResumeEnabled && limitResumePending && !hasUserDraft(scan) {
-                    if isLimitResumeAllowedTitle(curKey),
+                if limitResumeEnabled && limitResumePending && !blockCrossChatByDraft {
+                    if !hasUserDraft(scan),
+                       isLimitResumeAllowedTitle(curKey),
                        limitResumeInspected[curKey] != limitResumeEpoch,
                        !limitResumeProbeOnly || limitStalled[curKey] != nil,
                        scan.composerInput != nil,
@@ -19283,7 +19326,7 @@ while true {
                 }
 
                 // 2.8) 后台 [Auto] 标签空闲会话巡检：无需报错/红旗，停下并满足 settle 后自动跳进去继续。
-                if isAutoTagRuntimeEnabled(), !isQuotaPaused(now: now), !hasUserDraft(scan) {
+                if isAutoTagRuntimeEnabled(), !isQuotaPaused(now: now), !blockCrossChatByDraft {
                     var selectedAuto: (el: AXUIElement, cid: String, name: String, ak: String)? = nil
                     var oldestAuto = Date.distantFuture
                     for (el, cid, name, _) in scan.autoTagIdleSessions {
@@ -19373,8 +19416,8 @@ while true {
                     }
                 }
 
-                // 3) 若当前窗口无用户草稿，依次巡检 WATCH（转空闲/未读/准备就绪/watch-sessions）和 SWEEP（最近前 N 个普通空闲会话）。
-                guard autoContinueEnabled, !isQuotaPaused(now: now), !hasUserDraft(scan) else { continue }
+                // 3) 若当前窗口无用户草稿（或仅已保存会话闲置草稿），依次巡检 WATCH（转空闲/未读/准备就绪/watch-sessions）和 SWEEP（最近前 N 个普通空闲会话）。
+                guard autoContinueEnabled, !isQuotaPaused(now: now), !blockCrossChatByDraft else { continue }
 
                 func pickNextCandidate(
                     from candidates: [(AXUIElement, String, String, CGPoint)],
