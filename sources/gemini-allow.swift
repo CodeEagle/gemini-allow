@@ -874,6 +874,7 @@ var axNoFocusStealEnabled: Bool = parseNoFocusStealPolicyAX(
 
 func isStopButton(_ trimmed: String, ident: String) -> Bool {
     if ident == stopButtonId { return true }
+    guard trimmed.count <= 40 else { return false }
     if trimmed.contains("浏览器") || trimmed.contains("browser") || trimmed.contains("选择") || trimmed.contains("selecting") {
         return false
     }
@@ -1788,6 +1789,7 @@ struct WindowScan {
     var composerInput: AXUIElement? = nil
     var composerInputIsExact: Bool = false
     var sendButton: AXUIElement? = nil
+    var stopButton: AXUIElement? = nil
     var retryButton: AXUIElement? = nil
     var retryButtonIsExact: Bool = false
     var scrollToBottomButton: AXUIElement? = nil
@@ -1800,6 +1802,8 @@ struct WindowScan {
     var latestUserIdent: String = ""
     var assistantReconnectReason: String? = nil
     var latestAssistantText: String = ""
+    var latestAssistantHasCompletedFooter: Bool = false
+    var streamingAssistantReconnectReason: String? = nil
 }
 
 // ---- 多账号与已授权文件夹静默解析（account_config protobuf + plist Security-Scoped Bookmarks） ----
@@ -3468,8 +3472,11 @@ func scanWindow(
         guard !trimmed.isEmpty || ident == retryButtonId || ident == stopButtonId || ident == sendButtonId else { return }
 
         if contentScanEnabled {
-            if isStopButton(trimmed, ident: ident) {
+            if !inMessageRow && isStopButton(trimmed, ident: ident) {
                 result.isStreaming = true
+                if result.stopButton == nil {
+                    result.stopButton = el
+                }
             }
             if isSendButton(trimmed, ident: ident), result.sendButton == nil {
                 result.sendButton = el
@@ -3514,6 +3521,7 @@ func scanWindow(
         var textRowsChecked = 0
         var invalidRowStreak = 0
         var reachedUserBoundary = false
+        var capturedLatestAssistantRow = false
 
         for idx in stride(from: kids.count - 1, through: 0, by: -1) {
             if foundAllow || visited >= maxNodes || consecutiveTimeouts >= 3 || (result.latestUserText.isEmpty ? rowsChecked >= 48 : rowsChecked >= 8) || invalidRowStreak >= 5 { break }
@@ -3745,7 +3753,30 @@ func scanWindow(
                     }
                     checkButton(btnEl, ident: btnId, inMessageRow: true, checkAllow: false)
                 }
+                let rowHasCompletedControls = rowButtons.contains(where: {
+                    $0.1 == "thumb-up-unselected" || $0.1 == "thumb-down-unselected" || $0.1 == "copy-button"
+                })
                 let substantiveTexts = filterSubstantiveRowTexts(rowTexts)
+                if !capturedLatestAssistantRow && (!substantiveTexts.isEmpty || rowHasCompletedControls) {
+                    capturedLatestAssistantRow = true
+                    if rowHasCompletedControls {
+                        result.latestAssistantHasCompletedFooter = true
+                    }
+                    if result.isStreaming && !substantiveTexts.isEmpty {
+                        let latestJoined = substantiveTexts.reversed().joined(separator: "\n")
+                        result.latestAssistantText = String(latestJoined.suffix(240))
+                        if result.latestTextSample.isEmpty {
+                            let flat = latestJoined.replacingOccurrences(of: "\n", with: " ")
+                            result.latestTextSample = String(flat.suffix(180))
+                        }
+                        if assistantReconnectEnabled && result.latestAssistantHasCompletedFooter && result.streamingAssistantReconnectReason == nil && !result.hasDenyError {
+                            let ar = matchAssistantReconnectCue(latestJoined, isRemoteSynced: isRemoteSynced)
+                            if !ar.blockedByQuota, let aReason = ar.reason {
+                                result.streamingAssistantReconnectReason = aReason
+                            }
+                        }
+                    }
+                }
                 if textRowsChecked < 12 && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError && (!substantiveTexts.isEmpty || hasSubstantiveBtnText) {
                     textRowsChecked += 1
                     result.textRowsChecked += 1
@@ -11479,6 +11510,8 @@ var lastDeepLinkReconnectAt: [String: Date] = [:]
 var deepLinkReconnectAttempts: [String: Int] = [:]
 var lastStuckReconnectRestartAt: Date = .distantPast
 var stuckReconnectRestartedWatermark: [String: String] = [:]
+var lastSqlActivityAtBySid: [String: Date] = [:]
+var lastZombieStopClearAt: [String: Date] = [:]
 var prevIgnoreQuotaLogged: Bool? = nil
 var lastQuotaStateResyncAt: Date = .distantPast
 var lastRemoteReconnectInspect: [String: Date] = [:]
@@ -11598,9 +11631,22 @@ func selectCrossWindowReconnectPriority(
     watermarkEligible: Bool,
     hasBadge: Bool,
     hasReconnectWatermark: Bool,
-    recentStreamDefer: Bool
+    recentStreamDefer: Bool,
+    isProtectedMgmt: Bool = false,
+    sqlIdleSec: TimeInterval? = nil,
+    staleMgmtInProgressSec: TimeInterval = 45.0,
+    staleShortTurnInProgressSec: TimeInterval = 20.0
 ) -> Int? {
     if rowInProgress {
+        guard !isTerminalChat, !recentStreamDefer, let idle = sqlIdleSec else {
+            return nil
+        }
+        if hasShortTurnEvent && idle >= staleShortTurnInProgressSec {
+            return 0
+        }
+        if isProtectedMgmt && (hasShortTurnEvent || hasAssistWakeupEvent) && idle >= staleMgmtInProgressSec {
+            return 0
+        }
         return nil
     }
     if hasShortTurnEvent && !recentStreamDefer {
@@ -11841,6 +11887,38 @@ func shouldAutoRestartGeminiForStuckReconnect(
     guard !watermarkToken.isEmpty, lastRestartedWatermark != watermarkToken else { return false }
     guard now.timeIntervalSince(lastGlobalRestartAt) >= globalCooldownSec else { return false }
     if remoteRestartLastEpoch > 0 && (now.timeIntervalSince1970 - remoteRestartLastEpoch) < globalCooldownSec {
+        return false
+    }
+    return true
+}
+
+func shouldClearZombieStreamStopButton(
+    isStreaming: Bool,
+    hasStopButton: Bool,
+    latestAssistantHasCompletedFooter: Bool,
+    streamingAssistantReconnectReason: String?,
+    hasUserDraft: Bool,
+    allowButtonsEmpty: Bool,
+    hasDenyError: Bool,
+    sqlIdleSec: TimeInterval?,
+    minIdleSec: TimeInterval = 30.0,
+    now: Date,
+    lastClearAt: Date?,
+    cooldownSec: TimeInterval = 45.0
+) -> Bool {
+    guard isStreaming,
+          hasStopButton,
+          latestAssistantHasCompletedFooter,
+          streamingAssistantReconnectReason != nil,
+          !hasUserDraft,
+          allowButtonsEmpty,
+          !hasDenyError else {
+        return false
+    }
+    guard let idle = sqlIdleSec, idle >= minIdleSec else {
+        return false
+    }
+    if let prev = lastClearAt, now.timeIntervalSince(prev) < cooldownSec {
         return false
     }
     return true
@@ -14639,6 +14717,135 @@ func runEventsSelfTest() -> Bool {
         "E70 离屏 Deep-Link 候选选择跳过正在运行 (inProgressCids) 的会话及其别名"
     )
 
+    let longTextWithStopWords = String(repeating: "详情说明内容 ", count: 6) + "可以停止任务继续执行"
+    check(
+        isStopButton("", ident: stopButtonId)
+            && isStopButton("Stop response", ident: "")
+            && isStopButton("停止回答", ident: "")
+            && !isStopButton(longTextWithStopWords, ident: ""),
+        "E71 isStopButton 准确识别停止按钮且忽略超过 40 字符的消息正文误匹配"
+    )
+
+    check(
+        shouldClearZombieStreamStopButton(
+            isStreaming: true,
+            hasStopButton: true,
+            latestAssistantHasCompletedFooter: true,
+            streamingAssistantReconnectReason: "assistant:standalone-reconnect | 重新上线",
+            hasUserDraft: false,
+            allowButtonsEmpty: true,
+            hasDenyError: false,
+            sqlIdleSec: 35.0,
+            now: t0,
+            lastClearAt: nil
+        )
+            && !shouldClearZombieStreamStopButton(
+                isStreaming: true,
+                hasStopButton: true,
+                latestAssistantHasCompletedFooter: false,
+                streamingAssistantReconnectReason: "assistant:standalone-reconnect | 重新上线",
+                hasUserDraft: false,
+                allowButtonsEmpty: true,
+                hasDenyError: false,
+                sqlIdleSec: 35.0,
+                now: t0,
+                lastClearAt: nil
+            )
+            && !shouldClearZombieStreamStopButton(
+                isStreaming: true,
+                hasStopButton: true,
+                latestAssistantHasCompletedFooter: true,
+                streamingAssistantReconnectReason: "assistant:standalone-reconnect | 重新上线",
+                hasUserDraft: false,
+                allowButtonsEmpty: true,
+                hasDenyError: false,
+                sqlIdleSec: 15.0,
+                now: t0,
+                lastClearAt: nil
+            )
+            && !shouldClearZombieStreamStopButton(
+                isStreaming: true,
+                hasStopButton: true,
+                latestAssistantHasCompletedFooter: true,
+                streamingAssistantReconnectReason: "assistant:standalone-reconnect | 重新上线",
+                hasUserDraft: true,
+                allowButtonsEmpty: true,
+                hasDenyError: false,
+                sqlIdleSec: 60.0,
+                now: t0,
+                lastClearAt: nil
+            )
+            && !shouldClearZombieStreamStopButton(
+                isStreaming: true,
+                hasStopButton: true,
+                latestAssistantHasCompletedFooter: true,
+                streamingAssistantReconnectReason: "assistant:standalone-reconnect | 重新上线",
+                hasUserDraft: false,
+                allowButtonsEmpty: true,
+                hasDenyError: false,
+                sqlIdleSec: 60.0,
+                now: t0,
+                lastClearAt: t0.addingTimeInterval(-10.0)
+            ),
+        "E72 已完成助手消息滞留 stop_button 判定严格校验完成页脚/重连触发/SQL空闲时长/草稿与冷却"
+    )
+
+    let staleNonMgmtAssist = selectCrossWindowReconnectPriority(
+        rowInProgress: true,
+        isTerminalChat: false,
+        hasShortTurnEvent: false,
+        hasAssistWakeupEvent: true,
+        watermarkEligible: true,
+        hasBadge: false,
+        hasReconnectWatermark: true,
+        recentStreamDefer: false,
+        isProtectedMgmt: false,
+        sqlIdleSec: 90.0
+    )
+    let freshMgmtInProg = selectCrossWindowReconnectPriority(
+        rowInProgress: true,
+        isTerminalChat: false,
+        hasShortTurnEvent: false,
+        hasAssistWakeupEvent: true,
+        watermarkEligible: true,
+        hasBadge: false,
+        hasReconnectWatermark: true,
+        recentStreamDefer: false,
+        isProtectedMgmt: true,
+        sqlIdleSec: 15.0
+    )
+    let staleMgmtAssist = selectCrossWindowReconnectPriority(
+        rowInProgress: true,
+        isTerminalChat: false,
+        hasShortTurnEvent: false,
+        hasAssistWakeupEvent: true,
+        watermarkEligible: true,
+        hasBadge: false,
+        hasReconnectWatermark: true,
+        recentStreamDefer: false,
+        isProtectedMgmt: true,
+        sqlIdleSec: 50.0
+    )
+    let staleShortTurnInProg = selectCrossWindowReconnectPriority(
+        rowInProgress: true,
+        isTerminalChat: false,
+        hasShortTurnEvent: true,
+        hasAssistWakeupEvent: false,
+        watermarkEligible: true,
+        hasBadge: false,
+        hasReconnectWatermark: true,
+        recentStreamDefer: false,
+        isProtectedMgmt: false,
+        sqlIdleSec: 25.0
+    )
+    check(
+        staleNonMgmtAssist == nil
+            && freshMgmtInProg == nil
+            && staleMgmtAssist == 0
+            && staleShortTurnInProg == 0,
+        "E73 侧栏滞留 In progress 仅在 SQL 空闲超时后放行 [管理] 助手重连与远端短指令复检，非管理会话不越界"
+    )
+
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
         return true
@@ -16578,6 +16785,8 @@ func pruneStaleState(now: Date = Date()) {
     lastSidebarScrollForReconnectAt = lastSidebarScrollForReconnectAt.filter { now.timeIntervalSince($0.value) <= maxAge }
     lastDeepLinkReconnectAt = lastDeepLinkReconnectAt.filter { now.timeIntervalSince($0.value) <= maxAge }
     deepLinkReconnectAttempts = deepLinkReconnectAttempts.filter { lastDeepLinkReconnectAt[$0.key] != nil }
+    lastSqlActivityAtBySid = lastSqlActivityAtBySid.filter { now.timeIntervalSince($0.value) <= maxAge }
+    lastZombieStopClearAt = lastZombieStopClearAt.filter { now.timeIntervalSince($0.value) <= maxAge }
     assistantReconnectAttempts = assistantReconnectAttempts.filter { now.timeIntervalSince($0.value.lastTime) <= maxAge }
     lastRemoteReconnectInspect = lastRemoteReconnectInspect.filter { now.timeIntervalSince($0.value) <= maxAge }
     lastReconnectDiagLog = lastReconnectDiagLog.filter { now.timeIntervalSince($0.value) <= maxAge }
@@ -17247,6 +17456,99 @@ func triggerStuckReconnectRestart(
     postResumeSettleUntil = afterNow.addingTimeInterval(6.0)
     return launched
 }
+
+func sqlIdleSecondsForSidebarId(_ sid: String?, now: Date = Date()) -> TimeInterval? {
+    guard let raw = sid, !raw.isEmpty else { return nil }
+    let aliases = aliasReconnectSidebarIds(
+        for: raw,
+        watermarks: metaObserver.watermarksBySidebarId,
+        robinToSidebarId: metaObserver.robinToSidebarId
+    )
+    var latestTs: Date? = nil
+    for a in aliases {
+        if let ts = lastSqlActivityAtBySid[a] {
+            if latestTs == nil || ts > latestTs! { latestTs = ts }
+        }
+        if let wm = metaObserver.watermarksBySidebarId[a] {
+            let appleTs = max(wm.lastUpdatedTime, wm.latestCreatedTime)
+            if appleTs > 100_000_000 {
+                let d = Date(timeIntervalSinceReferenceDate: appleTs)
+                if latestTs == nil || d > latestTs! { latestTs = d }
+            }
+        }
+    }
+    return latestTs.map { max(0, now.timeIntervalSince($0)) }
+}
+
+func tryClearZombieStreamAndReconnect(
+    window: AXUIElement,
+    scan: WindowScan,
+    pid: Int32,
+    sessionKey: String,
+    sidebarId: String?,
+    tag: String,
+    now: Date = Date()
+) -> (attempted: Bool, sent: Bool) {
+    guard (assistantReconnectEnabled && isAssistantReconnectAllowedTitle(sessionKey))
+        || (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(sessionKey)),
+        !isTerminalArchivedSessionTitle(sessionKey) else {
+        return (false, false)
+    }
+    let resolvedSid = sidebarId ?? scan.selectedSidebarId ?? metaObserver.titleKeyToSidebarId[sessionKey]
+    let canonSid = resolvedSid.map {
+        canonicalReconnectSidebarId($0, watermarks: metaObserver.watermarksBySidebarId, robinToSidebarId: metaObserver.robinToSidebarId)
+    }
+    let idleSec = sqlIdleSecondsForSidebarId(canonSid, now: now)
+    let lastClear = canonSid.flatMap { lastZombieStopClearAt[$0] }
+    guard shouldClearZombieStreamStopButton(
+        isStreaming: scan.isStreaming,
+        hasStopButton: scan.stopButton != nil,
+        latestAssistantHasCompletedFooter: scan.latestAssistantHasCompletedFooter,
+        streamingAssistantReconnectReason: scan.streamingAssistantReconnectReason,
+        hasUserDraft: hasUserDraft(scan),
+        allowButtonsEmpty: scan.allowButtons.isEmpty,
+        hasDenyError: scan.hasDenyError,
+        sqlIdleSec: idleSec,
+        now: now,
+        lastClearAt: lastClear
+    ), let stopBtn = scan.stopButton else {
+        return (false, false)
+    }
+    if let sid = canonSid {
+        for a in aliasReconnectSidebarIds(for: sid, watermarks: metaObserver.watermarksBySidebarId, robinToSidebarId: metaObserver.robinToSidebarId) {
+            lastZombieStopClearAt[a] = now
+        }
+    }
+    log("ZOMBIE_STREAM_STOP[\(tag)] 检测到已完成回复滞留 Stop 按钮 [\(sessionKey.prefix(40))] idle=\(Int(idleSec ?? 0))s cue=[\(scan.streamingAssistantReconnectReason ?? "none")] -> 点击 stop_button 解除卡死")
+    _ = AXUIElementPerformAction(stopBtn, "AXPress" as CFString)
+    let stopDeadline = Date().addingTimeInterval(1.5)
+    while Date() < stopDeadline {
+        Thread.sleep(forTimeInterval: 0.3)
+        if !isStopButtonPresent(in: window) {
+            break
+        }
+    }
+    let freshScan = scanWindow(
+        window,
+        collectFlags: false,
+        collectSelectionOnly: true,
+        isRemoteSynced: scan.isRemoteSynced,
+        checkErrorText: true
+    )
+    if !freshScan.isStreaming && !freshScan.hasDenyError {
+        let userOut: ReconnectAttemptOutcome = (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(sessionKey))
+            ? tryRemoteReconnect(window: window, scan: freshScan, pid: pid, sessionKey: sessionKey, sidebarId: canonSid, tag: tag)
+            : .noTrigger
+        if userOut.didSend {
+            return (true, true)
+        }
+        if assistantReconnectEnabled && isAssistantReconnectAllowedTitle(sessionKey) {
+            let assistOut = tryAssistantReconnect(window: window, scan: freshScan, pid: pid, sessionKey: sessionKey, sidebarId: canonSid, tag: tag)
+            return (true, assistOut.didSend)
+        }
+    }
+    return (true, false)
+}
 var hasSeenGeminiRunning = false
 var lastCrashRelaunchHandledMtime: Date = Date()
 var lastCrashRelaunchAttemptAt: Date = .distantPast
@@ -17356,6 +17658,14 @@ while true {
         }
         if !remoteActivityIds.isEmpty {
             lastBurstUntil = max(lastBurstUntil, loopNow.addingTimeInterval(6.0))
+            for rawCid in remoteActivityIds {
+                let canonCid = canonicalReconnectSidebarId(
+                    rawCid,
+                    watermarks: metaObserver.watermarksBySidebarId,
+                    robinToSidebarId: metaObserver.robinToSidebarId
+                )
+                lastSqlActivityAtBySid[canonCid] = loopNow
+            }
         }
         if remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled {
             for (cid, wm) in metaObserver.watermarksBySidebarId {
@@ -17781,6 +18091,27 @@ while true {
                     if let att = continueAttempts[curKey], Date().timeIntervalSince(att.lastTime) > 120 {
                         continueAttempts.removeValue(forKey: curKey)
                     }
+                    if checkCurrentErrorText,
+                       scan.latestAssistantHasCompletedFooter,
+                       scan.streamingAssistantReconnectReason != nil,
+                       !hasUserDraft(scan) {
+                        let zRes = tryClearZombieStreamAndReconnect(
+                            window: w,
+                            scan: scan,
+                            pid: pid,
+                            sessionKey: curKey,
+                            sidebarId: curSid,
+                            tag: "当前",
+                            now: now
+                        )
+                        if zRes.sent {
+                            if let sid = curSid {
+                                let wm = metaObserver.reconnectWatermarkToken(for: sid) ?? metaObserver.watermarkToken(for: sid) ?? "zombie_cleared"
+                                clearPendingReconnectAliases(for: sid, markWatermark: wm, markInspectNow: Date())
+                            }
+                            continue
+                        }
+                    }
                 } else {
                     if checkCurrentErrorText, remoteRestartEnabled, isRemoteRestartAllowedTitle(curKey),
                        !hasUserDraft(scan) {
@@ -17982,8 +18313,11 @@ while true {
                             continue
                         }
                         let rowInProgress = isSidebarInProgress(name)
+                        let rowSqlIdle = sqlIdleSecondsForSidebarId(cid, now: now)
+                        let isMgmtRow = isProtectedMgmtTitle(name)
                         let hasShortTurnEvent = aliases.contains(where: { pendingRemoteReconnectConvIds.contains($0) })
-                        let hasAssistWakeupEvent = assistantReconnectEnabled && !isTerminalChat && !rowInProgress && isAssistantReconnectAllowedTitle(name)
+                        let allowInProgAssist = !rowInProgress || (isMgmtRow && (rowSqlIdle ?? 0) >= 45.0)
+                        let hasAssistWakeupEvent = assistantReconnectEnabled && !isTerminalChat && allowInProgAssist && isAssistantReconnectAllowedTitle(name)
                             && aliases.contains(where: { pendingAssistantReconnectConvIds.contains($0) })
                         let hasBadge = continueWatchBadges.contains(where: { name.contains($0) })
                         let watermarkEligible = metaObserver.shouldInspectForReconnect(
@@ -17994,7 +18328,7 @@ while true {
                         let lastInsp = lastRemoteReconnectInspect[cid]
 
                         let unloadCount = remoteReconnectUnloadedRetry[cid] ?? 0
-                        let deferSec: TimeInterval = unloadCount > 0 ? (hasShortTurnEvent ? 10.0 : 20.0) : 2.5
+                        let deferSec: TimeInterval = rowInProgress ? 30.0 : (unloadCount > 0 ? (hasShortTurnEvent ? 10.0 : 20.0) : 2.5)
                         let recentStreamDefer = lastInsp.map { now.timeIntervalSince($0) < deferSec } ?? false
                         let prio = selectCrossWindowReconnectPriority(
                             rowInProgress: rowInProgress,
@@ -18004,7 +18338,9 @@ while true {
                             watermarkEligible: watermarkEligible,
                             hasBadge: hasBadge,
                             hasReconnectWatermark: metaObserver.reconnectWatermarkToken(for: cid) != nil,
-                            recentStreamDefer: recentStreamDefer
+                            recentStreamDefer: recentStreamDefer,
+                            isProtectedMgmt: isMgmtRow,
+                            sqlIdleSec: rowSqlIdle
                         )
                         guard let p = prio else { continue }
                         let ts = lastInsp ?? .distantPast
@@ -18075,6 +18411,7 @@ while true {
                             }
                         }
                         var stillStreamingRec = false
+                        var zombieStreamingPending = false
                         var streamingUserTriggeredReconnect = false
                         var didRestartApp = false
                         var hadTransientSendFail = false
@@ -18127,7 +18464,25 @@ while true {
                             log("  重连巡检结果 [\(wt.prefix(40))] matched=\(matchedTarget) streaming=\(wr.isStreaming) deny=\(wr.hasDenyError) latestUser=[\(wr.latestUserText.replacingOccurrences(of: "\n", with: " ").prefix(40))] assistCue=[\(wr.assistantReconnectReason ?? "none")] input=\(wr.composerInput != nil) scrollBtn=\(wr.scrollToBottomButton != nil) textRows=\(wr.textRowsChecked)\(assistTailDbg)")
                             if !matchedTarget {
                                 log("  重连巡检切窗未命中目标：当前=[\(wt.prefix(40))] selSid=\(wr.selectedSidebarId ?? "nil") 目标=[\(target.name.prefix(40))] cid=\(target.cid.prefix(24))，跳过发送并保留 pending 重试")
-                            } else if !wr.isStreaming {
+                            } else if wr.isStreaming {
+                                if wr.latestAssistantHasCompletedFooter && wr.streamingAssistantReconnectReason != nil {
+                                    let zRes = tryClearZombieStreamAndReconnect(
+                                        window: ww,
+                                        scan: wr,
+                                        pid: pid,
+                                        sessionKey: target.rk,
+                                        sidebarId: target.cid,
+                                        tag: "巡检后",
+                                        now: Date()
+                                    )
+                                    if zRes.sent {
+                                        stillStreamingRec = false
+                                        loadedRec = true
+                                    } else {
+                                        zombieStreamingPending = true
+                                    }
+                                }
+                            } else {
                                 if remoteRestartEnabled && isRemoteRestartAllowedTitle(target.rk),
                                    tryRemoteRestart(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后") {
                                     didRestartApp = true
@@ -18159,11 +18514,20 @@ while true {
                             break
                         }
                         if stillStreamingRec {
-                            // 正在流式输出的会话绝不滞留助手重连待办，避免高频乒乓巡检
-                            clearPendingReconnectAliases(for: target.cid, clearRemote: false, clearAssistant: true, markInspectNow: Date())
-                            if !streamingUserTriggeredReconnect {
-                                let wm = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
-                                clearPendingReconnectAliases(for: target.cid, clearRemote: true, clearAssistant: false, markWatermark: wm)
+                            if zombieStreamingPending {
+                                let canonCid = canonicalReconnectSidebarId(
+                                    target.cid,
+                                    watermarks: metaObserver.watermarksBySidebarId,
+                                    robinToSidebarId: metaObserver.robinToSidebarId
+                                )
+                                lastRemoteReconnectInspect[canonCid] = Date()
+                            } else {
+                                // 正在流式输出的会话绝不滞留助手重连待办，避免高频乒乓巡检
+                                clearPendingReconnectAliases(for: target.cid, clearRemote: false, clearAssistant: true, markInspectNow: Date())
+                                if !streamingUserTriggeredReconnect {
+                                    let wm = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
+                                    clearPendingReconnectAliases(for: target.cid, clearRemote: true, clearAssistant: false, markWatermark: wm)
+                                }
                             }
                         } else if loadedRec {
                             let wm = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
@@ -18336,10 +18700,27 @@ while true {
                                     } else if wr.hasDenyError {
                                         clearPendingReconnectAliases(for: dlCid, markWatermark: metaObserver.reconnectWatermarkToken(for: dlCid) ?? metaObserver.watermarkToken(for: dlCid) ?? "deeplink_deny", markInspectNow: Date())
                                     } else if wr.isStreaming {
-                                        let streamingUserTrig = matchRemoteReconnectTrigger(latestUserText: wr.latestUserText, latestUserIdent: wr.latestUserIdent) != nil
-                                        clearPendingReconnectAliases(for: dlCid, clearRemote: false, clearAssistant: true, markInspectNow: Date())
-                                        if !streamingUserTrig {
-                                            clearPendingReconnectAliases(for: dlCid, clearRemote: true, clearAssistant: false, markWatermark: wm)
+                                        if wr.latestAssistantHasCompletedFooter && wr.streamingAssistantReconnectReason != nil {
+                                            let zRes = tryClearZombieStreamAndReconnect(
+                                                window: ww,
+                                                scan: wr,
+                                                pid: pid,
+                                                sessionKey: liveNormTitle,
+                                                sidebarId: dlCid,
+                                                tag: "离屏直达",
+                                                now: Date()
+                                            )
+                                            if zRes.sent {
+                                                clearPendingReconnectAliases(for: dlCid, markWatermark: wm, markInspectNow: Date())
+                                            } else {
+                                                lastRemoteReconnectInspect[dlCid] = Date()
+                                            }
+                                        } else {
+                                            let streamingUserTrig = matchRemoteReconnectTrigger(latestUserText: wr.latestUserText, latestUserIdent: wr.latestUserIdent) != nil
+                                            clearPendingReconnectAliases(for: dlCid, clearRemote: false, clearAssistant: true, markInspectNow: Date())
+                                            if !streamingUserTrig {
+                                                clearPendingReconnectAliases(for: dlCid, clearRemote: true, clearAssistant: false, markWatermark: wm)
+                                            }
                                         }
                                     } else {
                                         var didRestartDl = false
