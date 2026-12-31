@@ -3056,10 +3056,35 @@ final class DiagnosticLogTailer {
     }
 }
 
-private let structQuotaRegex = try? NSRegularExpression(
-    pattern: #"(?:已达到用量上限|已达到当前用量限额|You[’']ve reached your usage limit|用量限额已满|之后再创建更多任务|需要重新登录|sign in again|你已让系统停止回答|You stopped this response|由于 Mac 处于锁屏状态|由于 Mac 的显示屏处于非活动状态)"#,
+private let structHardDenyRegex = try? NSRegularExpression(
+    pattern: #"(?:已达到用量上限|已达到当前用量限额|You[’']ve reached your usage limit|用量限额已满|之后再创建更多任务|需要重新登录|sign in again|由于 Mac 处于锁屏状态|由于 Mac 的显示屏处于非活动状态)"#,
     options: [.caseInsensitive]
 )
+private let userStoppedResponseNeedles: [String] = ["你已让系统停止回答", "You stopped this response"]
+private let userStoppedResponseRegex = try? NSRegularExpression(
+    pattern: #"(?:你已让系统停止回答|You stopped this response)"#,
+    options: [.caseInsensitive]
+)
+
+func containsUserStoppedResponseText(_ txt: String) -> Bool {
+    return firstRegexMatch(userStoppedResponseRegex, in: txt) != nil
+}
+
+func hasHardAutoContinueDenyNeedle(_ txt: String) -> Bool {
+    return autoContinueDenyNeedles.contains { needle in
+        !userStoppedResponseNeedles.contains(where: { $0.caseInsensitiveCompare(needle) == .orderedSame })
+            && txt.localizedCaseInsensitiveContains(needle)
+    }
+}
+
+func stripUserStoppedResponseText(_ txt: String) -> String {
+    guard let regex = userStoppedResponseRegex, !txt.isEmpty else {
+        return txt.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    let range = NSRange(location: 0, length: (txt as NSString).length)
+    return regex.stringByReplacingMatches(in: txt, options: [], range: range, withTemplate: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+}
 private let structHumanDecisionRegex = try? NSRegularExpression(
     pattern: #"(?:请你确认|请确认一下|请选择|你希望我|你想先|是否需要我|请问你要|选哪一个|A\s*还是\s*B|方案\s*1\s*还是)"#,
     options: [.caseInsensitive]
@@ -3121,7 +3146,7 @@ func matchStructuralError(_ txt: String, isRemoteSynced: Bool) -> (reason: Strin
     let tail1200 = txt.count > 1200 ? String(txt.suffix(1200)) : txt
     let head900 = txt.count > 900 ? String(txt.prefix(900)) : ""
 
-    if firstRegexMatch(structQuotaRegex, in: tail400) != nil {
+    if firstRegexMatch(structHardDenyRegex, in: tail400) != nil || containsUserStoppedResponseText(tail400) {
         return (nil, true)
     }
 
@@ -3177,22 +3202,27 @@ private let assistantReconnectCtaPatterns: [NSRegularExpression] = [
     #"(?:请|直接|只需|只要|可以|可|麻烦|需要|先|回桌面端|在(?:手机|桌面端|电脑端|本机|Mac\s*端)).{0,24}(?:回复|发送|输入|回一句|发一句|发一个|打一句|说一句|敲).{0,16}(?:「|“|"|'|『|【|\*|`| ){0,3}(?:重新上线|重连上线|重新连接上线|客户端重新连接|客户端重连|客户端上线|重新连接客户端|恢复本机连接|恢复本地连接|连上本机|连接本机|本机上线|桌面端上线|reconnect\s*client)"#,
     #"(?:回复|发送|输入|回一句|发一句|发一个)\s*[「“"'『【*`]{1,2}\s*(?:重新上线|重连上线|重新连接上线|客户端重新连接|客户端重连|客户端上线|重新连接|恢复本机连接|恢复本地连接|连上本机|reconnect\s*client)\s*[」”"'』】*`]{1,2}"#,
     #"(?<![不无别])(?:发|回)\s*[「“"'『【*`]{1,2}\s*(?:重新上线|重连上线|重新连接上线|客户端重连|客户端上线)\s*[」”"'』】*`]{1,2}"#,
-    #"(?<![不无别])(?:请|请先|麻烦|需要|需要你|先|帮忙)(?:(?!不要|不用|无需|不必|请勿|别).){0,14}(?:重新上线|重连上线|重新连接上线|重新连接本机|恢复本机连接|恢复本地连接)"#,
+    #"(?<![不无别])(?:请|请先|麻烦|需要|需要你|先|帮忙)(?:(?!不要|不用|无需|不必|请勿|别)[^\n\r。！？!；;]){0,14}(?:重新上线|重连上线|重新连接上线|重新连接本机|恢复本机连接|恢复本地连接)"#,
     #"(?:请|直接|只需|只要|可以|可|麻烦|需要|先).{0,24}(?:在|切回|回到|于)?(?:桌面端|电脑端|本机|Mac\s*端|本地\s*Gemini).{0,20}(?:发送|回复|发一句|发一条|回一句|输入).{0,16}(?:任意消息|一条消息|消息|内容|继续|重新上线)"#,
     #"(?:send|reply|type).{0,24}(?:from your Mac|on desktop|in the desktop app|to\s+reconnect|reconnect\s*client)"#
 ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive, .dotMatchesLineSeparators]) }
 
-func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason: String?, blockedByQuota: Bool) {
-    let tail600 = txt.count > 600 ? String(txt.suffix(600)) : txt
-    let tail900 = txt.count > 900 ? String(txt.suffix(900)) : txt
-    let tail400 = txt.count > 400 ? String(txt.suffix(400)) : txt
-    let tail240 = txt.count > 240 ? String(txt.suffix(240)) : txt
-    let tail1200 = txt.count > 1200 ? String(txt.suffix(1200)) : txt
-    let head900 = txt.count > 900 ? String(txt.prefix(900)) : ""
-
-    if firstRegexMatch(structQuotaRegex, in: tail400) != nil {
+func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool, allowUserStopped: Bool = false) -> (reason: String?, blockedByQuota: Bool) {
+    let tail400Raw = txt.count > 400 ? String(txt.suffix(400)) : txt
+    if firstRegexMatch(structHardDenyRegex, in: tail400Raw) != nil {
         return (nil, true)
     }
+    if !allowUserStopped && containsUserStoppedResponseText(tail400Raw) {
+        return (nil, true)
+    }
+
+    let effectiveTxt = allowUserStopped ? stripUserStoppedResponseText(txt) : txt
+    let tail600 = effectiveTxt.count > 600 ? String(effectiveTxt.suffix(600)) : effectiveTxt
+    let tail900 = effectiveTxt.count > 900 ? String(effectiveTxt.suffix(900)) : effectiveTxt
+    let tail240 = effectiveTxt.count > 240 ? String(effectiveTxt.suffix(240)) : effectiveTxt
+    let tail1200 = effectiveTxt.count > 1200 ? String(effectiveTxt.suffix(1200)) : effectiveTxt
+    let head900 = effectiveTxt.count > 900 ? String(effectiveTxt.prefix(900)) : ""
+
     if remoteReconnectMetaDiscussionHints.contains(where: { tail900.localizedCaseInsensitiveContains($0) }) {
         return (nil, false)
     }
@@ -3221,10 +3251,21 @@ func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason:
         .map { stripScheduledActionFooterFromLine($0) }
         .filter { !$0.isEmpty }
     let mdTrimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*_`「」“”\"'『』【】。.!！:：-—•"))
+    let sentenceBoundaryPuncts = CharacterSet(charactersIn: "。.!！:：;；")
+    let mdWrapperOnlyChars = mdTrimChars.subtracting(sentenceBoundaryPuncts)
     for rawLine in nonEmptyTailLines.suffix(4).reversed() {
         let stripped = rawLine.trimmingCharacters(in: mdTrimChars)
         if standaloneReconnectLines.contains(stripped.lowercased()) {
             return ("assistant:standalone-reconnect | \(stripped)", false)
+        }
+        let lowerStripped = stripped.lowercased()
+        for cue in standaloneReconnectLines {
+            if lowerStripped.hasSuffix(cue) && stripped.count > cue.count {
+                let prefix = stripped.dropLast(cue.count).trimmingCharacters(in: mdWrapperOnlyChars)
+                if let lastCh = prefix.last, String(lastCh).rangeOfCharacter(from: sentenceBoundaryPuncts) != nil {
+                    return ("assistant:standalone-reconnect | \(cue)", false)
+                }
+            }
         }
     }
 
@@ -3254,6 +3295,22 @@ func matchAssistantReconnectCue(_ txt: String, isRemoteSynced: Bool) -> (reason:
     }
 
     return (nil, false)
+}
+
+func isUserStoppedStandaloneReconnect(_ txt: String, isRemoteSynced: Bool) -> String? {
+    let tail400 = txt.count > 400 ? String(txt.suffix(400)) : txt
+    guard containsUserStoppedResponseText(tail400),
+          firstRegexMatch(structHardDenyRegex, in: tail400) == nil,
+          !hasHardAutoContinueDenyNeedle(txt) else {
+        return nil
+    }
+    let ar = matchAssistantReconnectCue(txt, isRemoteSynced: isRemoteSynced, allowUserStopped: true)
+    guard !ar.blockedByQuota,
+          let reason = ar.reason,
+          reason.hasPrefix("assistant:standalone-reconnect |") else {
+        return nil
+    }
+    return reason
 }
 
 private let scheduledActionFooterRegex = try? NSRegularExpression(
@@ -3341,6 +3398,7 @@ func scanWindow(
     priorityConvIds: Set<String> = [],
     watchedPrevInProgress: Set<String> = [],
     isRemoteSynced: Bool = false,
+    allowUserStoppedReconnect: Bool = false,
     maxNodes: Int = 1800,
     timeBudgetSec: TimeInterval = 1.0,
     stopOnFirstAllow: Bool = true,
@@ -3354,7 +3412,7 @@ func scanWindow(
     var outlines: [AXUIElement] = []
     let deadline = Date().addingTimeInterval(timeBudgetSec)
 
-    func matchTextForError(_ rawTxt: String) {
+    func matchTextForError(_ rawTxt: String, allowUserStopOverride: Bool = false) {
         let txt = rawTxt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !txt.isEmpty else { return }
         if isMessageFooterOrMetadataRow(rowTexts: [txt], hasAllowOrDenyButton: false) {
@@ -3368,22 +3426,28 @@ func scanWindow(
             result.latestAssistantText = String(txt.suffix(240))
         }
         guard contentScanEnabled && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError else { return }
-        if txt.count <= 300,
-           autoContinueDenyNeedles.contains(where: { txt.localizedCaseInsensitiveContains($0) }) {
-            let isQuotaTxt = isQuotaDenyText(txt)
-            if isQuotaTxt && isIgnoreQuotaRuntimeEnabled() {
-                result.denyIsQuota = false
-            } else {
-                result.hasDenyError = true
-                result.denyIsQuota = isQuotaTxt
-                if isQuotaTxt && result.quotaBannerText.isEmpty {
-                    result.quotaBannerText = String(txt.suffix(400))
+        let allowUserStopBypass = allowUserStoppedReconnect
+            || allowUserStopOverride
+            || (isUserStoppedStandaloneReconnect(txt, isRemoteSynced: isRemoteSynced) != nil)
+        if txt.count <= 300 {
+            let hasHardDeny = hasHardAutoContinueDenyNeedle(txt)
+            let hasUserStop = containsUserStoppedResponseText(txt)
+            if hasHardDeny || (hasUserStop && !allowUserStopBypass) {
+                let isQuotaTxt = isQuotaDenyText(txt)
+                if isQuotaTxt && isIgnoreQuotaRuntimeEnabled() {
+                    result.denyIsQuota = false
+                } else {
+                    result.hasDenyError = true
+                    result.denyIsQuota = isQuotaTxt
+                    if isQuotaTxt && result.quotaBannerText.isEmpty {
+                        result.quotaBannerText = String(txt.suffix(400))
+                    }
+                    return
                 }
-                return
             }
         }
         if assistantReconnectEnabled && result.assistantReconnectReason == nil && !result.hasDenyError {
-            let ar = matchAssistantReconnectCue(txt, isRemoteSynced: isRemoteSynced)
+            let ar = matchAssistantReconnectCue(txt, isRemoteSynced: isRemoteSynced, allowUserStopped: allowUserStopBypass)
             if ar.blockedByQuota {
                 if !isIgnoreQuotaRuntimeEnabled() {
                     result.hasDenyError = true
@@ -3398,6 +3462,9 @@ func scanWindow(
             if let aReason = ar.reason {
                 result.assistantReconnectReason = aReason
             }
+        }
+        if allowUserStopBypass && result.assistantReconnectReason != nil && containsUserStoppedResponseText(txt) {
+            return
         }
         if autoContinueStructuralEnabled {
             let sr = matchStructuralError(txt, isRemoteSynced: isRemoteSynced)
@@ -3757,19 +3824,19 @@ func scanWindow(
                     $0.1 == "thumb-up-unselected" || $0.1 == "thumb-down-unselected" || $0.1 == "copy-button"
                 })
                 let substantiveTexts = filterSubstantiveRowTexts(rowTexts)
-                if !capturedLatestAssistantRow && (!substantiveTexts.isEmpty || rowHasCompletedControls) {
+                if rowHasCompletedControls {
+                    result.latestAssistantHasCompletedFooter = true
+                }
+                if !capturedLatestAssistantRow && !substantiveTexts.isEmpty {
                     capturedLatestAssistantRow = true
-                    if rowHasCompletedControls {
-                        result.latestAssistantHasCompletedFooter = true
-                    }
-                    if result.isStreaming && !substantiveTexts.isEmpty {
+                    if result.isStreaming {
                         let latestJoined = substantiveTexts.reversed().joined(separator: "\n")
                         result.latestAssistantText = String(latestJoined.suffix(240))
                         if result.latestTextSample.isEmpty {
                             let flat = latestJoined.replacingOccurrences(of: "\n", with: " ")
                             result.latestTextSample = String(flat.suffix(180))
                         }
-                        if assistantReconnectEnabled && result.latestAssistantHasCompletedFooter && result.streamingAssistantReconnectReason == nil && !result.hasDenyError {
+                        if assistantReconnectEnabled && result.streamingAssistantReconnectReason == nil && !result.hasDenyError {
                             let ar = matchAssistantReconnectCue(latestJoined, isRemoteSynced: isRemoteSynced)
                             if !ar.blockedByQuota, let aReason = ar.reason {
                                 result.streamingAssistantReconnectReason = aReason
@@ -3780,13 +3847,18 @@ func scanWindow(
                 if textRowsChecked < 12 && !result.isStreaming && result.allowButtons.isEmpty && !result.hasDenyError && (!substantiveTexts.isEmpty || hasSubstantiveBtnText) {
                     textRowsChecked += 1
                     result.textRowsChecked += 1
+                    var handledRowUserStop = false
                     if substantiveTexts.count > 1 {
                         let joined = substantiveTexts.reversed().joined(separator: "\n")
-                        matchTextForError(joined)
+                        let rowUserStoppedReconnect = allowUserStoppedReconnect || (isUserStoppedStandaloneReconnect(joined, isRemoteSynced: isRemoteSynced) != nil)
+                        matchTextForError(joined, allowUserStopOverride: rowUserStoppedReconnect)
+                        if rowUserStoppedReconnect && result.assistantReconnectReason != nil && !result.hasDenyError {
+                            handledRowUserStop = true
+                        }
                     }
-                    if !result.hasDenyError && (result.errorReason == nil || (assistantReconnectEnabled && result.assistantReconnectReason == nil)) {
+                    if !handledRowUserStop && !result.hasDenyError && (result.errorReason == nil || (assistantReconnectEnabled && result.assistantReconnectReason == nil)) {
                         for txt in substantiveTexts {
-                            matchTextForError(txt)
+                            matchTextForError(txt, allowUserStopOverride: allowUserStoppedReconnect)
                             if result.hasDenyError || (result.errorReason != nil && (!assistantReconnectEnabled || result.assistantReconnectReason != nil)) { break }
                         }
                     }
@@ -11892,6 +11964,15 @@ func shouldAutoRestartGeminiForStuckReconnect(
     return true
 }
 
+func hasZombieStreamStopCandidate(
+    latestAssistantHasCompletedFooter: Bool,
+    streamingAssistantReconnectReason: String?
+) -> Bool {
+    guard let reason = streamingAssistantReconnectReason, !reason.isEmpty else { return false }
+    if latestAssistantHasCompletedFooter { return true }
+    return reason.hasPrefix("assistant:standalone-reconnect |")
+}
+
 func shouldClearZombieStreamStopButton(
     isStreaming: Bool,
     hasStopButton: Bool,
@@ -11902,20 +11983,24 @@ func shouldClearZombieStreamStopButton(
     hasDenyError: Bool,
     sqlIdleSec: TimeInterval?,
     minIdleSec: TimeInterval = 30.0,
+    noFooterStandaloneMinIdleSec: TimeInterval = 90.0,
     now: Date,
     lastClearAt: Date?,
     cooldownSec: TimeInterval = 45.0
 ) -> Bool {
     guard isStreaming,
           hasStopButton,
-          latestAssistantHasCompletedFooter,
-          streamingAssistantReconnectReason != nil,
+          hasZombieStreamStopCandidate(
+              latestAssistantHasCompletedFooter: latestAssistantHasCompletedFooter,
+              streamingAssistantReconnectReason: streamingAssistantReconnectReason
+          ),
           !hasUserDraft,
           allowButtonsEmpty,
           !hasDenyError else {
         return false
     }
-    guard let idle = sqlIdleSec, idle >= minIdleSec else {
+    let requiredIdle = latestAssistantHasCompletedFooter ? minIdleSec : max(minIdleSec, noFooterStandaloneMinIdleSec)
+    guard let idle = sqlIdleSec, idle >= requiredIdle else {
         return false
     }
     if let prev = lastClearAt, now.timeIntervalSince(prev) < cooldownSec {
@@ -12090,7 +12175,7 @@ var assistantReconnectAttempts: [String: AssistantReconnectAttempt] = [:]
 var seenBootAssistantReconnectBaseline: [String: String] = [:]
 
 @discardableResult
-func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessionKey: String, sidebarId: String?, tag: String) -> ReconnectAttemptOutcome {
+func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessionKey: String, sidebarId: String?, tag: String, bypassBootBaseline: Bool = false) -> ReconnectAttemptOutcome {
     _ = pid
     guard assistantReconnectEnabled,
           !scan.isStreaming,
@@ -12104,8 +12189,10 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
     guard isAssistantReconnectAllowedTitle(sessionKey),
           (liveWinTitle.isEmpty || isGenericAppWinTitle || isAssistantReconnectAllowedTitle(liveWinTitle)) else { return .suppressed("title") }
 
+    let cleanedAssistantText = stripUserStoppedResponseText(scan.latestAssistantText)
+    let assistantTailRaw = cleanedAssistantText.isEmpty ? scan.latestAssistantText : cleanedAssistantText
     let assistantTail = String(
-        scan.latestAssistantText
+        assistantTailRaw
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: "\n", with: " ")
             .suffix(80)
@@ -12125,7 +12212,7 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
         : "\(knownMsgIdx)\(reindexSuffix)"
     let sig = "\(idxPart)|\(reason)|\(assistantTail)"
 
-    let isFirstUnmappedSight = (bootMaxIdx == nil && knownMsgIdx == -1 && !hasNewerLastUpdated && seenBootAssistantReconnectBaseline[sessionKey] == nil)
+    let isFirstUnmappedSight = !bypassBootBaseline && (bootMaxIdx == nil && knownMsgIdx == -1 && !hasNewerLastUpdated && seenBootAssistantReconnectBaseline[sessionKey] == nil)
     if isFirstUnmappedSight {
         seenBootAssistantReconnectBaseline[sessionKey] = assistantTail
         lastHandledAssistantReconnectSig[sessionKey] = sig
@@ -12135,7 +12222,7 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
         seenBootAssistantReconnectBaseline[sessionKey] = assistantTail
     }
 
-    if let bootIdx = bootMaxIdx, knownMsgIdx <= bootIdx, !hasNewerLastUpdated {
+    if !bypassBootBaseline, let bootIdx = bootMaxIdx, knownMsgIdx <= bootIdx, !hasNewerLastUpdated {
         if lastHandledAssistantReconnectSig[sessionKey] != sig {
             lastHandledAssistantReconnectSig[sessionKey] = sig
         }
@@ -14846,6 +14933,67 @@ func runEventsSelfTest() -> Bool {
         "E73 侧栏滞留 In progress 仅在 SQL 空闲超时后放行 [管理] 助手重连与远端短指令复检，非管理会话不越界"
     )
 
+    let stoppedInlineCue = matchAssistantReconnectCue("轨临时工作树及上一波次残留合并工作树。 重新上线 You stopped this response", isRemoteSynced: false, allowUserStopped: false)
+    let stoppedInlineBypass = matchAssistantReconnectCue("轨临时工作树及上一波次残留合并工作树。 重新上线 You stopped this response", isRemoteSynced: false, allowUserStopped: true)
+    let stoppedCnBypass = matchAssistantReconnectCue("已完成检查。\n重新上线\n你已让系统停止回答", isRemoteSynced: false, allowUserStopped: true)
+    let stoppedQuotaCombo = matchAssistantReconnectCue("重新上线\nYou’ve reached your usage limit\nYou stopped this response", isRemoteSynced: false, allowUserStopped: true)
+    check(
+        stoppedInlineCue.blockedByQuota
+            && stoppedInlineCue.reason == nil
+            && !stoppedInlineBypass.blockedByQuota
+            && stoppedInlineBypass.reason == "assistant:standalone-reconnect | 重新上线"
+            && !stoppedCnBypass.blockedByQuota
+            && stoppedCnBypass.reason == "assistant:standalone-reconnect | 重新上线"
+            && stoppedQuotaCombo.blockedByQuota
+            && stoppedQuotaCombo.reason == nil,
+        "E74 停止应答后缀仅在 allowUserStopped 时剥离并识别重新上线，叠加用量上限仍强制拦截"
+    )
+
+    check(
+        isUserStoppedStandaloneReconnect("请继续。\n重新上线\nYou stopped this response", isRemoteSynced: false) == "assistant:standalone-reconnect | 重新上线"
+            && isUserStoppedStandaloneReconnect("请继续。\n重新上线\n你已让系统停止回答", isRemoteSynced: false) == "assistant:standalone-reconnect | 重新上线"
+            && isUserStoppedStandaloneReconnect("已完成修改。\nYou stopped this response", isRemoteSynced: false) == nil
+            && isUserStoppedStandaloneReconnect("重新上线\n已达到用量上限\nYou stopped this response", isRemoteSynced: false) == nil,
+        "E75 isUserStoppedStandaloneReconnect 仅放行独立重新上线+停止提示，普通停止与配额错误继续拦截"
+    )
+
+    check(
+        hasZombieStreamStopCandidate(latestAssistantHasCompletedFooter: false, streamingAssistantReconnectReason: "assistant:standalone-reconnect | 重新上线")
+            && !hasZombieStreamStopCandidate(latestAssistantHasCompletedFooter: false, streamingAssistantReconnectReason: "assistant:cta-reconnect | 请在桌面端回复重新上线")
+            && hasZombieStreamStopCandidate(latestAssistantHasCompletedFooter: true, streamingAssistantReconnectReason: "assistant:cta-reconnect | 请在桌面端回复重新上线")
+            && !shouldClearZombieStreamStopButton(
+                isStreaming: true,
+                hasStopButton: true,
+                latestAssistantHasCompletedFooter: false,
+                streamingAssistantReconnectReason: "assistant:standalone-reconnect | 重新上线",
+                hasUserDraft: false,
+                allowButtonsEmpty: true,
+                hasDenyError: false,
+                sqlIdleSec: 60.0,
+                now: t0,
+                lastClearAt: nil
+            )
+            && shouldClearZombieStreamStopButton(
+                isStreaming: true,
+                hasStopButton: true,
+                latestAssistantHasCompletedFooter: false,
+                streamingAssistantReconnectReason: "assistant:standalone-reconnect | 重新上线",
+                hasUserDraft: false,
+                allowButtonsEmpty: true,
+                hasDenyError: false,
+                sqlIdleSec: 95.0,
+                now: t0,
+                lastClearAt: nil
+            ),
+        "E76 无完成页脚的独立重新上线在 90s SQL 空闲后允许触发僵尸 Stop 解除，普通 CTA 无页脚仍禁止"
+    )
+
+    let stoppedAutoContinue = matchStructuralError("本地连接断开，请继续\nYou stopped this response", isRemoteSynced: true)
+    check(
+        stoppedAutoContinue.blockedByQuota && stoppedAutoContinue.reason == nil,
+        "E77 普通手动停止应答继续阻断 autoContinue 结构规则"
+    )
+
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
         return true
@@ -17259,6 +17407,7 @@ func rescanAfterSwitch(
     delaysMs: [Int],
     deadline: Date,
     isRemoteSynced: Bool = false,
+    allowUserStoppedReconnect: Bool = false,
     allowEarlyContinue: Bool,
     stopOnContentLoaded: Bool
 ) -> (window: AXUIElement?, scan: WindowScan?, hitAllow: Bool, abortedByYield: Bool) {
@@ -17286,7 +17435,7 @@ func rescanAfterSwitch(
         for (winIdx, nw) in candidateWins.enumerated() {
             if shouldYieldToDispatchOrStop() { return (nil, nil, false, true) }
             let budget = min(1.5, max(0.35, deadline.timeIntervalSinceNow))
-            var rescan = scanWindow(nw, collectFlags: false, collectSelectionOnly: true, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: budget, stopOnFirstAllow: true)
+            var rescan = scanWindow(nw, collectFlags: false, collectSelectionOnly: true, isRemoteSynced: isRemoteSynced, allowUserStoppedReconnect: allowUserStoppedReconnect, maxNodes: 2000, timeBudgetSec: budget, stopOnFirstAllow: true)
             if rescan.isSettingsWindow { continue }
             if winIdx > 0 && lastWin != nil { break }
 
@@ -17305,7 +17454,7 @@ func rescanAfterSwitch(
                 Thread.sleep(forTimeInterval: 0.85)
                 if shouldYieldToDispatchOrStop() { return (nil, nil, false, true) }
                 let postBudget = computePostScrollRescanBudget(deadlineRemaining: deadline.timeIntervalSinceNow)
-                rescan = scanWindow(nw, collectFlags: false, collectSelectionOnly: true, isRemoteSynced: isRemoteSynced, maxNodes: 2000, timeBudgetSec: postBudget, stopOnFirstAllow: true)
+                rescan = scanWindow(nw, collectFlags: false, collectSelectionOnly: true, isRemoteSynced: isRemoteSynced, allowUserStoppedReconnect: allowUserStoppedReconnect, maxNodes: 2000, timeBudgetSec: postBudget, stopOnFirstAllow: true)
             }
 
             if rescan.visited > 2 {
@@ -17480,6 +17629,21 @@ func sqlIdleSecondsForSidebarId(_ sid: String?, now: Date = Date()) -> TimeInter
     return latestTs.map { max(0, now.timeIntervalSince($0)) }
 }
 
+func hasRecentZombieStopClear(for sidebarId: String?, now: Date = Date(), windowSec: TimeInterval = 600.0) -> Bool {
+    guard let sid = sidebarId, !sid.isEmpty else { return false }
+    let aliases = aliasReconnectSidebarIds(
+        for: sid,
+        watermarks: metaObserver.watermarksBySidebarId,
+        robinToSidebarId: metaObserver.robinToSidebarId
+    )
+    for a in aliases {
+        if let ts = lastZombieStopClearAt[a], now.timeIntervalSince(ts) <= windowSec {
+            return true
+        }
+    }
+    return false
+}
+
 func tryClearZombieStreamAndReconnect(
     window: AXUIElement,
     scan: WindowScan,
@@ -17521,31 +17685,53 @@ func tryClearZombieStreamAndReconnect(
     }
     log("ZOMBIE_STREAM_STOP[\(tag)] 检测到已完成回复滞留 Stop 按钮 [\(sessionKey.prefix(40))] idle=\(Int(idleSec ?? 0))s cue=[\(scan.streamingAssistantReconnectReason ?? "none")] -> 点击 stop_button 解除卡死")
     _ = AXUIElementPerformAction(stopBtn, "AXPress" as CFString)
-    let stopDeadline = Date().addingTimeInterval(1.5)
+    let stopDeadline = Date().addingTimeInterval(2.0)
     while Date() < stopDeadline {
-        Thread.sleep(forTimeInterval: 0.3)
+        Thread.sleep(forTimeInterval: 0.25)
         if !isStopButtonPresent(in: window) {
             break
         }
     }
-    let freshScan = scanWindow(
+    Thread.sleep(forTimeInterval: 0.25)
+    var freshScan = scanWindow(
         window,
         collectFlags: false,
         collectSelectionOnly: true,
         isRemoteSynced: scan.isRemoteSynced,
+        allowUserStoppedReconnect: true,
         checkErrorText: true
     )
     if !freshScan.isStreaming && !freshScan.hasDenyError {
+        if freshScan.assistantReconnectReason == nil {
+            freshScan.assistantReconnectReason = scan.streamingAssistantReconnectReason
+        }
+        if freshScan.latestAssistantText.isEmpty {
+            freshScan.latestAssistantText = scan.latestAssistantText
+        }
         let userOut: ReconnectAttemptOutcome = (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(sessionKey))
             ? tryRemoteReconnect(window: window, scan: freshScan, pid: pid, sessionKey: sessionKey, sidebarId: canonSid, tag: tag)
             : .noTrigger
         if userOut.didSend {
             return (true, true)
         }
+        var assistOut: ReconnectAttemptOutcome = .noTrigger
         if assistantReconnectEnabled && isAssistantReconnectAllowedTitle(sessionKey) {
-            let assistOut = tryAssistantReconnect(window: window, scan: freshScan, pid: pid, sessionKey: sessionKey, sidebarId: canonSid, tag: tag)
-            return (true, assistOut.didSend)
+            assistOut = tryAssistantReconnect(
+                window: window,
+                scan: freshScan,
+                pid: pid,
+                sessionKey: sessionKey,
+                sidebarId: canonSid,
+                tag: tag,
+                bypassBootBaseline: true
+            )
+            if assistOut.didSend {
+                return (true, true)
+            }
         }
+        log("ZOMBIE_STREAM_STOP[\(tag)] 解除后未发送 [\(sessionKey.prefix(40))] streaming=\(freshScan.isStreaming) deny=\(freshScan.hasDenyError) denyQuota=\(freshScan.denyIsQuota) assistCue=[\(freshScan.assistantReconnectReason ?? "none")] userOut=\(userOut) assistOut=\(assistOut)")
+    } else {
+        log("ZOMBIE_STREAM_STOP[\(tag)] 解除后状态未就绪 [\(sessionKey.prefix(40))] streaming=\(freshScan.isStreaming) deny=\(freshScan.hasDenyError) denyQuota=\(freshScan.denyIsQuota)")
     }
     return (true, false)
 }
@@ -17936,7 +18122,8 @@ while true {
                 let reconnectActivityNow = (remoteReconnectEnabled || assistantReconnectEnabled || remoteRestartEnabled)
                     && (!allPendingReconnectIds.isEmpty && (isGenericPre || (curSidPre.map { allPendingReconnectIds.contains($0) } ?? false)))
                 let pendingRestartReplyNow = (remoteRestartState.pendingReply != nil)
-                let checkCurrentErrorText = periodicTextScan || resumeTextScan || reconnectActivityNow || pendingRestartReplyNow || curHadRemoteActivity
+                let curRecentZombieClear = hasRecentZombieStopClear(for: curSidPre)
+                let checkCurrentErrorText = periodicTextScan || resumeTextScan || reconnectActivityNow || pendingRestartReplyNow || curHadRemoteActivity || curRecentZombieClear
                 let tScan0 = Date()
                 let scan = scanWindow(
                     w,
@@ -17945,6 +18132,7 @@ while true {
                     priorityConvIds: allPendingReconnectIds,
                     watchedPrevInProgress: pendingIdleWatchConvIds,
                     isRemoteSynced: isCurRemote,
+                    allowUserStoppedReconnect: curRecentZombieClear,
                     checkErrorText: checkCurrentErrorText
                 )
                 if shouldYieldToDispatchOrStop() {
@@ -18092,8 +18280,10 @@ while true {
                         continueAttempts.removeValue(forKey: curKey)
                     }
                     if checkCurrentErrorText,
-                       scan.latestAssistantHasCompletedFooter,
-                       scan.streamingAssistantReconnectReason != nil,
+                       hasZombieStreamStopCandidate(
+                           latestAssistantHasCompletedFooter: scan.latestAssistantHasCompletedFooter,
+                           streamingAssistantReconnectReason: scan.streamingAssistantReconnectReason
+                       ),
                        !hasUserDraft(scan) {
                         let zRes = tryClearZombieStreamAndReconnect(
                             window: w,
@@ -18394,6 +18584,7 @@ while true {
                             delaysMs: alreadySelected ? [150, 500, 900] : [max(switchWaitMs, 650), 750, 1000, 1250],
                             deadline: Date().addingTimeInterval(7.5),
                             isRemoteSynced: metaObserver.remoteSyncedSidebarIds.contains(target.cid),
+                            allowUserStoppedReconnect: hasRecentZombieStopClear(for: target.cid),
                             allowEarlyContinue: false,
                             stopOnContentLoaded: true
                         )
@@ -18465,7 +18656,10 @@ while true {
                             if !matchedTarget {
                                 log("  重连巡检切窗未命中目标：当前=[\(wt.prefix(40))] selSid=\(wr.selectedSidebarId ?? "nil") 目标=[\(target.name.prefix(40))] cid=\(target.cid.prefix(24))，跳过发送并保留 pending 重试")
                             } else if wr.isStreaming {
-                                if wr.latestAssistantHasCompletedFooter && wr.streamingAssistantReconnectReason != nil {
+                                if hasZombieStreamStopCandidate(
+                                    latestAssistantHasCompletedFooter: wr.latestAssistantHasCompletedFooter,
+                                    streamingAssistantReconnectReason: wr.streamingAssistantReconnectReason
+                                ) {
                                     let zRes = tryClearZombieStreamAndReconnect(
                                         window: ww,
                                         scan: wr,
@@ -18659,6 +18853,7 @@ while true {
                                 delaysMs: [900, 1000, 1200, 1500],
                                 deadline: Date().addingTimeInterval(8.0),
                                 isRemoteSynced: true,
+                                allowUserStoppedReconnect: hasRecentZombieStopClear(for: dlCid),
                                 allowEarlyContinue: false,
                                 stopOnContentLoaded: true
                             )
@@ -18700,7 +18895,10 @@ while true {
                                     } else if wr.hasDenyError {
                                         clearPendingReconnectAliases(for: dlCid, markWatermark: metaObserver.reconnectWatermarkToken(for: dlCid) ?? metaObserver.watermarkToken(for: dlCid) ?? "deeplink_deny", markInspectNow: Date())
                                     } else if wr.isStreaming {
-                                        if wr.latestAssistantHasCompletedFooter && wr.streamingAssistantReconnectReason != nil {
+                                        if hasZombieStreamStopCandidate(
+                                            latestAssistantHasCompletedFooter: wr.latestAssistantHasCompletedFooter,
+                                            streamingAssistantReconnectReason: wr.streamingAssistantReconnectReason
+                                        ) {
                                             let zRes = tryClearZombieStreamAndReconnect(
                                                 window: ww,
                                                 scan: wr,
@@ -19133,6 +19331,7 @@ while true {
                             delaysMs: [max(switchWaitMs, 450), 650, 950, 1200],
                             deadline: Date().addingTimeInterval(4.5),
                             isRemoteSynced: metaObserver.remoteSyncedSidebarIds.contains(target.cid),
+                            allowUserStoppedReconnect: hasRecentZombieStopClear(for: target.cid),
                             allowEarlyContinue: false,
                             stopOnContentLoaded: true
                         )
