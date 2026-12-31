@@ -23,6 +23,7 @@ BIN="$HOME/.local/bin/gemini-allow"
 QUEUE_BIN="$HOME/.local/bin/gemini-dispatch-queue"
 CRASH_BIN="$HOME/.local/bin/ios-crash-bridge"
 LABEL="local.gemini-allow"
+QUEUE_LABEL="local.gemini-dispatch-queue"
 
 if [ -d "$HOME/.local/state/gemini-dispatch" ]; then
     STATE_DIR="$HOME/.local/state/gemini-dispatch"
@@ -34,6 +35,23 @@ case "$0" in
     /*) SELF="$0" ;;
     *)  SELF="$PWD/$0" ;;
 esac
+
+kick_queue_drain() {
+    UID_NUM="$(/usr/bin/id -u)"
+    QUEUE_PLIST="$HOME/Library/LaunchAgents/$QUEUE_LABEL.plist"
+    if ! /bin/launchctl print "gui/$UID_NUM/$QUEUE_LABEL" >/dev/null 2>&1 && [ -f "$QUEUE_PLIST" ]; then
+        /bin/launchctl bootstrap "gui/$UID_NUM" "$QUEUE_PLIST" >/dev/null 2>&1 || true
+    fi
+    if /bin/launchctl print "gui/$UID_NUM/$QUEUE_LABEL" >/dev/null 2>&1; then
+        /bin/launchctl enable "gui/$UID_NUM/$QUEUE_LABEL" >/dev/null 2>&1 || true
+        if /bin/launchctl kickstart "gui/$UID_NUM/$QUEUE_LABEL" >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+    if [ -x "$QUEUE_BIN" ]; then
+        (GEMINI_DISPATCH_STATE_DIR="$STATE_DIR" "$QUEUE_BIN" drain --min-idle 0 >/dev/null 2>&1 &)
+    fi
+}
 
 case "$1" in
     toggle)
@@ -146,8 +164,8 @@ case "$1" in
     wake-queue)
         if [ -x "$QUEUE_BIN" ]; then
             GEMINI_DISPATCH_STATE_DIR="$STATE_DIR" "$QUEUE_BIN" resume-limit >/dev/null 2>&1 || true
-            (GEMINI_DISPATCH_STATE_DIR="$STATE_DIR" "$QUEUE_BIN" drain >/dev/null 2>&1 &)
         fi
+        kick_queue_drain
         exit 0
         ;;
     mgmt-relay)
@@ -157,7 +175,7 @@ case "$1" in
             else
                 GEMINI_DISPATCH_STATE_DIR="$STATE_DIR" "$QUEUE_BIN" mgmt-relay trigger --conv-id "$2" --source swiftbar >/dev/null 2>&1 || true
             fi
-            (GEMINI_DISPATCH_STATE_DIR="$STATE_DIR" "$QUEUE_BIN" drain --min-idle 0 >/dev/null 2>&1 &)
+            kick_queue_drain
         fi
         exit 0
         ;;
