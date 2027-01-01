@@ -11595,6 +11595,18 @@ var lastDeepLinkReconnectAt: [String: Date] = [:]
 var deepLinkReconnectAttempts: [String: Int] = [:]
 var lastStuckReconnectRestartAt: Date = .distantPast
 var stuckReconnectRestartedWatermark: [String: String] = [:]
+var stuckReconnectBypassBootBaselineCids: Set<String> = []
+
+func hasStuckReconnectBypassBootBaseline(
+    for sidebarId: String?,
+    aliases: Set<String>,
+    bypassCids: Set<String>
+) -> Bool {
+    if let sid = sidebarId, !sid.isEmpty, bypassCids.contains(sid) {
+        return true
+    }
+    return aliases.contains(where: { bypassCids.contains($0) })
+}
 var lastSqlActivityAtBySid: [String: Date] = [:]
 var lastZombieStopClearAt: [String: Date] = [:]
 var prevIgnoreQuotaLogged: Bool? = nil
@@ -12064,7 +12076,7 @@ func logReconnectDiagThrottled(sessionKey: String, tag: String, prefixLabel: Str
 }
 
 @discardableResult
-func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessionKey: String, sidebarId: String?, tag: String) -> ReconnectAttemptOutcome {
+func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessionKey: String, sidebarId: String?, tag: String, bypassBootBaseline: Bool = false) -> ReconnectAttemptOutcome {
     _ = pid
     guard remoteReconnectEnabled,
           !scan.isStreaming,
@@ -12080,6 +12092,18 @@ func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessi
     guard !normalizedUserText.isEmpty else { return .noTrigger }
 
     let resolvedSid = sidebarId ?? scan.selectedSidebarId ?? metaObserver.titleKeyToSidebarId[sessionKey]
+    let sidAliasesForBoot: Set<String> = resolvedSid.map {
+        aliasReconnectSidebarIds(
+            for: $0,
+            watermarks: metaObserver.watermarksBySidebarId,
+            robinToSidebarId: metaObserver.robinToSidebarId
+        )
+    } ?? []
+    let effectiveBypassBoot = bypassBootBaseline || hasStuckReconnectBypassBootBaseline(
+        for: resolvedSid,
+        aliases: sidAliasesForBoot,
+        bypassCids: stuckReconnectBypassBootBaselineCids
+    )
     let knownMsgIdx = resolvedSid.flatMap { metaObserver.latestMsgIdxBySidebarId[$0] } ?? -1
     let shortMsgIdx = resolvedSid.flatMap { metaObserver.watermarksBySidebarId[$0]?.latestShortUserTurnIdx } ?? knownMsgIdx
     let bootMaxIdx = resolvedSid.flatMap { metaObserver.bootMaxMsgIdxBySidebarId[$0] }
@@ -12094,7 +12118,7 @@ func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessi
     let sig = "\(scan.latestUserIdent)|\(normalizedUserText)|\(idxPart)"
 
     // 无 store 映射时，记录进程启动后首次看到的用户消息文本作为基线，避免重启回放历史消息
-    let isFirstUnmappedSight = (bootMaxIdx == nil && knownMsgIdx == -1 && !hasNewerLastUpdated && seenBootReconnectBaseline[sessionKey] == nil)
+    let isFirstUnmappedSight = !effectiveBypassBoot && (bootMaxIdx == nil && knownMsgIdx == -1 && !hasNewerLastUpdated && seenBootReconnectBaseline[sessionKey] == nil)
     if isFirstUnmappedSight {
         seenBootReconnectBaseline[sessionKey] = normalizedUserText
         lastHandledReconnectSig[sessionKey] = sig
@@ -12109,7 +12133,7 @@ func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessi
     }
 
     // 启动历史基线保护：若该会话在启动前已有历史消息且尚未产生新的短用户回合，记录基线不触发
-    if let bootIdx = bootMaxIdx, shortMsgIdx <= bootIdx, !hasNewerLastUpdated {
+    if !effectiveBypassBoot, let bootIdx = bootMaxIdx, shortMsgIdx <= bootIdx, !hasNewerLastUpdated {
         if lastHandledReconnectSig[sessionKey] != sig {
             lastHandledReconnectSig[sessionKey] = sig
         }
@@ -12174,6 +12198,8 @@ func tryRemoteReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, sessi
                     lastHandledReconnectSig[sessionKey] = sig
                     reconnectAttempts[sessionKey] = Date()
                     seenBootReconnectBaseline[sessionKey] = normalizedUserText
+                    if let sid = resolvedSid { stuckReconnectBypassBootBaselineCids.remove(sid) }
+                    for a in sidAliasesForBoot { stuckReconnectBypassBootBaselineCids.remove(a) }
                     log("RECONNECT[发消息][\(tag)] [\(sessionKey.prefix(50))] trigger=\(trigger) text=[\(sendText)] -> ok")
                     return .sent
                 }
@@ -12228,6 +12254,18 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
     guard !assistantTail.isEmpty else { return .noTrigger }
 
     let resolvedSid = sidebarId ?? scan.selectedSidebarId ?? metaObserver.titleKeyToSidebarId[sessionKey]
+    let sidAliasesForBoot: Set<String> = resolvedSid.map {
+        aliasReconnectSidebarIds(
+            for: $0,
+            watermarks: metaObserver.watermarksBySidebarId,
+            robinToSidebarId: metaObserver.robinToSidebarId
+        )
+    } ?? []
+    let effectiveBypassBoot = bypassBootBaseline || hasStuckReconnectBypassBootBaseline(
+        for: resolvedSid,
+        aliases: sidAliasesForBoot,
+        bypassCids: stuckReconnectBypassBootBaselineCids
+    )
     let knownMsgIdx = resolvedSid.flatMap { metaObserver.latestMsgIdxBySidebarId[$0] } ?? -1
     let bootMaxIdx = resolvedSid.flatMap { metaObserver.bootMaxMsgIdxBySidebarId[$0] }
     let reindexEpoch = resolvedSid.flatMap { metaObserver.reindexEpochBySidebarId[$0] } ?? 0
@@ -12240,7 +12278,7 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
         : "\(knownMsgIdx)\(reindexSuffix)"
     let sig = "\(idxPart)|\(reason)|\(assistantTail)"
 
-    let isFirstUnmappedSight = !bypassBootBaseline && (bootMaxIdx == nil && knownMsgIdx == -1 && !hasNewerLastUpdated && seenBootAssistantReconnectBaseline[sessionKey] == nil)
+    let isFirstUnmappedSight = !effectiveBypassBoot && (bootMaxIdx == nil && knownMsgIdx == -1 && !hasNewerLastUpdated && seenBootAssistantReconnectBaseline[sessionKey] == nil)
     if isFirstUnmappedSight {
         seenBootAssistantReconnectBaseline[sessionKey] = assistantTail
         lastHandledAssistantReconnectSig[sessionKey] = sig
@@ -12250,7 +12288,7 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
         seenBootAssistantReconnectBaseline[sessionKey] = assistantTail
     }
 
-    if !bypassBootBaseline, let bootIdx = bootMaxIdx, knownMsgIdx <= bootIdx, !hasNewerLastUpdated {
+    if !effectiveBypassBoot, let bootIdx = bootMaxIdx, knownMsgIdx <= bootIdx, !hasNewerLastUpdated {
         if lastHandledAssistantReconnectSig[sessionKey] != sig {
             lastHandledAssistantReconnectSig[sessionKey] = sig
         }
@@ -12326,6 +12364,8 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
                     lastHandledAssistantReconnectSig[sessionKey] = sig
                     assistantReconnectAttempts[sessionKey] = AssistantReconnectAttempt(lastTime: Date(), count: nextCount, lastMsgIdx: knownMsgIdx)
                     seenBootAssistantReconnectBaseline[sessionKey] = assistantTail
+                    if let sid = resolvedSid { stuckReconnectBypassBootBaselineCids.remove(sid) }
+                    for a in sidAliasesForBoot { stuckReconnectBypassBootBaselineCids.remove(a) }
                     let capStr = assistantReconnectMaxConsecutive > 0 ? "\(assistantReconnectMaxConsecutive)" : "∞"
                     log("ASSISTANT_RECONNECT[发消息][\(tag)] [\(sessionKey.prefix(50))] reason=\(reason) text=[\(sendText)] -> ok (\(nextCount)/\(capStr))")
                     return .sent
@@ -15091,6 +15131,16 @@ func runEventsSelfTest() -> Bool {
         "E80 空白零状态在仅有 pendingAssistantReconnectConvIds 时也允许触发自动重启，离屏不可达仍限定远端触发"
     )
 
+    let bypassSet: Set<String> = ["sidebar.conversation.c_canon", "sidebar.conversation.c_robin"]
+    check(
+        hasStuckReconnectBypassBootBaseline(for: "sidebar.conversation.c_canon", aliases: [], bypassCids: bypassSet)
+            && hasStuckReconnectBypassBootBaseline(for: "sidebar.conversation.c_other", aliases: ["sidebar.conversation.c_robin"], bypassCids: bypassSet)
+            && !hasStuckReconnectBypassBootBaseline(for: "sidebar.conversation.c_other", aliases: ["sidebar.conversation.c_none"], bypassCids: bypassSet)
+            && !hasStuckReconnectBypassBootBaseline(for: nil, aliases: [], bypassCids: bypassSet)
+            && !hasStuckReconnectBypassBootBaseline(for: "sidebar.conversation.c_canon", aliases: bypassSet, bypassCids: []),
+        "E81 卡死重启恢复后通过规范ID或别名精确命中一次性 bootBaseline 放行集合"
+    )
+
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
         return true
@@ -17645,6 +17695,7 @@ func clearPendingReconnectAliases(
             remoteReconnectUnloadedRetry.removeValue(forKey: a)
             lastSidebarScrollForReconnectAt.removeValue(forKey: a)
             deepLinkReconnectAttempts.removeValue(forKey: a)
+            stuckReconnectBypassBootBaselineCids.remove(a)
         }
         if let wm = markWatermark {
             inspectedReconnectWatermark[a] = wm
@@ -17707,6 +17758,10 @@ func triggerStuckReconnectRestart(
         pendingAssistantReconnectSince[canonCid] = afterNow
     }
     pendingReconnectLastArmedAt[canonCid] = afterNow
+    stuckReconnectBypassBootBaselineCids.insert(canonCid)
+    for a in aliases {
+        stuckReconnectBypassBootBaselineCids.insert(a)
+    }
     postResumeSettleUntil = afterNow.addingTimeInterval(6.0)
     return launched
 }
