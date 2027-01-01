@@ -192,8 +192,8 @@ var remoteReconnectSweepSec = 45
 var assistantReconnectEnabled = true
 var assistantReconnectTitlePrefixRaw = "*"
 var assistantReconnectText = "连接上了，请继续"
-var assistantReconnectCooldownSec = 60
-var assistantReconnectMaxConsecutive = 2
+var assistantReconnectCooldownSec = 35
+var assistantReconnectMaxConsecutive = 4
 var remoteRestartEnabled = true
 var remoteRestartTitlePrefixRaw = "[管理]"
 var remoteRestartNeedleRaw = "重启 Gemini|重启Gemini|重启 gemini|重启gemini|重启 Gemini 应用|重启Gemini应用|重启 Gemini 客户端|重启Gemini客户端|重启客户端|重启桌面端|帮我重启 Gemini|帮我重启Gemini|restart gemini|reboot gemini"
@@ -11579,6 +11579,7 @@ enum ReconnectAttemptOutcome: Equatable {
         if case .transientSendFailed = self { return true }
         return false
     }
+    var isCooldownSuppressed: Bool { self == .suppressed("cooldown") }
 }
 
 var lastHandledReconnectSig: [String: String] = [:]
@@ -11964,6 +11965,7 @@ func shouldAutoRestartGeminiForStuckReconnect(
     enabled: Bool,
     kind: StuckReconnectKind,
     isRemotePending: Bool,
+    isAssistantPending: Bool = false,
     isTerminalTitle: Bool,
     isAllowedTitle: Bool,
     failureCount: Int,
@@ -11976,7 +11978,8 @@ func shouldAutoRestartGeminiForStuckReconnect(
     globalCooldownSec: TimeInterval = 300.0,
     dispatchBusy: Bool = false
 ) -> Bool {
-    guard enabled, isRemotePending, !isTerminalTitle, !dispatchBusy else { return false }
+    let hasEligiblePending = (kind == .blankZeroState) ? (isRemotePending || isAssistantPending) : isRemotePending
+    guard enabled, hasEligiblePending, !isTerminalTitle, !dispatchBusy else { return false }
     if kind == .blankZeroState {
         guard isAllowedTitle else { return false }
     }
@@ -12264,7 +12267,7 @@ func tryAssistantReconnect(window: AXUIElement, scan: WindowScan, pid: Int32, se
     var priorCount = 0
     if let att = assistantReconnectAttempts[sessionKey] {
         let hadInterveningTurns = (knownMsgIdx >= 0 && att.lastMsgIdx >= 0 && (knownMsgIdx > att.lastMsgIdx + 2 || knownMsgIdx < att.lastMsgIdx))
-            || now.timeIntervalSince(att.lastTime) >= 600.0
+            || now.timeIntervalSince(att.lastTime) >= 300.0
         priorCount = hadInterveningTurns ? 0 : att.count
         if assistantReconnectMaxConsecutive > 0 && priorCount >= assistantReconnectMaxConsecutive {
             logReconnectDiagThrottled(sessionKey: sessionKey, tag: tag, prefixLabel: "ASSISTANT_RECONNECT", reason: "reason=\(reason) skip=maxConsecutive(\(priorCount)/\(assistantReconnectMaxConsecutive))")
@@ -15028,6 +15031,66 @@ func runEventsSelfTest() -> Bool {
         "E78 已保存会话闲置草稿仅在前台正在输入时或未保存新对话时阻塞跨会话重连与派发"
     )
 
+    check(
+        ReconnectAttemptOutcome.suppressed("cooldown").isCooldownSuppressed
+            && !ReconnectAttemptOutcome.sent.isCooldownSuppressed
+            && !ReconnectAttemptOutcome.noTrigger.isCooldownSuppressed
+            && !ReconnectAttemptOutcome.suppressed("dupSig").isCooldownSuppressed
+            && !ReconnectAttemptOutcome.suppressed("maxConsecutive").isCooldownSuppressed
+            && !ReconnectAttemptOutcome.transientSendFailed("noSendButton").isCooldownSuppressed,
+        "E79 ReconnectAttemptOutcome 仅 suppressed(cooldown) 识别为冷却保持，其余终态或瞬态失败精确区分"
+    )
+
+    let srAssistBlank = shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .blankZeroState,
+        isRemotePending: false,
+        isAssistantPending: true,
+        isTerminalTitle: false,
+        isAllowedTitle: true,
+        failureCount: 2,
+        threshold: 2,
+        watermarkToken: "meta:8203336870",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: .distantPast,
+        remoteRestartLastEpoch: 0
+    )
+    let srAssistOffSidebarBlocked = shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .unreachableOffSidebar,
+        isRemotePending: false,
+        isAssistantPending: true,
+        isTerminalTitle: false,
+        isAllowedTitle: true,
+        failureCount: 2,
+        threshold: 2,
+        watermarkToken: "meta:8203336870",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: .distantPast,
+        remoteRestartLastEpoch: 0
+    )
+    let srBothFalseBlocked = shouldAutoRestartGeminiForStuckReconnect(
+        enabled: true,
+        kind: .blankZeroState,
+        isRemotePending: false,
+        isAssistantPending: false,
+        isTerminalTitle: false,
+        isAllowedTitle: true,
+        failureCount: 2,
+        threshold: 2,
+        watermarkToken: "meta:8203336870",
+        lastRestartedWatermark: nil,
+        now: t0,
+        lastGlobalRestartAt: .distantPast,
+        remoteRestartLastEpoch: 0
+    )
+    check(
+        srAssistBlank && !srAssistOffSidebarBlocked && !srBothFalseBlocked,
+        "E80 空白零状态在仅有 pendingAssistantReconnectConvIds 时也允许触发自动重启，离屏不可达仍限定远端触发"
+    )
+
     if failures.isEmpty {
         print("selftest-events: \(checks) checks PASSED")
         return true
@@ -17610,6 +17673,8 @@ func triggerStuckReconnectRestart(
         watermarks: metaObserver.watermarksBySidebarId,
         robinToSidebarId: metaObserver.robinToSidebarId
     )
+    let hadRemote = aliases.contains(where: { pendingRemoteReconnectConvIds.contains($0) })
+    let hadAssist = aliases.contains(where: { pendingAssistantReconnectConvIds.contains($0) })
     lastStuckReconnectRestartAt = now
     for a in aliases {
         stuckReconnectRestartedWatermark[a] = watermarkToken
@@ -17633,8 +17698,14 @@ func triggerStuckReconnectRestart(
         inspectedReconnectWatermark.removeValue(forKey: a)
         lastRemoteReconnectInspect.removeValue(forKey: a)
     }
-    pendingRemoteReconnectConvIds.insert(canonCid)
-    pendingRemoteReconnectSince[canonCid] = afterNow
+    if hadRemote || !hadAssist {
+        pendingRemoteReconnectConvIds.insert(canonCid)
+        pendingRemoteReconnectSince[canonCid] = afterNow
+    }
+    if hadAssist {
+        pendingAssistantReconnectConvIds.insert(canonCid)
+        pendingAssistantReconnectSince[canonCid] = afterNow
+    }
     pendingReconnectLastArmedAt[canonCid] = afterNow
     postResumeSettleUntil = afterNow.addingTimeInterval(6.0)
     return launched
@@ -18384,6 +18455,7 @@ while true {
                             : .noTrigger
                         let didReconnectNow = userRecOutcome.didSend || assistRecOutcome.didSend
                         let hadTransientFail = userRecOutcome.isTransientFailure || assistRecOutcome.isTransientFailure
+                        let hadCooldownHold = userRecOutcome.isCooldownSuppressed || assistRecOutcome.isCooldownSuppressed
                         if let sid = canonCurSid {
                             let expectsAssist = curAliases.contains(where: { pendingAssistantReconnectConvIds.contains($0) })
                                 && !curAliases.contains(where: { pendingRemoteReconnectConvIds.contains($0) })
@@ -18407,7 +18479,9 @@ while true {
                                     armedAt: armedAtCur,
                                     now: now
                                 )
-                            if !hadTransientFail && !deferClear && (didReconnectNow || curReady) {
+                            if hadCooldownHold {
+                                lastRemoteReconnectInspect[sid] = now
+                            } else if !hadTransientFail && !deferClear && (didReconnectNow || curReady) {
                                 if hasPendingRec && !didReconnectNow {
                                     let curAssistTailDbg = (scan.assistantReconnectReason == nil && !scan.latestAssistantText.isEmpty)
                                         ? " assistTail=[\(scan.latestAssistantText.replacingOccurrences(of: "\n", with: " ").suffix(50))]"
@@ -18426,15 +18500,17 @@ while true {
                                     && !scan.isStreaming
                                     && !scan.hasDenyError {
                                     let isRemotePend = curAliases.contains(where: { pendingRemoteReconnectConvIds.contains($0) })
+                                    let isAssistPend = curAliases.contains(where: { pendingAssistantReconnectConvIds.contains($0) })
                                     let wmTok = metaObserver.reconnectWatermarkToken(for: sid)
                                         ?? metaObserver.watermarkToken(for: sid)
                                         ?? "blank:\(Int(now.timeIntervalSince1970 / 300))"
                                     if shouldAutoRestartGeminiForStuckReconnect(
-                                        enabled: remoteReconnectEnabled && stuckReconnectAutoRestartEnabled,
+                                        enabled: (remoteReconnectEnabled || assistantReconnectEnabled) && stuckReconnectAutoRestartEnabled,
                                         kind: .blankZeroState,
                                         isRemotePending: isRemotePend,
+                                        isAssistantPending: isAssistPend,
                                         isTerminalTitle: isTerminalArchivedSessionTitle(curKey),
-                                        isAllowedTitle: isRemoteReconnectAllowedTitle(curKey),
+                                        isAllowedTitle: isRemoteReconnectAllowedTitle(curKey) || isAssistantReconnectAllowedTitle(curKey),
                                         failureCount: nextUnloaded,
                                         threshold: stuckReconnectBlankThreshold,
                                         watermarkToken: wmTok,
@@ -18648,16 +18724,19 @@ while true {
                         var streamingUserTriggeredReconnect = false
                         var didRestartApp = false
                         var hadTransientSendFail = false
+                        var hadCooldownHold = false
                         var recMatchedTarget = false
                         var recComposerInputNil = false
                         var recTextRowsChecked = 0
                         var recLatestUserTextEmpty = true
                         var recHasDenyError = false
-                        let targetHasRemotePending = aliasReconnectSidebarIds(
+                        let targetAliasesRec = aliasReconnectSidebarIds(
                             for: target.cid,
                             watermarks: metaObserver.watermarksBySidebarId,
                             robinToSidebarId: metaObserver.robinToSidebarId
-                        ).contains(where: { pendingRemoteReconnectConvIds.contains($0) })
+                        )
+                        let targetHasRemotePending = targetAliasesRec.contains(where: { pendingRemoteReconnectConvIds.contains($0) })
+                        let targetHasAssistPending = targetAliasesRec.contains(where: { pendingAssistantReconnectConvIds.contains($0) })
                         if !recHitAllow, let wr = recRescan, let ww = recWin {
                             stillStreamingRec = wr.isStreaming
                             if wr.isStreaming {
@@ -18729,8 +18808,14 @@ while true {
                                     let userOutcome: ReconnectAttemptOutcome = (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(target.rk) && !wr.hasDenyError)
                                         ? tryRemoteReconnect(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后")
                                         : .noTrigger
+                                    if userOutcome.isCooldownSuppressed {
+                                        hadCooldownHold = true
+                                    }
                                     if !userOutcome.didSend && assistantReconnectEnabled && isAssistantReconnectAllowedTitle(target.rk) && !wr.hasDenyError {
                                         let assistOutcome = tryAssistantReconnect(window: ww, scan: wr, pid: pid, sessionKey: target.rk, sidebarId: target.cid, tag: "巡检后")
+                                        if assistOutcome.isCooldownSuppressed {
+                                            hadCooldownHold = true
+                                        }
                                         if userOutcome.isTransientFailure || assistOutcome.isTransientFailure {
                                             hadTransientSendFail = true
                                         }
@@ -18765,6 +18850,8 @@ while true {
                                     clearPendingReconnectAliases(for: target.cid, clearRemote: true, clearAssistant: false, markWatermark: wm)
                                 }
                             }
+                        } else if hadCooldownHold {
+                            lastRemoteReconnectInspect[target.cid] = Date()
                         } else if loadedRec {
                             let wm = metaObserver.reconnectWatermarkToken(for: target.cid) ?? metaObserver.watermarkToken(for: target.cid) ?? (target.hasBadge ? "badge_unmapped" : "inspected")
                             clearPendingReconnectAliases(for: target.cid, markWatermark: wm, markInspectNow: Date())
@@ -18787,11 +18874,12 @@ while true {
                                     ?? metaObserver.watermarkToken(for: canonCid)
                                     ?? "blank:\(Int(Date().timeIntervalSince1970 / 300))"
                                 if shouldAutoRestartGeminiForStuckReconnect(
-                                    enabled: remoteReconnectEnabled && stuckReconnectAutoRestartEnabled,
+                                    enabled: (remoteReconnectEnabled || assistantReconnectEnabled) && stuckReconnectAutoRestartEnabled,
                                     kind: .blankZeroState,
                                     isRemotePending: targetHasRemotePending,
+                                    isAssistantPending: targetHasAssistPending,
                                     isTerminalTitle: isTerminalArchivedSessionTitle(target.rk),
-                                    isAllowedTitle: isRemoteReconnectAllowedTitle(target.rk),
+                                    isAllowedTitle: isRemoteReconnectAllowedTitle(target.rk) || isAssistantReconnectAllowedTitle(target.rk),
                                     failureCount: nextUnloaded,
                                     threshold: stuckReconnectBlankThreshold,
                                     watermarkToken: wmTok,
@@ -18875,7 +18963,13 @@ while true {
                             if !geminiFront && currentUserHIDIdleSeconds() < 2.0 {
                                 continue
                             }
-                            let dlHasRemotePending = pendingRemoteReconnectConvIds.contains(dlCid)
+                            let dlAliases = aliasReconnectSidebarIds(
+                                for: dlCid,
+                                watermarks: metaObserver.watermarksBySidebarId,
+                                robinToSidebarId: metaObserver.robinToSidebarId
+                            )
+                            let dlHasRemotePending = dlAliases.contains(where: { pendingRemoteReconnectConvIds.contains($0) })
+                            let dlHasAssistPending = dlAliases.contains(where: { pendingAssistantReconnectConvIds.contains($0) })
                             let prevWinTitle = str(w, "AXTitle")
                             let prevSelSid = scan.selectedSidebarId
                             lastDeepLinkReconnectAt[dlCid] = now
@@ -18966,6 +19060,7 @@ while true {
                                         var didRestartDl = false
                                         var didSendDl = false
                                         var hadTransientDl = false
+                                        var hadCooldownDl = false
                                         if remoteRestartEnabled && isRemoteRestartAllowedTitle(liveNormTitle),
                                            tryRemoteRestart(window: ww, scan: wr, pid: pid, sessionKey: liveNormTitle, sidebarId: dlCid, tag: "离屏直达") {
                                             didRestartDl = true
@@ -18976,10 +19071,16 @@ while true {
                                             let userOutcome: ReconnectAttemptOutcome = (remoteReconnectEnabled && isRemoteReconnectAllowedTitle(liveNormTitle))
                                                 ? tryRemoteReconnect(window: ww, scan: wr, pid: pid, sessionKey: liveNormTitle, sidebarId: dlCid, tag: "离屏直达")
                                                 : .noTrigger
+                                            if userOutcome.isCooldownSuppressed {
+                                                hadCooldownDl = true
+                                            }
                                             if userOutcome.didSend {
                                                 didSendDl = true
                                             } else if assistantReconnectEnabled && isAssistantReconnectAllowedTitle(liveNormTitle) {
                                                 let assistOutcome = tryAssistantReconnect(window: ww, scan: wr, pid: pid, sessionKey: liveNormTitle, sidebarId: dlCid, tag: "离屏直达")
+                                                if assistOutcome.isCooldownSuppressed {
+                                                    hadCooldownDl = true
+                                                }
                                                 if assistOutcome.didSend {
                                                     didSendDl = true
                                                 }
@@ -18994,7 +19095,12 @@ while true {
                                             clearPendingReconnectAliases(for: dlCid)
                                             break
                                         }
-                                        let expectsAssistDl = pendingAssistantReconnectConvIds.contains(dlCid) && !pendingRemoteReconnectConvIds.contains(dlCid)
+                                        if hadCooldownDl && !didSendDl {
+                                            deepLinkReconnectAttempts[dlCid] = max(0, nextAttempt - 1)
+                                            lastRemoteReconnectInspect[dlCid] = Date()
+                                            continue
+                                        }
+                                        let expectsAssistDl = dlHasAssistPending && !dlHasRemotePending
                                         var loadedDl = isReconnectInspectContentReady(
                                             matchedTarget: true,
                                             hasComposerInput: wr.composerInput != nil,
@@ -19017,11 +19123,12 @@ while true {
                                                 ?? metaObserver.watermarkToken(for: dlCid)
                                                 ?? "dl_blank:\(Int(Date().timeIntervalSince1970 / 300))"
                                             if shouldAutoRestartGeminiForStuckReconnect(
-                                                enabled: remoteReconnectEnabled && stuckReconnectAutoRestartEnabled,
+                                                enabled: (remoteReconnectEnabled || assistantReconnectEnabled) && stuckReconnectAutoRestartEnabled,
                                                 kind: .blankZeroState,
                                                 isRemotePending: dlHasRemotePending,
+                                                isAssistantPending: dlHasAssistPending,
                                                 isTerminalTitle: isTerminalArchivedSessionTitle(liveNormTitle),
-                                                isAllowedTitle: isRemoteReconnectAllowedTitle(liveNormTitle),
+                                                isAllowedTitle: isRemoteReconnectAllowedTitle(liveNormTitle) || isAssistantReconnectAllowedTitle(liveNormTitle),
                                                 failureCount: nextAttempt,
                                                 threshold: stuckReconnectBlankThreshold,
                                                 watermarkToken: dlBlankWm,
